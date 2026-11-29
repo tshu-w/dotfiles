@@ -574,7 +574,7 @@ const PREFERENCE_ROWS: PreferencePanelRow[] = [
     field: "fast",
     group: "Codex",
     label: "Fast mode",
-    description: "Use OpenAI priority service tier with the openai-codex provider.",
+    description: "Request OpenAI priority service tier with the openai and openai-codex providers.",
   },
   {
     field: "transcriptOptimization",
@@ -720,7 +720,7 @@ function registerCustomSettings(
       if (row.field === "transcriptHistory") return `${row.group} · ${row.label}: ${transcriptHistory.getStatus()}`;
       const setting = settings[row.field];
       const value = row.field === "fast" && codexControl.isDesired() && !codexControl.isActive()
-        ? "Requested (openai-codex only)"
+        ? "Requested (openai and openai-codex only)"
         : setting.value ? "On" : "Off";
       return `${row.group} · ${row.label}: ${value} [${setting.scope}]`;
     }).join("; ");

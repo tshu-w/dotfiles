@@ -31,7 +31,7 @@ async function main() {
   for (const handler of handlers.get("session_start")) handler({ reason: "new" }, { model, ui });
   const [fast, verbosity] = handlers.get("before_provider_request");
 
-  // Fast mode asks the openai-codex provider for the priority service tier.
+  // Fast mode asks the openai and openai-codex providers for the priority service tier.
   assert.equal(control.isActive(), true);
   assert.deepEqual(fast({ payload: { model: "gpt-5.6" } }), { model: "gpt-5.6", service_tier: "priority" });
   control.setDesired(false);
@@ -43,7 +43,10 @@ async function main() {
   assert.deepEqual(verbosity({ payload: { model: "gpt-5.6", text: { format: { type: "text" } } } }), { model: "gpt-5.6", text: { format: { type: "text" }, verbosity: "low" } });
   assert.equal(verbosity({ payload: { text: { verbosity: "high" } } }), undefined);
   control.setDesired(true);
-  assert.equal(fast({ payload: { model: "gpt-5.6" } }), undefined, "fast mode applies only to openai-codex");
+  assert.deepEqual(fast({ payload: { model: "gpt-5.6" } }), { model: "gpt-5.6", service_tier: "priority" });
+  for (const handler of handlers.get("model_select")) handler({ model: { ...model, provider: "anthropic" } }, { ui });
+  assert.equal(control.isActive(), false);
+  assert.equal(fast({ payload: { model: "gpt-5.6" } }), undefined, "fast mode applies only to OpenAI providers");
 
   console.log("pi-custom: codex request tweaks verified");
 }

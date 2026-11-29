@@ -1,5 +1,5 @@
 // codex.ts — OpenAI request tweaks: fast mode (priority service tier) for the
-// openai-codex provider, and low verbosity for OpenAI Responses models.
+// openai and openai-codex providers, and low verbosity for OpenAI Responses models.
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
@@ -11,8 +11,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isCodexModel(model: Model | undefined): model is Model {
-  return model?.provider === "openai-codex";
+function isFastModel(model: Model | undefined): model is Model {
+  return model?.provider === "openai" || model?.provider === "openai-codex";
 }
 
 // ─── Registration ────────────────────────────────────────────────────────────
@@ -36,7 +36,7 @@ export function registerCodex(
   let model: Model | undefined;
   let ui: ExtensionContext["ui"] | undefined;
 
-  const isActive = () => desired && isCodexModel(model);
+  const isActive = () => desired && isFastModel(model);
   const syncStatus = () => {
     ui?.setStatus(FAST_STATUS_KEY, isActive() ? "fast" : undefined);
     runtime.activeTui?.requestRender();
@@ -64,7 +64,7 @@ export function registerCodex(
   });
 
   pi.on("before_provider_request", (event) => {
-    if (!desired || !isCodexModel(model) || !isRecord(event.payload)) return undefined;
+    if (!desired || !isFastModel(model) || !isRecord(event.payload)) return undefined;
     return { ...event.payload, service_tier: "priority" };
   });
 
