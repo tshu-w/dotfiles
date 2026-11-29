@@ -165,6 +165,7 @@ export function createAntigravityBridge(options: {
   let prompting = false;
   let toolDelivered = false;
   let handingOver = false;
+  let stopping: Promise<void> | undefined;
   let promptUsage: { used?: number; ordinal: number } | undefined;
   let promptResponse: Promise<any> | undefined;
   let usageReader: ReturnType<typeof createNativeUsageReader> | undefined;
@@ -225,6 +226,7 @@ export function createAntigravityBridge(options: {
     for (const tool of tools) tool.reject(error);
     tools = [];
     const closing = connection?.close().catch(() => {});
+    if (closing) stopping = closing;
     connection = undefined;
     sessionId = undefined;
     imported = false;
@@ -243,7 +245,7 @@ export function createAntigravityBridge(options: {
     publishedOrdinal = 0;
     reportedUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
     queue = Promise.resolve();
-    return closing;
+    return stopping;
   }
 
   async function failContext(error: unknown) {
@@ -550,6 +552,11 @@ export function createAntigravityBridge(options: {
       }
     }
     if (!connection) {
+      if (restored) {
+        // A previous agy process may still own the native session being resumed.
+        await stopping;
+        if (epoch !== generation) throw new DOMException("Antigravity session context changed", "AbortError");
+      }
       imported = !!(restored?.imported || importedSession);
       const active = await open({ geminiDir: root ?? requestedRoot });
       if (!root) {

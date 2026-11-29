@@ -1924,12 +1924,29 @@ test("reset settles only after the native process stops", async (t) => {
   const { stream, connection } = await started(h, [user("hello")]);
   connection.chunk("hi"); connection.finish();
   await stream.result();
-  let settled = false;
-  const closing = h.bridge.reset().then(() => { settled = true; });
+  let settled = 0;
+  const closing = [h.bridge.reset(), h.bridge.reset()].map(reset => reset.then(() => { settled++; }));
   await tick();
-  assert.equal(settled, false);
+  assert.equal(settled, 0, "a later reset still waits for the earlier stop");
   stopped.resolve();
-  await closing;
+  await Promise.all(closing);
+});
+
+test("changing thinking resumes the native session only after the old process stops", async (t) => {
+  const stopped = deferred(), history = [user("hello")];
+  t.after(() => stopped.resolve());
+  const h = harness(t, undefined, { configOptions: [{ id: "thinking_level", category: "thought_level" }] }, { stopped: () => stopped.promise });
+  const first = await started(h, history, 0, { reasoning: "low" });
+  first.connection.chunk("hi"); first.connection.finish();
+  const answer = await first.stream.result();
+  const next = h.stream([...history, answer, user("again")], { reasoning: "high" });
+  await until(() => first.connection.closed);
+  assert.equal(h.connections.length, 1);
+  stopped.resolve();
+  await until(() => h.connections[1]?.prompts.length);
+  assert.deepEqual(h.connections[1].calls[0], { method: "session/resume", params: { ...h.connections[1].calls[0].params, sessionId: first.connection.sessionId } });
+  h.connections[1].chunk("again"); h.connections[1].finish();
+  assert.equal((await next.result()).stopReason, "stop");
 });
 
 test("one-token warming requests are rejected before opening a connection", async (t) => {
