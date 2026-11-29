@@ -1881,7 +1881,7 @@ test("selected catalog IDs reach modern and legacy ACP model selection before pr
   }
 });
 
-test("provider registration routes requests to their Pi session and isolates lifecycle resets", (t) => {
+test("provider registration routes requests to their Pi session and isolates lifecycle resets", async (t) => {
   const registry = globalThis[Symbol.for("pi-custom:antigravity-bridges")];
   const register = (id) => {
     const handlers = new Map();
@@ -1889,10 +1889,11 @@ test("provider registration routes requests to their Pi session and isolates lif
     registerAntigravity({ registerProvider(name, value) { assert.equal(name, "antigravity"); provider = value; }, on(name, handler) { handlers.set(name, handler); } });
     handlers.get("session_start")({}, { cwd: CUSTOM, sessionManager: { getSessionId: () => id } });
     const bridge = registry.get(id), calls = [], resets = [];
+    const state = { handlers, provider, calls, resets, closing: undefined };
     bridge.streamSimple = (...args) => { calls.push(args); return id; };
-    bridge.reset = () => resets.push(true);
+    bridge.reset = () => { resets.push(true); return state.closing; };
     t.after(() => handlers.get("session_shutdown")());
-    return { handlers, provider, calls, resets };
+    return state;
   };
   const a = register("antigravity-test-a"), b = register("antigravity-test-b");
   assert.equal(b.provider.streamSimple(model, { messages: [] }, { sessionId: "antigravity-test-a" }), "antigravity-test-a");
@@ -1902,13 +1903,33 @@ test("provider registration routes requests to their Pi session and isolates lif
   a.handlers.get("session_tree")();
   assert.equal(a.resets.length, 1);
   assert.equal(b.resets.length, 0);
-  a.handlers.get("session_shutdown")();
+  const closed = deferred();
+  a.closing = closed.promise;
+  let shutDown = false;
+  const shutdown = a.handlers.get("session_shutdown")().then(() => { shutDown = true; });
+  await tick();
+  assert.equal(shutDown, false, "shutdown waits for the old native process before a successor resumes it");
+  closed.resolve();
+  await shutdown;
   assert.equal(registry.has("antigravity-test-a"), false);
   assert.equal(registry.has("antigravity-test-b"), true);
   assert.equal(b.provider.streamSimple(model, { messages: [] }, { sessionId: "antigravity-test-b" }), "antigravity-test-b");
   assert.equal(b.calls.length, 2);
   assert.equal(b.provider.streamSimple(model, { messages: [] }), "antigravity-test-b");
   assert.equal(b.calls.length, 3);
+});
+
+test("reset settles only after the native process stops", async (t) => {
+  const stopped = deferred(), h = harness(t, undefined, {}, { stopped: () => stopped.promise });
+  const { stream, connection } = await started(h, [user("hello")]);
+  connection.chunk("hi"); connection.finish();
+  await stream.result();
+  let settled = false;
+  const closing = h.bridge.reset().then(() => { settled = true; });
+  await tick();
+  assert.equal(settled, false);
+  stopped.resolve();
+  await closing;
 });
 
 test("one-token warming requests are rejected before opening a connection", async (t) => {

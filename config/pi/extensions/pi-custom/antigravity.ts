@@ -109,14 +109,15 @@ export function registerAntigravity(pi: ExtensionAPI) {
     },
     streamSimple,
   });
-  const release = () => {
-    bridge.reset();
-    for (const temporary of temporaries) temporary.reset();
+  // A successor may resume the same native session, so wait until the old agy process exits.
+  const release = async () => {
+    const closing = [bridge.reset(), ...[...temporaries].map((temporary) => temporary.reset())];
     temporaries.clear();
     if (sessionId && bridges.get(sessionId) === bridge) bridges.delete(sessionId);
+    await Promise.all(closing);
   };
   pi.on("session_start", (_event, ctx) => {
-    release();
+    void release();
     context = ctx;
     sessionId = ctx.sessionManager.getSessionId();
     bridges.set(sessionId, bridge);

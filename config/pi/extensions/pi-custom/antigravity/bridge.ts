@@ -224,7 +224,7 @@ export function createAntigravityBridge(options: {
     removeAbort = undefined;
     for (const tool of tools) tool.reject(error);
     tools = [];
-    void connection?.close().catch(() => {});
+    const closing = connection?.close().catch(() => {});
     connection = undefined;
     sessionId = undefined;
     imported = false;
@@ -243,6 +243,7 @@ export function createAntigravityBridge(options: {
     publishedOrdinal = 0;
     reportedUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
     queue = Promise.resolve();
+    return closing;
   }
 
   async function failContext(error: unknown) {
