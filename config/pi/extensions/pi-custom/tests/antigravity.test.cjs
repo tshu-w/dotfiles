@@ -1572,6 +1572,59 @@ test("a parked MCP request emits a Pi tool call and resumes only with its transc
   assert.equal(final.usage.input + final.usage.cacheRead, 23);
 });
 
+test("steering in a tool gap hands the native turn over before releasing the real result once", { timeout: 3000 }, async (t) => {
+  const h = harness(t), history = [user("use echo")];
+  const { stream, connection } = await started(h, history);
+  let released = false;
+  const pending = connection.handlers.tool("echo", { value: "hello" }).then(value => { released = true; return value; });
+  const answer = await stream.result();
+  const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "echoed" }], isError: false, timestamp: 0 };
+  const next = h.stream([...history, answer, result, user("steer one"), user("steer two")]);
+  await until(() => connection.prompts.length === 2);
+  assert.equal(connection.prompts[1].params.sessionId, connection.prompts[0].params.sessionId);
+  assert.match(connection.prompts[1].params.prompt.map(block => block.text).join(""), /steer one[\s\S]*steer two/);
+  connection.chunk("stale");
+  await tick();
+  assert.equal(released, false);
+  connection.prompts[0].resolve({ stopReason: "end_turn" });
+  assert.deepEqual(await pending, { content: result.content, isError: false });
+  connection.handlers.update({ sessionId: connection.sessionId, update: { sessionUpdate: "usage_update", used: 30 } });
+  connection.chunk("steered"); connection.finish();
+  const final = await next.result();
+  assert.equal(final.stopReason, "stop");
+  assert.deepEqual(final.content, [{ type: "text", text: "steered" }]);
+  assert.equal(final.usage.totalTokens, 30);
+  assert.deepEqual(final.usage.antigravity.raw, { input: 30, output: 0, cacheRead: 0, cacheWrite: 0 });
+  assert.equal(connection.closed, false);
+  assert.equal(h.connections.length, 1);
+  assert.deepEqual(connection.calls.filter(call => call.method === "session/new").length, 1);
+});
+
+test("a steer aborted or refused before handover closes the session without releasing the result", { timeout: 3000 }, async (t) => {
+  for (const phase of ["abort", "refused", "rejected"]) {
+    const h = harness(t), history = [user("use echo")];
+    const { stream, connection } = await started(h, history);
+    const pending = connection.handlers.tool("echo", { value: "hello" }).then(() => null, error => error);
+    const answer = await stream.result();
+    const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "done" }], isError: false, timestamp: 0 };
+    const controller = new AbortController();
+    const next = h.stream([...history, answer, result, user("steer")], { signal: controller.signal });
+    await until(() => connection.prompts.length === 2);
+    if (phase === "rejected") connection.prompts[1].reject(new Error("ACP request failed"));
+    else {
+      if (phase === "abort") controller.abort();
+      connection.prompts[0].resolve({ stopReason: phase === "abort" ? "end_turn" : "cancelled" });
+    }
+    const failure = await next.result();
+    assert.equal(failure.stopReason, "aborted");
+    assert.equal(ai.isRetryableAssistantError(failure), false);
+    assert.ok(await pending instanceof Error);
+    assert.equal(connection.closed, true);
+    connection.chunk("late"); connection.finish();
+    assert.equal(h.connections.length, 1);
+  }
+});
+
 test("changing thinking during a tool gap rejects rebuilding from its tool result", async (t) => {
   const h = harness(t, undefined, { configOptions: [{ id: "thinking_level", category: "thought_level" }] });
   const history = [user("use echo")];
@@ -1623,7 +1676,7 @@ test("an interrupted prompt aborts the tool-result continuation without retrying
 });
 
 test("failures after tool delivery cannot trigger retry or overflow recovery", { timeout: 3000 }, async (t) => {
-  for (const phase of ["tool-gap", "continuation", "length", "payload"]) {
+  for (const phase of ["tool-gap", "continuation", "length", "steer-length", "payload"]) {
     const h = harness(t), history = [user("use echo")];
     const { stream, connection } = await started(h, history);
     const pending = connection.handlers.tool("echo", { value: "side effect" }).catch(error => error);
@@ -1633,12 +1686,16 @@ test("failures after tool delivery cannot trigger retry or overflow recovery", {
       connection.prompts[0].reject(new Error("prompt is too long"));
       await pending;
     }
-    const next = h.stream([...history, answer, result], phase === "payload" ? {
+    const next = h.stream([...history, answer, result, ...(phase === "steer-length" ? [user("steer")] : [])], phase === "payload" ? {
       onPayload: () => { throw new Error("503 overloaded: prompt is too long"); },
     } : {});
     if (phase !== "tool-gap" && phase !== "payload") {
+      if (phase === "steer-length") {
+        await until(() => connection.prompts.length === 2);
+        connection.prompts[0].resolve({ stopReason: "end_turn" });
+      }
       await pending;
-      if (phase === "length") { connection.chunk("partial"); connection.finish({ stopReason: "max_tokens" }); }
+      if (phase.endsWith("length")) { connection.chunk("partial"); connection.finish({ stopReason: "max_tokens" }); }
       else connection.prompts[0].reject(new Error("503 overloaded"));
     }
     const failure = await next.result();
@@ -1649,7 +1706,7 @@ test("failures after tool delivery cannot trigger retry or overflow recovery", {
     assert.equal(ai.isRecoverableLength(failure, model.maxTokens), false);
     assert.equal(connection.closed, true);
     assert.equal(h.connections.length, 1);
-    assert.equal(connection.prompts.length, 1);
+    assert.equal(connection.prompts.length, phase === "steer-length" ? 2 : 1);
   }
 });
 

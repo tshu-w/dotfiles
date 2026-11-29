@@ -164,6 +164,7 @@ export function createAntigravityBridge(options: {
   let model: Model<any>;
   let prompting = false;
   let toolDelivered = false;
+  let handingOver = false;
   let promptUsage: { used?: number; ordinal: number } | undefined;
   let promptResponse: Promise<any> | undefined;
   let usageReader: ReturnType<typeof createNativeUsageReader> | undefined;
@@ -234,6 +235,7 @@ export function createAntigravityBridge(options: {
     history = [];
     prompting = false;
     toolDelivered = false;
+    handingOver = false;
     promptUsage = undefined;
     promptResponse = undefined;
     usageReader = undefined;
@@ -316,7 +318,7 @@ export function createAntigravityBridge(options: {
   function update(params: any, epoch: number) {
     const activePrompt = promptUsage;
     queue = queue.then(async () => {
-      if (epoch !== generation || params.sessionId !== sessionId) return;
+      if (epoch !== generation || params.sessionId !== sessionId || handingOver) return;
       const owner = stream;
       await request.onProviderStreamEvent?.(params, model);
       if (epoch !== generation || params.sessionId !== sessionId) return;
@@ -429,7 +431,8 @@ export function createAntigravityBridge(options: {
     const prefix = historyKey(messages.slice(0, history.length)) === historyKey(history) && messages.length >= history.length;
     const suffix = prefix ? messages.slice(history.length) : messages;
     const pending = tools.find((entry) => entry.emitted);
-    const continuation = pending && suffix.length === 1 && suffix[0].role === "toolResult" && suffix[0].toolCallId === pending.id;
+    const continuation = pending && suffix[0]?.role === "toolResult" && suffix[0].toolCallId === pending.id
+      && (suffix.length === 1 || (tools.length === 1 && suffix.slice(1).every((message) => message.role === "user")));
     if (connection && (configuration !== config || !prefix || (prompting ? !continuation || selection !== selectedConfig : !suffix.length || !suffix.every((message) => message.role === "user")))) reset();
     const currentBytes = currentPrompt.reduce((sum, block) => sum + (block.type === "text" ? Buffer.byteLength(block.text) : 0), 0);
     let chunks: string[] | undefined;
@@ -579,26 +582,33 @@ export function createAntigravityBridge(options: {
     }
     if (epoch !== generation) return;
     target.push({ type: "start", partial: output! });
+    let steer: { release(): void; previous: Promise<any> } | undefined;
     if (prompting) {
       const tool = tools.find((entry) => entry.emitted)!;
-      const result = messages.at(-1);
+      const result = suffix[0];
+      const release = () => {
+        tools = tools.filter((entry) => entry !== tool);
+        tool.resolve({ content: result.content, isError: result.isError });
+      };
       history = structuredClone(messages);
-      tools = tools.filter((entry) => entry !== tool);
-      // Attach the next Pi stream before releasing the parked MCP response.
-      connection!.setPromptWatchdog(sessionId!, { timeoutMs: settings.timeoutMs });
-      tool.resolve({ content: result.content, isError: result.isError });
-      emitTool();
-      return;
+      if (suffix.length > 1) steer = { release, previous: promptResponse! };
+      else {
+        // Attach the next Pi stream before releasing the parked MCP response.
+        connection!.setPromptWatchdog(sessionId!, { timeoutMs: settings.timeoutMs });
+        release();
+        emitTool();
+        return;
+      }
     }
-    const unseen = restored ? messages.slice(restored.historyLength) : importedLength ? messages.slice(importedLength) : fresh ? messages : suffix;
+    const unseen = steer ? suffix.slice(1) : restored ? messages.slice(restored.historyLength) : importedLength ? messages.slice(importedLength) : fresh ? messages : suffix;
     history = structuredClone(messages);
     prompting = true;
-    toolDelivered = false;
+    if (!steer) toolDelivered = false;
     promptUsage = { ordinal: 0 };
     publishedGeneration = undefined;
     publishedOrdinal = 0;
     reportedUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-    let response: any;
+    let response: any, sent: Promise<any> | undefined;
     try {
       const prompt = chunks ? [{ type: "text", text: chunks.at(-1)! }] : promptContent(unseen);
       checkedPromptBytes(prompt);
@@ -608,15 +618,28 @@ export function createAntigravityBridge(options: {
       }
       if ((!settings.sessionId || settings.sessionId === owner)
         && importedLosses && Object.values(importedLosses).some(count => count > 0)) options.onImport?.(importedLosses);
-      usageReader!.beginPrompt();
-      promptResponse = connection!.request("session/prompt", { sessionId, prompt }, { timeoutMs: settings.timeoutMs });
-      response = await promptResponse;
+      if (!steer) usageReader!.beginPrompt();
+      handingOver = !!steer;
+      sent = promptResponse = connection!.request("session/prompt", { sessionId, prompt }, { timeoutMs: settings.timeoutMs });
+      if (steer) {
+        // A prompt to the busy session ends the parked one; release the tool result only after that
+        // handover, dropping the old prompt's remaining updates.
+        const handoff = await Promise.race([steer.previous, sent.then(() => undefined, () => undefined)]);
+        if (epoch !== generation) return;
+        if (handoff?.stopReason !== "end_turn") throw new Error("Antigravity did not hand over the steered turn");
+        await queue;
+        if (epoch !== generation) return;
+        handingOver = false;
+        usageReader!.beginPrompt();
+        steer.release();
+      }
+      response = await sent;
       await queue;
     } catch (error) {
-      if (epoch === generation) reset(error instanceof Error ? error : new Error(String(error)));
+      if (epoch === generation && (!sent || promptResponse === sent)) reset(error instanceof Error ? error : new Error(String(error)));
       return;
     }
-    if (epoch !== generation) return;
+    if (epoch !== generation || promptResponse !== sent) return;
     if (response.stopReason === "cancelled" || tools.length || !output) {
       reset(new Error(response.stopReason === "cancelled"
         ? "Antigravity cancelled the request" : "Antigravity finished while a Pi tool was pending"));
