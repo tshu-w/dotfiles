@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -23,6 +23,13 @@ function loadState(ctx: ExtensionContext): BridgeState | undefined {
 const bridges: Map<string, ReturnType<typeof createAntigravityBridge>> =
   (globalThis as Record<symbol, any>)[Symbol.for("pi-custom:antigravity-bridges")] ??= new Map();
 
+function logContextFailure(reason: string) {
+  try {
+    mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
+    appendFileSync(join(STATE_DIR, "native-errors.log"), `${new Date().toISOString()} ${reason}\n`, { mode: 0o600 });
+  } catch { /* A diagnostic failure must not change the provider error. */ }
+}
+
 export function registerAntigravity(pi: ExtensionAPI) {
   let context: ExtensionContext | undefined;
   let sessionId: string | undefined;
@@ -30,6 +37,7 @@ export function registerAntigravity(pi: ExtensionAPI) {
   const bridge = createAntigravityBridge({
     cwd: () => context!.cwd,
     piSessionId: () => sessionId,
+    onContextFailure: logContextFailure,
     onImport(losses) {
       if (!context?.hasUI) return;
       const fields = [
@@ -73,7 +81,8 @@ export function registerAntigravity(pi: ExtensionAPI) {
     if (registered) return registered.streamSimple(model, transcript, request);
     const cwd = context?.cwd ?? process.cwd();
     const temporaryId = id ?? randomUUID();
-    const temporary = createAntigravityBridge({ cwd: () => cwd, piSessionId: () => temporaryId, independent: true });
+    const temporary = createAntigravityBridge({ cwd: () => cwd, piSessionId: () => temporaryId, independent: true,
+      onContextFailure: logContextFailure });
     temporaries.add(temporary);
     const stream = temporary.streamSimple(model, transcript, request);
     void stream.result().then(() => {

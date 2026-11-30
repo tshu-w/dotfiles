@@ -19,7 +19,7 @@ const jiti = createJiti(__filename, {
     "@earendil-works/pi-coding-agent": join(PI_PACKAGE, "dist/index.js"),
   },
 });
-let createAntigravityBridge, registerAntigravity, ai, model, estimateMessageTokens, splitPromptText;
+let createAntigravityBridge, createNativeUsageReader, registerAntigravity, ai, model, estimateMessageTokens, splitPromptText;
 const user = (content) => ({ role: "user", content, timestamp: 0 });
 const tool = { name: "echo", description: "Echo input", parameters: { type: "object", properties: { value: { type: "string" } }, required: ["value"] } };
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -35,6 +35,7 @@ const deferred = () => {
 
 before(async () => {
   ({ createAntigravityBridge } = await jiti.import(join(CUSTOM, "antigravity/bridge.ts")));
+  ({ createNativeUsageReader } = await jiti.import(join(CUSTOM, "antigravity/usage.ts")));
   ({ registerAntigravity } = await jiti.import(join(CUSTOM, "antigravity.ts")));
   ai = await jiti.import("@earendil-works/pi-ai");
   ({ estimateMessageTokens } = await jiti.import(join(PI_PACKAGE, "node_modules/@earendil-works/pi-ai/dist/utils/estimate.js")));
@@ -85,6 +86,7 @@ function harness(t, initialized = { agentCapabilities }, session = {}, options =
     let toolUsage;
     return {
       beginPrompt() { toolUsage = undefined; },
+      observeUsage() {},
       readTool() {
         toolUsage = options.toolUsage ?? { index: 0, input: 1, output: 0, cacheRead: 0, cacheWrite: 0 };
         return { ...toolUsage, generationIndex: toolUsage.index, totalTokens: toolUsage.input + toolUsage.cacheRead + toolUsage.output, generations: [toolUsage],
@@ -1598,6 +1600,96 @@ test("steering in a tool gap hands the native turn over before releasing the rea
   assert.equal(connection.closed, false);
   assert.equal(h.connections.length, 1);
   assert.deepEqual(connection.calls.filter(call => call.method === "session/new").length, 1);
+});
+
+function nativeUsageFixture(t) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-agy-round-test-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const sessionId = randomUUID();
+  const profile = join(root, "antigravity-cli", "conversations");
+  mkdirSync(profile, { recursive: true });
+  const db = new DatabaseSync(join(profile, sessionId + ".db"));
+  t.after(() => db.close());
+  db.exec(`CREATE TABLE trajectory_meta(cascade_id TEXT);
+    CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB);
+    CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, step_payload BLOB);`);
+  db.prepare("INSERT INTO trajectory_meta VALUES (?)").run(sessionId);
+  const data = (...fields) => Buffer.concat(fields);
+  const v = n => Buffer.from(n < 128 ? [n] : [n % 128 + 128, n >> 7]);
+  const b = (id, value) => typeof value === "number" ? data(v(id * 8), v(value))
+    : data(v(id * 8 + 2), v(value.length), Buffer.from(value));
+  const gen = (index, used, steps = [], breakdown = true) => {
+    const context = data(b(1, used), b(4, 120), ...(breakdown ? [b(3, data(b(1, b(4, used)), b(2, used)))] : []));
+    db.prepare("INSERT OR REPLACE INTO gen_metadata VALUES (?, ?)").run(index,
+      data(b(1, data(b(4, b(2, used)), b(9, b(10, context)))), ...steps.map(step => b(2, step))));
+  };
+  const calls = (start, ...values) => {
+    const encoded = values.map(value => data(b(1, value), b(2, "mcp_pi_echo"), b(3, JSON.stringify({ value, toolSummary: value }))));
+    const insert = db.prepare("INSERT INTO steps VALUES (?, ?, ?, ?)");
+    insert.run(start, 15, Buffer.alloc(0), data(b(1, 15), b(20, data(...encoded.map(call => b(7, call))))));
+    for (const [i, call] of encoded.entries()) insert.run(start + i + 1, 132, b(4, call), data(b(1, 132), b(140, Buffer.alloc(0))));
+    return [start, ...values.map((_, i) => start + i + 1)];
+  };
+  let saved;
+  const h = harness(t, undefined, {}, { usageReader: createNativeUsageReader, newSession(c) { c.sessionId = sessionId; },
+    save(state) { saved = structuredClone(state); return true; }, claim: () => true });
+  const usage = (c, used) => c.handlers.update({ sessionId, update: { sessionUpdate: "usage_update", used } });
+  const result = (answer, text) => ({ role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo",
+    content: [{ type: "text", text }], isError: false, timestamp: 0 });
+  return { ...h, gen, calls, usage, result, reconnect() { h.bridge.settle(); h.bridge.reset(); h.bridge.restore(saved); }, settings: { env: { GEMINI_HOME: root } } };
+}
+
+test("steer keeps the baseline for a second tool from the old native generation", { timeout: 3000 }, async (t) => {
+  const h = nativeUsageFixture(t), history = [user("use echo twice")];
+  const { stream, connection } = await started(h, history, 0, h.settings);
+  h.gen(0, 21, h.calls(1, "first", "second"));
+  const first = connection.handlers.tool("echo", { value: "first" });
+  const answer = await stream.result(), result = h.result(answer, "first result");
+  const throughSteer = [...history, answer, result, user("steer")];
+  const next = h.stream(throughSteer, h.settings);
+  await until(() => connection.prompts.length === 2);
+  connection.prompts[0].resolve({ stopReason: "end_turn" });
+  assert.deepEqual(await first, { content: result.content, isError: false });
+
+  const second = connection.handlers.tool("echo", { value: "second" }).catch(error => error);
+  const secondAnswer = await next.result();
+  assert.equal(secondAnswer.stopReason, "toolUse", secondAnswer.errorMessage);
+  assert.equal(secondAnswer.usage.totalTokens, 0);
+  const secondResult = h.result(secondAnswer, "second result");
+  const final = h.stream([...throughSteer, secondAnswer, secondResult], h.settings);
+  assert.deepEqual(await second, { content: secondResult.content, isError: false });
+  h.gen(1, 23);
+  h.usage(connection, 23);
+  connection.chunk("done"); connection.finish();
+  const completed = await final.result();
+  assert.equal(completed.stopReason, "stop", completed.errorMessage);
+  assert.equal(completed.usage.antigravity.raw.input, 23);
+  assert.equal(connection.prompts.length, 2);
+  assert.equal(h.connections.length, 1);
+});
+
+test("native usage updates witness a rejected tool generation after reconnect", { timeout: 3000 }, async (t) => {
+  const h = nativeUsageFixture(t), history = [user("first turn")];
+  const first = await started(h, history, 0, h.settings);
+  h.gen(0, 11); h.usage(first.connection, 11);
+  first.connection.chunk("ready"); first.connection.finish();
+  history.push(await first.stream.result(), user("use echo"));
+  h.reconnect();
+  const { stream, connection } = await started(h, history, 1, h.settings);
+  assert.equal(connection.sessionId, first.connection.sessionId);
+  h.gen(1, 21);
+  h.usage(connection, 21); // Native rejected the call; no MCP callback for this generation.
+  h.gen(1, 21, [], false);
+  h.gen(2, 23, h.calls(1, "accepted"));
+  const pending = connection.handlers.tool("echo", { value: "accepted" }).catch(error => error);
+  const answer = await stream.result();
+  assert.equal(answer.stopReason, "toolUse", answer.errorMessage);
+  assert.equal(answer.usage.antigravity.raw.input, 44);
+  const result = h.result(answer, "accepted result"), next = h.stream([...history, answer, result], h.settings);
+  assert.deepEqual(await pending, { content: result.content, isError: false });
+  h.gen(3, 25); h.usage(connection, 25);
+  connection.chunk("done"); connection.finish();
+  assert.equal((await next.result()).stopReason, "stop");
 });
 
 test("a steer aborted or refused before handover closes the session without releasing the result", { timeout: 3000 }, async (t) => {

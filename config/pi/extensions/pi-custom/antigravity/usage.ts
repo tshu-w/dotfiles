@@ -173,6 +173,13 @@ export function createNativeUsageReader(profile: string, sessionId: string) {
   };
   try { check(); } catch { unavailable(); }
 
+  function readGeneration(index: number, data: Uint8Array, witness?: string) {
+    const fields = parse(data), usage = child(child(fields, 1), 4);
+    const result = { index, input: counter(usage, 2), output: counter(usage, 3), cacheRead: counter(usage, 5), cacheWrite: counter(usage, 4) };
+    total(result);
+    return { usage: result, steps: indices(fields), ...contextEvidence(fields, result, witness) };
+  }
+
   function fresh(db: DatabaseSync, withSteps: boolean) {
     if (!baseline) unavailable();
     const generationRows = db.prepare("SELECT idx FROM gen_metadata WHERE idx>? ORDER BY idx").all(baseline.generation);
@@ -188,11 +195,8 @@ export function createNativeUsageReader(profile: string, sessionId: string) {
     const generations = generationRows.map(row => {
       const stored = db.prepare("SELECT data FROM gen_metadata WHERE idx=?").get(row.idx);
       if (!(stored?.data instanceof Uint8Array)) unavailable();
-      const fields = parse(stored.data), usage = child(child(fields, 1), 4);
-      const result = { index: Number(row.idx), input: counter(usage, 2), output: counter(usage, 3), cacheRead: counter(usage, 5), cacheWrite: counter(usage, 4) };
-      total(result);
-      return { usage: result, steps: indices(fields), ...contextEvidence(fields, result,
-        result.index < Number(generationRows.at(-1)!.idx) ? verifiedContexts.get(result.index) : undefined) };
+      const index = Number(row.idx);
+      return readGeneration(index, stored.data, index < Number(generationRows.at(-1)!.idx) ? verifiedContexts.get(index) : undefined);
     });
     const steps = stepRows.map(row => {
       const stored = db.prepare("SELECT step_type,metadata,step_payload FROM steps WHERE idx=?").get(row.idx);
@@ -231,6 +235,19 @@ export function createNativeUsageReader(profile: string, sessionId: string) {
         return { generation: Number(generation), step: Number(step) };
       });
       baseline = value;
+    },
+    observeUsage(used: number): void {
+      if (!baseline) return;
+      const after = baseline.generation;
+      try {
+        const row = transaction(db => {
+          const stored = db.prepare("SELECT idx, data FROM gen_metadata WHERE idx>? ORDER BY idx DESC LIMIT 1").get(after);
+          if (!stored || !Number.isSafeInteger(stored.idx) || !(stored.data instanceof Uint8Array)) return;
+          const candidate = readGeneration(Number(stored.idx), stored.data);
+          if (candidate.witness && total(candidate.usage) === used) return candidate;
+        });
+        if (row?.witness) verifiedContexts.set(row.usage.index, row.witness);
+      } catch { /* Best effort; the tool and completion checks still require evidence. */ }
     },
     readTool(name: string, args: unknown, declaresToolSummary: boolean): NativeUsageSnapshot {
       const result = transaction(db => {

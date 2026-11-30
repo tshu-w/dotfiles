@@ -143,6 +143,7 @@ export function createAntigravityBridge(options: {
   piSessionId?(): string | undefined;
   independent?: boolean;
   onImport?(losses: ImportLosses): void;
+  onContextFailure?(reason: string): void;
   save?(state: BridgeState): boolean | void;
   claim?(state: BridgeState): boolean;
   connect?: typeof createAcpConnection;
@@ -216,6 +217,9 @@ export function createAntigravityBridge(options: {
   }
 
   function reset(error = new Error("Antigravity session context changed")) {
+    if (error.message === "Antigravity native usage unavailable" || error.message === "Antigravity native context unavailable") {
+      options.onContextFailure?.(error.message);
+    }
     if (toolDelivered && error.name !== "AbortError") error = new DOMException(error.message, "AbortError");
     const pending = !stream && error.name === "AbortError" ? tools.find((tool) => tool.emitted) : undefined;
     interruptedTool = pending ? { id: pending.id, error } : undefined;
@@ -299,7 +303,7 @@ export function createAntigravityBridge(options: {
 
   function emitTool() {
     const tool = tools.find((entry) => !entry.emitted);
-    if (!tool || !stream || !output) return;
+    if (!tool || !stream || !output || handingOver) return;
     const snapshot = usageReader!.readTool(tool.name, tool.args, tool.declaresToolSummary);
     const raw = snapshot.generations.reduce((sum, row) => ({
       input: sum.input + row.input, output: sum.output + row.output,
@@ -320,15 +324,20 @@ export function createAntigravityBridge(options: {
 
   function update(params: any, epoch: number) {
     const activePrompt = promptUsage;
+    const event = params.update;
+    const used = event?.sessionUpdate === "usage_update" && Number.isSafeInteger(event.used) && event.used > 0 ? event.used : undefined;
+    // Capture the breakdown at receipt, before an async hook or another generation can supersede it.
+    if (epoch === generation && params.sessionId === sessionId && activePrompt && used !== undefined) {
+      usageReader!.observeUsage(used);
+    }
     queue = queue.then(async () => {
       if (epoch !== generation || params.sessionId !== sessionId || handingOver) return;
       const owner = stream;
       await request.onProviderStreamEvent?.(params, model);
       if (epoch !== generation || params.sessionId !== sessionId) return;
-      const event = params.update;
       if (event?.sessionUpdate === "usage_update") {
-        if (prompting && activePrompt && activePrompt === promptUsage && Number.isSafeInteger(event.used) && event.used > 0) {
-          activePrompt.used = event.used;
+        if (prompting && activePrompt && activePrompt === promptUsage && used !== undefined) {
+          activePrompt.used = used;
           activePrompt.ordinal++;
         }
         return;
@@ -435,7 +444,7 @@ export function createAntigravityBridge(options: {
     const suffix = prefix ? messages.slice(history.length) : messages;
     const pending = tools.find((entry) => entry.emitted);
     const continuation = pending && suffix[0]?.role === "toolResult" && suffix[0].toolCallId === pending.id
-      && (suffix.length === 1 || (tools.length === 1 && suffix.slice(1).every((message) => message.role === "user")));
+      && suffix.slice(1).every((message) => message.role === "user");
     if (connection && (configuration !== config || !prefix || (prompting ? !continuation || selection !== selectedConfig : !suffix.length || !suffix.every((message) => message.role === "user")))) reset();
     const currentBytes = currentPrompt.reduce((sum, block) => sum + (block.type === "text" ? Buffer.byteLength(block.text) : 0), 0);
     let chunks: string[] | undefined;
@@ -611,11 +620,13 @@ export function createAntigravityBridge(options: {
     const unseen = steer ? suffix.slice(1) : restored ? messages.slice(restored.historyLength) : importedLength ? messages.slice(importedLength) : fresh ? messages : suffix;
     history = structuredClone(messages);
     prompting = true;
-    if (!steer) toolDelivered = false;
-    promptUsage = { ordinal: 0 };
-    publishedGeneration = undefined;
-    publishedOrdinal = 0;
-    reportedUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    if (!steer) {
+      toolDelivered = false;
+      promptUsage = { ordinal: 0 };
+      publishedGeneration = undefined;
+      publishedOrdinal = 0;
+      reportedUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    }
     let response: any, sent: Promise<any> | undefined;
     try {
       const prompt = chunks ? [{ type: "text", text: chunks.at(-1)! }] : promptContent(unseen);
@@ -630,16 +641,17 @@ export function createAntigravityBridge(options: {
       handingOver = !!steer;
       sent = promptResponse = connection!.request("session/prompt", { sessionId, prompt }, { timeoutMs: settings.timeoutMs });
       if (steer) {
-        // A prompt to the busy session ends the parked one; release the tool result only after that
-        // handover, dropping the old prompt's remaining updates.
+        // end_turn hands off the RPC, not the generation: the old tool batch can still be running.
+        // Keep the native baseline until the turn completes; generation IDs deduplicate its usage.
         const handoff = await Promise.race([steer.previous, sent.then(() => undefined, () => undefined)]);
         if (epoch !== generation) return;
         if (handoff?.stopReason !== "end_turn") throw new Error("Antigravity did not hand over the steered turn");
         await queue;
         if (epoch !== generation) return;
         handingOver = false;
-        usageReader!.beginPrompt();
         steer.release();
+        try { emitTool(); }
+        catch (error) { await failContext(error); return; }
       }
       response = await sent;
       await queue;
