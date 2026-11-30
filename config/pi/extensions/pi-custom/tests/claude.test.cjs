@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const { test, before } = require("node:test");
 const { execFileSync } = require("node:child_process");
 const { createHash } = require("node:crypto");
-const { appendFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, utimesSync, writeFileSync } = require("node:fs");
+const { appendFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, statSync, utimesSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { dirname, join, relative } = require("node:path");
 const { pathToFileURL } = require("node:url");
@@ -61,6 +61,7 @@ function harness(t, accountInfo = async () => ({ apiProvider: "firstParty", subs
       emit(message) { queue.push(message); wake?.(); wake = undefined; },
       event(event) { this.emit({ type: "stream_event", parent_tool_use_id: null, event }); },
       close() { closed = true; wake?.(); wake = undefined; },
+      async return() { this.close(); return { done: true, value: undefined }; },
       fail(error) { failure = error; wake?.(); wake = undefined; },
       async interrupt() {},
       async *[Symbol.asyncIterator]() {
@@ -109,7 +110,7 @@ function harness(t, accountInfo = async () => ({ apiProvider: "firstParty", subs
     void (async () => { try { for await (const message of prompt) call.prompts.push(message); } catch {} })();
     return call;
   };
-  const bridge = createClaudeBridge({ cwd: () => directory, sessionId: () => "pi-main", save: (state) => saved.push(state), clear() {}, forkSources: () => [], query, trace: (message) => traces.push(message) });
+  const bridge = createClaudeBridge({ cwd: () => directory, sessionId: () => "pi-main", save: (state) => saved.push(state), clear() { saved.cleared = saved.length; }, forkSources: () => [], query, trace: (message) => traces.push(message) });
   t.after(() => bridge.reset());
   const stream = (messages, options = {}, tools = [tool]) => bridge.streamSimple(model,
     ai.normalizeContext({ systemPrompt: "Use Pi tools only.", tools, messages }), { sessionId: "pi-main", ...options });
@@ -589,7 +590,7 @@ test("other requests extending the main history fork its CC session and remove t
   h.calls[1].text("summary"); h.calls[1].finish();
   assert.equal((await compaction.result()).stopReason, "stop");
   assert.equal(h.saved.length, 1);
-  assert.equal(existsSync(sessions.getSessionPath(h.calls[1].sessionId, directory)), false);
+  await until(() => !existsSync(sessions.getSessionPath(h.calls[1].sessionId, directory)));
   assert.equal(existsSync(sessions.getSessionPath(state.sessionId, directory)), true);
   const warm = h.stream([...history, answer, user("again")], { disableContinuation: true });
   await until(() => h.calls.length === 3);
@@ -603,6 +604,21 @@ test("other requests extending the main history fork its CC session and remove t
   assert.equal(h.calls[3].options.forkSession, undefined);
   h.calls[3].text("again back"); h.calls[3].finish();
   await next.result();
+});
+
+test("a side request that imports history removes its private session once Claude Code exits", { timeout: 10000 }, async (t) => {
+  const h = harness(t);
+  const first = h.stream([user("hello")]);
+  await until(() => h.calls.length === 1);
+  h.calls[0].text("hello back"); h.calls[0].finish();
+  const answer = await first.result();
+  const side = h.stream([user("rewritten"), answer, user("summarize")], { disableContinuation: true });
+  await until(() => h.calls.length === 2);
+  const path = sessions.getSessionPath(h.calls[1].options.resume, directory);
+  assert.equal(statSync(path).mode & 0o777, 0o600);
+  h.calls[1].text("summary"); h.calls[1].finish();
+  await side.result();
+  await until(() => !existsSync(path));
 });
 
 test("a replay that stops at a tool call is closed with its fork", { timeout: 10000 }, async (t) => {
@@ -969,6 +985,14 @@ test("a resume rejected before init retries by rebuilding, never at the same poi
     assert.equal(ai.isRetryableAssistantError(answer), true, answer.errorMessage);
   }
   assert.equal(new Set(resumes).size, 3);
+  // After a restart, the rejected points are gone from the saved state.
+  const restarted = harness(t);
+  restarted.bridge.restore(h.saved.cleared === h.saved.length ? undefined : structuredClone(h.saved.at(-1)));
+  const response = restarted.stream(history);
+  await until(() => restarted.calls.length === 1);
+  assert.deepEqual(restarted.traces, ["rebuild: Pi history changed or no saved session"]);
+  restarted.calls[0].text("rebuilt"); restarted.calls[0].finish();
+  await response.result();
 });
 
 test("Pi's text reaches Claude Code verbatim, without command dispatch or file expansion", { timeout: 10000 }, async (t) => {

@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { query, type Query, type Options } from "@anthropic-ai/claude-agent-sdk";
-import { createSession, getSessionPath } from "cc-session-io";
+import { createSession, getProjectDir, getSessionPath } from "cc-session-io";
 import {
   calculateCost, createAssistantMessageEventStream, getInitialSystemMessage, getSystemMessageText, getCurrentTools, isRetryableAssistantError, resolveTranscript,
   type AssistantMessage, type AssistantMessageEventStream, type Model, type SimpleStreamOptions, type TranscriptContext,
@@ -168,7 +169,20 @@ function writePrefixSession(point: ClaudeSession, tail: any[], model: string, co
   session.importMessages(convertPiMessages(tail, model).anthropicMessages);
   const kept = records.slice(0, end + 1).map((r) => r.sessionId ? { ...r, sessionId: session.sessionId } : r);
   const imported = session.records.map((r, index) => index === 0 ? { ...r, parentUuid: cut } : r);
-  writeFileSync(session.jsonlPath, [...kept, ...imported].map((r) => JSON.stringify(r) + "\n").join(""), { flag: "wx" });
+  writeFileSync(session.jsonlPath, [...kept, ...imported].map((r) => JSON.stringify(r) + "\n").join(""), { flag: "wx", mode: 0o600 });
+  chmodSync(dirname(session.jsonlPath), 0o700);
+  return session.sessionId;
+}
+
+/** A session imported from Pi's history, readable by its owner alone. */
+function importSession(history: any[], cwd: string, model: string, configDir: string | undefined): string {
+  const directory = getProjectDir(cwd, configDir);
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  chmodSync(directory, 0o700);
+  const session = createSession({ projectPath: cwd, model, claudeDir: configDir });
+  session.importMessages(convertPiMessages(history, model).anthropicMessages);
+  session.save();
+  chmodSync(session.jsonlPath, 0o600);
   return session.sessionId;
 }
 
@@ -211,8 +225,8 @@ interface RunningQuery {
   timeoutMs?: number;
   watchdog?: ReturnType<typeof setTimeout>;
   requester?: string;
-  // Set for a fork of the main CC session; its session file is removed when the query ends.
-  fork?: { configDir?: string; sessionId?: string };
+  // A session the bridge made for this query alone, removed once its CLI exits.
+  temp?: { sessionId: string; configDir?: string };
   cwd: string;
   stopped: boolean;
   sawMessage: boolean;
@@ -302,7 +316,9 @@ export function createClaudeBridge(options: {
     const settle = () => {
       if (settled) return;
       settled = true;
-      query?.close();
+      try {
+        query?.close();
+      } catch {}
       q.input.fail(new Error(reason));
       for (const resolve of q.handlers.values()) resolve({ content: [{ type: "text", text: reason }], isError: true });
       q.handlers.clear();
@@ -314,18 +330,27 @@ export function createClaudeBridge(options: {
       void query.interrupt().catch(() => {}).finally(() => { clearTimeout(timer); settle(); });
     } else settle();
     q.removeAbort?.();
-    removeFork(q);
     running.delete(q);
   }
 
-  function removeFork(q: RunningQuery) {
-    if (q.fork?.sessionId) rmSync(getSessionPath(q.fork.sessionId, q.cwd, q.fork.configDir), { force: true });
+  // Once the CLI exited, a session made for this query alone goes.
+  function exited(q: RunningQuery) {
+    try {
+      if (q.temp) rmSync(getSessionPath(q.temp.sessionId, q.cwd, q.temp.configDir), { force: true });
+    } catch {}
   }
 
   // The state file keeps the main point and the recent points, so /tree, a restart or a fork can fork from them.
+  // Points a resume failed from, here or in another bridge, are left out.
   function persist() {
-    if (saved || points.length) options.save({ ...saved ?? { piSessionId: options.sessionId() }, points });
-    else options.clear();
+    const main = saved && !failedPoints.has(saved) ? saved : undefined;
+    const kept = points.filter((point) => !failedPoints.has(point));
+    try {
+      if (main || kept.length) options.save({ ...main ?? { piSessionId: options.sessionId() }, points: kept });
+      else options.clear();
+    } catch (error) {
+      options.trace?.(`state not saved: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   function checkpoint(q: RunningQuery, at: { size: number; tip: string }, pending?: string[]) {
@@ -360,7 +385,9 @@ export function createClaudeBridge(options: {
     const loaded = q.point ?? q.cut;
     if (loaded && !q.responded && (q.failedToLoad || RESUME_FAILURE.test(error.message))) {
       failedPoints.add(loaded);
-      if (q.main && saved === q.point) { saved = undefined; persist(); }
+      if (saved === loaded) saved = undefined;
+      points = points.filter((point) => point !== loaded);
+      persist();
     }
     terminal(q, aborted ? "aborted" : "error", error.message);
     release(q, error.message, true);
@@ -495,7 +522,6 @@ export function createClaudeBridge(options: {
         if (message.type === "system" && message.subtype === "init") {
           q.initialized = true;
           q.sessionId = message.session_id;
-          if (q.fork) q.fork.sessionId = message.session_id;
         }
         if (message.type === "user" && !message.parent_tool_use_id && message.uuid && Array.isArray(message.message.content)) {
           const ids = message.message.content.flatMap((b: any) => b.type === "tool_result" ? [b.tool_use_id] : []);
@@ -538,8 +564,8 @@ export function createClaudeBridge(options: {
         for (const active of [...running]) stop(active, new Error(message));
       } else stop(q, new Error(message));
     } finally {
-      // Leaving the loop waits for the CLI to exit, after it wrote its final records to the fork.
-      removeFork(q);
+      // Leaving the loop waits for the CLI to exit.
+      exited(q);
       reanchor(q);
     }
   }
@@ -590,25 +616,24 @@ export function createClaudeBridge(options: {
     const env = subscriptionEnvironment(request);
     const configuration = digest([model.id, systemPrompt, tools, reasoning, maxTokens, request.thinkingBudgets, request.env, request.headers, request.cacheRetention]);
     const incoming = hashes(messages), tips = chain(incoming);
-    const resultIds = new Set(messages.filter((m) => m.role === "toolResult").map((m) => m.toolCallId));
     // Replays such as cache warming must neither continue nor record the main conversation.
     const side = (request as { disableContinuation?: boolean }).disableContinuation === true;
+    // The query at its tool gap whose history this request extends.
     const owner = side ? undefined : [...running].find((q) => !q.stream && q.requester === request.sessionId
-      && [...q.ids].some((id) => resultIds.has(id)));
-    if (owner && owner.configuration === configuration && startsWith(incoming, hashes(owner.history))
+      && startsWith(incoming, hashes(q.history)));
+    const delta = owner ? messages.slice(owner.history.length) : [];
+    const results = delta.filter((m) => m.role === "toolResult");
+    const answers = new Set(results.map((m) => m.toolCallId));
+    // A continuation is a result for each call of the batch, then input alone.
+    if (owner && owner.configuration === configuration
+      && delta.every((m) => m.role === "toolResult" || isInput(m))
+      && results.length === owner.ids.size && answers.size === owner.ids.size && [...owner.ids].every((id) => answers.has(id))
       && messages.every((m) => m.role !== "toolResult" || !owner.delivered.has(m.toolCallId)
         || owner.delivered.get(m.toolCallId) === resultDigest(m.content, m.isError))) {
-      const delta = messages.slice(owner.history.length);
-      const results = delta.filter((m) => m.role === "toolResult");
-      if (!results.length || [...owner.ids].some((id) => !results.some((m) => m.toolCallId === id))) {
-        const error = new Error("Claude Code continuation is missing tool results");
-        stop(owner, error);
-        throw error;
-      }
       attach(owner, stream, request.signal, request.timeoutMs);
       if (owner.stopped) return;
       owner.history = structuredClone(messages);
-      owner.expect = owner.main && !delta.some(isInput) ? { ids: new Set(results.map((m) => m.toolCallId)), prefix: incoming, gap: false } : undefined;
+      owner.expect = owner.main && !delta.some(isInput) ? { ids: new Set(answers), prefix: incoming, gap: false } : undefined;
       // The stdin write must precede releasing MCP results, so steering reaches this turn.
       for (const message of convertPiMessages(delta.filter(isInput), owner.model.id).anthropicMessages) {
         await owner.input.push(userMessage(message.content as any, "next"));
@@ -632,9 +657,10 @@ export function createClaudeBridge(options: {
     let resume: string | undefined;
     let resumeSessionAt: string | undefined;
     let fork = false;
+    let temp: RunningQuery["temp"];
     const usable = (point: ClaudeSession) => point.cwd === cwd && continues(point, messages, tips)
       && existsSync(getSessionPath(point.sessionId, cwd, request.env?.CLAUDE_CONFIG_DIR));
-    let point = main && saved?.piSessionId === options.sessionId() && usable(saved) ? saved : undefined;
+    let point = main && saved?.piSessionId === options.sessionId() && usable(saved) && !failedPoints.has(saved) ? saved : undefined;
     // Requests that extend a main history at an earlier or another Session's point fork that CC session
     // to reuse its prompt cache; for this Session's main conversation, the fork becomes its own session.
     if (!point) {
@@ -646,6 +672,8 @@ export function createClaudeBridge(options: {
       promptMessages = unseen(point, messages);
       resume = point.sessionId;
       resumeSessionAt = point.lastUuid;
+      // Another request's fork gets its ID up front, so its file can go even before the CLI reports it.
+      if (fork && !main) temp = { sessionId: randomUUID(), configDir: request.env?.CLAUDE_CONFIG_DIR };
       options.trace?.(fork ? "fork: unchanged main history" : "resume: unchanged history");
     } else {
       fork = false;
@@ -663,11 +691,8 @@ export function createClaudeBridge(options: {
         prefixCut = cut;
         options.trace?.("prefix: Pi history changed after a resume point");
       } else if (history.length) {
-        const session = createSession({ projectPath: cwd, model: model.id, claudeDir: request.env?.CLAUDE_CONFIG_DIR });
-        const { anthropicMessages } = convertPiMessages(history, model.id);
-        session.importMessages(anthropicMessages);
-        session.save();
-        resume = session.sessionId;
+        resume = importSession(history, cwd, model.id, request.env?.CLAUDE_CONFIG_DIR);
+        if (!main) temp = { sessionId: resume, configDir: request.env?.CLAUDE_CONFIG_DIR };
         options.trace?.("rebuild: Pi history changed or no saved session");
       } else options.trace?.("start: empty history");
     }
@@ -679,9 +704,7 @@ export function createClaudeBridge(options: {
       input, output: outputFor(model), model, history: structuredClone(messages), configuration,
       ids: new Set(), handlers: new Map(), results: new Map(), blocks: new Map(),
       cwd, main, stopped: false, sawMessage: false, callOutput: 0, recorded: { uses: new Set(), results: new Set() }, delivered: new Map(), requester: request.sessionId, point, cut: prefixCut, replay: side, sessionId: resume,
-      configDir: request.env?.CLAUDE_CONFIG_DIR, generation,
-      // A side fork gets its id up front, so its file can be removed even before the CLI reports it.
-      ...(fork && !main ? { fork: { configDir: request.env?.CLAUDE_CONFIG_DIR, sessionId: randomUUID() } } : {}),
+      configDir: request.env?.CLAUDE_CONFIG_DIR, generation, temp,
     };
     running.add(q);
     attach(q, stream, request.signal, request.timeoutMs);
@@ -728,7 +751,7 @@ export function createClaudeBridge(options: {
       extraArgs: { "strict-mcp-config": null },
       ...(mappedEffort && adaptive ? { effort: mappedEffort as Options["effort"] } : {}),
       thinking,
-      ...(resume ? { resume, resumeSessionAt, ...(fork ? { forkSession: true, ...(q.fork ? { sessionId: q.fork.sessionId } : {}) } : {}) } : { persistSession: main }),
+      ...(resume ? { resume, resumeSessionAt, ...(fork ? { forkSession: true, ...(temp ? { sessionId: temp.sessionId } : {}) } : {}) } : { persistSession: main }),
     };
     let consuming = false;
     try {
@@ -746,8 +769,8 @@ export function createClaudeBridge(options: {
     } catch (error) {
       stop(q, new Error(queryError(error)));
     } finally {
-      // Without consume, wait here for the CLI to exit before removing a fork it created.
-      if (!consuming && q.fork) void Promise.resolve(q.query?.return(undefined)).catch(() => {}).finally(() => removeFork(q));
+      // Without consume, wait here for the CLI to exit.
+      if (!consuming) void Promise.resolve(q.query?.return(undefined)).catch(() => {}).finally(() => exited(q));
     }
   }
 
