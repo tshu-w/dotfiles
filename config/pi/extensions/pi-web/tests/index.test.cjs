@@ -202,6 +202,12 @@ test("an expired copy keeps serving later pages and is refreshed only from offse
 		assert.match(textOf(laterPage), /excerpt-5/);
 		assert.equal((await fetch(args)).details.title, "Page 2");
 		assert.equal(requests(), 2);
+		now += 60 * 60_000;
+		assert.equal(
+			await failure(fetch({ ...args, offset: 5 })),
+			"The earlier fetch of this page has expired. Fetch again from offset=0.",
+		);
+		assert.equal(requests(), 2);
 	} finally {
 		Date.now = clock;
 	}
@@ -225,8 +231,59 @@ test("parallel calls share one fetch; sessions and shutdown do not share content
 	assert.equal((await fetch(args)).details.total, 12, "the first session keeps its own copy");
 	assert.equal(requests(), 1);
 	await shutdown();
-	await fetch({ ...args, offset: 1 });
+	await fetch(args);
 	assert.equal(requests(), 2, "shutdown clears the cache");
+});
+
+test("a later page whose fetched copy is gone asks to start again from offset 0", async () => {
+	const { fetch } = load();
+	const requests = servePage(excerpts);
+	const first = await fetch({ url: "https://paged.example", pattern: "needle", limit: 1 });
+	assert.equal(first.details.nextOffset, 1);
+	for (let i = 0; i < 32; i++) await fetch({ url: `https://other-${i}.example` });
+	const count = requests();
+	assert.equal(
+		await failure(fetch({ url: "https://paged.example", pattern: "needle", offset: 1 })),
+		"The earlier fetch of this page has expired. Fetch again from offset=0.",
+	);
+	assert.equal(requests(), count);
+});
+
+test("a call's cancellation leaves a parallel call for the same URL its shared fetch", async () => {
+	const { fetch } = load();
+	process.env.EXA_API_KEY = "key";
+	let respond;
+	let requests = 0;
+	let aborted = false;
+	global.fetch = async (_url, init) => {
+		requests++;
+		await new Promise((resolve, reject) => {
+			respond = resolve;
+			init.signal.addEventListener("abort", () => {
+				aborted = true;
+				reject(init.signal.reason);
+			});
+		});
+		return json({ results: [{ title: "Shared", text: "body" }] });
+	};
+	const first = new AbortController();
+	const cancelled = fetch({ url: "https://shared.example" }, first.signal);
+	const kept = fetch({ url: "https://shared.example" });
+	await new Promise((resolve) => setImmediate(resolve));
+	first.abort();
+	assert.equal(await failure(cancelled), "Fetch cancelled.");
+	assert.equal(aborted, false);
+	respond();
+	assert.equal(textOf(await kept), "Title: Shared\n\nbody");
+	assert.equal(requests, 1);
+
+	const solo = new AbortController();
+	const soloCall = fetch({ url: "https://solo.example" }, solo.signal);
+	await new Promise((resolve) => setImmediate(resolve));
+	solo.abort();
+	assert.equal(await failure(soloCall), "Fetch cancelled.");
+	assert.equal(aborted, true);
+	assert.equal(requests, 2);
 });
 
 test("every match appears on some page, and no page is truncated", async () => {

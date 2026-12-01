@@ -28,6 +28,8 @@ const DEFAULT_NUM_RESULTS = 5;
 const MAX_NUM_RESULTS = 10;
 const MAX_RESPONSE_BYTES = 2_000_000;
 const FETCH_CACHE_TTL_MS = 5 * 60_000;
+const FETCH_CACHE_MAX_AGE_MS = 60 * 60_000;
+const FETCH_CACHE_MAX_ENTRIES = 32;
 
 interface SearchResult {
 	title: string;
@@ -45,6 +47,13 @@ interface FetchCacheEntry {
 	title: string;
 	content: string;
 	fetchedAt: number;
+}
+
+/** A fetch shared by the calls waiting on it; aborted only once every waiting call is cancelled. */
+interface PendingFetch {
+	promise: Promise<FetchCacheEntry>;
+	controller: AbortController;
+	waiters: number;
 }
 
 const TAVILY_SEARCH_URL = "https://api.tavily.com/search";
@@ -506,7 +515,7 @@ function formatSearchResults(results: SearchResult[]): string {
 
 export default function (pi: ExtensionAPI) {
 	const fetchCache = new Map<string, FetchCacheEntry>();
-	const pendingFetches = new Map<string, Promise<FetchCacheEntry>>();
+	const pendingFetches = new Map<string, PendingFetch>();
 	pi.on("session_shutdown", () => {
 		fetchCache.clear();
 		pendingFetches.clear();
@@ -514,21 +523,47 @@ export default function (pi: ExtensionAPI) {
 
 	function fetchShared(url: string, cacheKey: string, signal?: AbortSignal): Promise<FetchCacheEntry> {
 		// Parallel calls for one URL share a fetch, so their offsets refer to the same content.
+		if (signal?.aborted) return Promise.reject(new Error("Fetch cancelled."));
 		let pending = pendingFetches.get(cacheKey);
 		if (!pending) {
-			const request = fetchUrl(url, signal).then((fetched) => {
-				if (signal?.aborted) throw new Error("Fetch cancelled.");
+			for (const [key, entry] of fetchCache) {
+				if (Date.now() - entry.fetchedAt >= FETCH_CACHE_MAX_AGE_MS) fetchCache.delete(key);
+			}
+			const controller = new AbortController();
+			const promise = fetchUrl(url, controller.signal).then((fetched) => {
+				if (controller.signal.aborted) throw new Error("Fetch cancelled.");
 				if (fetched.error) throw new Error(fetched.error);
 				const result = { title: fetched.title, content: fetched.content, fetchedAt: Date.now() };
-				fetchCache.set(cacheKey, result);
+				if (pendingFetches.get(cacheKey) === created) {
+					fetchCache.delete(cacheKey);
+					fetchCache.set(cacheKey, result);
+					for (const key of fetchCache.keys()) {
+						if (fetchCache.size <= FETCH_CACHE_MAX_ENTRIES) break;
+						fetchCache.delete(key);
+					}
+				}
 				return result;
 			}).finally(() => {
-				if (pendingFetches.get(cacheKey) === request) pendingFetches.delete(cacheKey);
+				if (pendingFetches.get(cacheKey) === created) pendingFetches.delete(cacheKey);
 			});
-			pending = request;
-			pendingFetches.set(cacheKey, pending);
+			const created: PendingFetch = { promise, controller, waiters: 0 };
+			pending = created;
+			pendingFetches.set(cacheKey, created);
 		}
-		return pending;
+		const shared = pending;
+		shared.waiters++;
+		return new Promise((resolve, reject) => {
+			const cancel = () => {
+				if (--shared.waiters === 0) {
+					shared.controller.abort();
+					if (pendingFetches.get(cacheKey) === shared) pendingFetches.delete(cacheKey);
+				}
+				reject(new Error("Fetch cancelled."));
+			};
+			shared.promise.then(resolve, reject).finally(() => signal?.removeEventListener("abort", cancel));
+			if (signal?.aborted) cancel();
+			else signal?.addEventListener("abort", cancel, { once: true });
+		});
 	}
 
 	pi.registerTool({
@@ -636,10 +671,22 @@ export default function (pi: ExtensionAPI) {
 			const sessionId = ctx.sessionManager.getSessionId();
 			onUpdate?.({ content: [{ type: "text", text: `Fetching: ${url}` }], details: { phase: "fetching" } });
 
+			let normalizedUrl: string;
 			try {
-				const normalizedUrl = normalizeUrl(url).url;
-				const cacheKey = JSON.stringify([sessionId, normalizedUrl]);
-				let result = fetchCache.get(cacheKey);
+				normalizedUrl = normalizeUrl(url).url;
+			} catch (err) {
+				throw webError("Web fetch failed", err);
+			}
+			const cacheKey = JSON.stringify([sessionId, normalizedUrl]);
+			let result = fetchCache.get(cacheKey);
+			if (result && Date.now() - result.fetchedAt >= FETCH_CACHE_MAX_AGE_MS) {
+				fetchCache.delete(cacheKey);
+				result = undefined;
+			}
+			if (!result && offset > 0) {
+				throw new Error("The earlier fetch of this page has expired. Fetch again from offset=0.");
+			}
+			try {
 				if (!result || (offset === 0 && Date.now() - result.fetchedAt >= FETCH_CACHE_TTL_MS)) {
 					result = await fetchShared(normalizedUrl, cacheKey, signal);
 				}
