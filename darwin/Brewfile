@@ -148,22 +148,38 @@ cask "feishu"
 cask "flashspace"
 # Website and application blocker
 cask "focus"
+# IBM Plex Mono patched with Nerd Fonts developer icons
 cask "font-blex-mono-nerd-font"
+# Comic Shanns Mono patched with Nerd Fonts developer icons
 cask "font-comic-shanns-mono-nerd-font"
+# Icon font for interface symbols and brand logos
 cask "font-fontawesome"
+# Mincho typeface with extensive coverage of Han ideographs
 cask "font-hanamin"
+# Monospaced typeface for Latin and Cyrillic
 cask "font-ibm-plex-mono"
+# Neo-grotesque sans serif typeface for Latin, Greek and Cyrillic
 cask "font-ibm-plex-sans"
+# Sans serif typeface for Simplified Chinese from the IBM Plex family
 cask "font-ibm-plex-sans-sc"
+# Scotch Roman serif typeface for Latin and Cyrillic
 cask "font-ibm-plex-serif"
+# Sans serif designed for interface text on screens
 cask "font-inter"
+# Intel One Mono patched with Nerd Fonts developer icons
 cask "font-intone-mono-nerd-font"
 cask "tshu-w/malt/font-monolisa-custom"
+# Sans serif typeface for Simplified Chinese
 cask "font-noto-sans-cjk-sc"
+# Serif typeface for Simplified Chinese
 cask "font-noto-serif-cjk-sc"
+# Source Code Pro patched with Nerd Fonts developer icons
 cask "font-sauce-code-pro-nerd-font"
+# Monospaced San Francisco typeface for code and terminals
 cask "font-sf-mono"
+# San Francisco system typeface for Apple platforms
 cask "font-sf-pro"
+# Monospaced Adobe typeface designed for coding
 cask "font-source-code-pro"
 # Web browser
 cask "google-chrome"
