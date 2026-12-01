@@ -62,7 +62,7 @@
       ]
     }
   ],
-  "lastChangelogVersion": "1.5.2",
+  "lastChangelogVersion": "1.7.0",
   "theme": "system",
   "treeFilterMode": "all",
   "doubleEscapeAction": "tree",
@@ -70,7 +70,6 @@
   "terminal": {
     "showTerminalProgress": true
   },
-  "showCacheMissNotices": true,
   "quietStartup": "header",
   "pi-agents": {
     "maxConcurrent": 7,
@@ -109,5 +108,11 @@
   "extensionChangelogVersions": {
     "{\"source\":\"git:github.com/tshu-w/pi-agents\",\"scope\":\"user\"}": "0.6.1",
     "{\"source\":\"npm:@marckrenn/pi-sub-status\",\"scope\":\"user\"}": "1.5.0"
+  },
+  "notices": {
+    "cacheMisses": true,
+    "cacheWarming": true,
+    "compactionCosts": true,
+    "reasoningDrops": true
   }
 }
