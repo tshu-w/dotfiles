@@ -10,7 +10,6 @@ import { PROVIDER_ID } from "./claude/convert.js";
 
 const STATE_DIR = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "pi", "claude-bridge");
 
-// One file per Pi session, overwritten after each turn, so resume state never grows the session file.
 function statePath(piSessionId: string): string {
   return join(STATE_DIR, `${createHash("sha256").update(piSessionId).digest("hex")}.json`);
 }
@@ -54,7 +53,6 @@ export function removeOrphanedStates(stateDir = STATE_DIR, now = Date.now()) {
       return (error as NodeJS.ErrnoException).code === "ENOENT";
     }
   });
-  // A forked Session's state may point into its parent's Claude Code session.
   const sessions = (state: BridgeState) => [state, ...state.points ?? []].flatMap((point) => point.sessionId ? [point] : []);
   const kept = new Set(states.filter((entry) => !orphaned.includes(entry)).flatMap(({ state }) => sessions(state).map((point) => point.sessionId)));
   for (const { path, state } of orphaned) {
@@ -79,7 +77,6 @@ function parentSessionId(sessionFile: string): string | undefined {
 
 type Bridge = ReturnType<typeof createClaudeBridge>;
 
-// Once per process: the first Session's start cleans up after sessions deleted since.
 const ORPHANS_REMOVED = Symbol.for("pi-custom:claude-orphans-removed");
 
 // Sessions in one process share the provider registry, where the last registration wins.
@@ -94,7 +91,6 @@ export function registerClaude(pi: ExtensionAPI) {
     sessionId: () => context!.sessionManager.getSessionId(),
     save: (state) => saveState(state, context!.sessionManager.getSessionFile()),
     clear: () => rmSync(statePath(context!.sessionManager.getSessionId()), { force: true }),
-    // Agents forked with the caller's context start from the caller's CC session.
     forkSources: () => [...bridges.values()].filter((other) => other !== bridge).flatMap((other) => other.points()),
   });
 
@@ -129,14 +125,13 @@ export function registerClaude(pi: ExtensionAPI) {
     context = ctx;
     sessionId = ctx.sessionManager.getSessionId();
     bridges.set(sessionId, bridge);
-    // A fork starts with its parent's history, so it may fork its parent's Claude Code session.
     const parent = event.reason === "fork" && event.previousSessionFile ? parentSessionId(event.previousSessionFile) : undefined;
     bridge.restore(loadState(sessionId), parent && parent !== sessionId ? loadState(parent)?.points ?? [] : []);
   };
   pi.on("session_start", (event, ctx) => {
     if (!(globalThis as Record<symbol, boolean>)[ORPHANS_REMOVED]) {
       (globalThis as Record<symbol, boolean>)[ORPHANS_REMOVED] = true;
-      try { removeOrphanedStates(); } catch { /* cleanup is best effort */ }
+      try { removeOrphanedStates(); } catch {}
     }
     restore(event, ctx);
   });

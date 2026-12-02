@@ -18,19 +18,15 @@ export interface ClaudeSession {
   piSessionId: string;
   sessionId: string;
   cwd: string;
-  // The Pi history the point continues: its length and the digest chained over its message hashes.
   size: number;
   tip: string;
   lastUuid?: string;
-  // The tool calls the prefix ends with were answered in the CC session (an interrupted tool use).
   answered?: boolean;
-  // Digests of the tool results handed to Claude Code as each tool finished, by tool call id.
   delivered?: Record<string, string>;
   // A tool-gap point waits on these tool calls; Claude Code marks them interrupted once its query ends.
   pending?: string[];
 }
 
-// What the state file holds: the main resume point, if any, and the recent points to fork from.
 export interface BridgeState extends Partial<ClaudeSession> {
   piSessionId: string;
   points?: ClaudeSession[];
@@ -40,7 +36,6 @@ function digest(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
-// Exclude timestamps, usage and provider-specific response metadata from continuity checks.
 function hashes(messages: any[]): string[] {
   return messages.map((m) => digest({
     role: m.role,
@@ -59,12 +54,10 @@ function hashes(messages: any[]): string[] {
   }));
 }
 
-// System patches reach Claude Code as user text, so they may follow the resumed prefix.
 function isInput(message: { role: string }): boolean {
   return message.role === "user" || message.role === "system";
 }
 
-// Digests chained over message hashes: entry i names the history up to message i.
 function chain(messageHashes: string[]): string[] {
   const out: string[] = [];
   for (const hash of messageHashes) out.push(digest([out.at(-1) ?? "", hash]));
@@ -83,7 +76,6 @@ function startsWith(history: string[], prefix: string[]): boolean {
   return history.length >= prefix.length && prefix.every((item, index) => history[index] === item);
 }
 
-// Whether `messages` continue the CC session at `point`: results for the tool calls it ends with, then input.
 function continues(point: ClaudeSession, messages: any[], tips: string[]): boolean {
   if (!extendsPoint(point, tips)) return false;
   const last = messages[point.size - 1];
@@ -101,7 +93,6 @@ function continues(point: ClaudeSession, messages: any[], tips: string[]): boole
     && suffix.slice(calls.length).every(isInput);
 }
 
-// Messages after the point that Claude Code has not seen.
 function unseen(point: ClaudeSession, messages: any[]): any[] {
   const suffix = messages.slice(point.size);
   if (!point.answered) return suffix;
@@ -109,7 +100,6 @@ function unseen(point: ClaudeSession, messages: any[]): any[] {
   return start < 0 ? [] : suffix.slice(start);
 }
 
-// What Pi stored for a tool call; a result handed to Claude Code early must match it.
 function resultDigest(content: unknown, isError: boolean | undefined): string {
   return digest({ content, isError: !!isError });
 }
@@ -145,7 +135,6 @@ function endsWithToolCalls(message: any): boolean {
   return message?.role === "assistant" && message.content.some((b: any) => b.type === "toolCall");
 }
 
-// Claude Code's own request records, which a copied prefix leaves out.
 const REQUEST_RECORDS = new Set(["api-request", "api-request-shape", "api-request-blob"]);
 
 // A new session holding Claude Code's records up to the point verbatim, then `tail` imported from Pi,
@@ -174,7 +163,6 @@ function writePrefixSession(point: ClaudeSession, tail: any[], model: string, co
   return session.sessionId;
 }
 
-/** A session imported from Pi's history, readable by its owner alone. */
 function importSession(history: any[], cwd: string, model: string, configDir: string | undefined): string {
   const directory = getProjectDir(cwd, configDir);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -210,22 +198,18 @@ interface RunningQuery {
   sessionId?: string;
   lastUuid?: string;
   main: boolean;
-  // A replay such as cache warming, which is never continued.
   replay: boolean;
   initialized?: boolean;
   // An error result before system/init: the CLI failed while loading the session.
   failedToLoad?: boolean;
-  // The point a prefix session was cut at; a rejected load stops later requests from cutting there.
   cut?: ClaudeSession;
   limitRejected?: boolean;
-  // A refusal or safety stop of the current turn, reported when its result arrives.
   stopError?: string;
   // Inside an API message, whose silence Claude Code's own stream timeout covers.
   streaming?: boolean;
   timeoutMs?: number;
   watchdog?: ReturnType<typeof setTimeout>;
   requester?: string;
-  // A session the bridge made for this query alone, removed once its CLI exits.
   temp?: { sessionId: string; configDir?: string };
   cwd: string;
   stopped: boolean;
@@ -233,18 +217,14 @@ interface RunningQuery {
   responded?: boolean;
   // The current API message has a tool use Claude Code answers itself, after its message_stop.
   skipped?: boolean;
-  // Earlier API calls of this Pi turn (Claude Code may call the API several times per turn).
   prior?: { output: number; cost: AssistantMessage["usage"]["cost"] };
   callOutput: number;
-  // A checkpoint waits until Claude Code has recorded these tool uses or results.
   expect?: { ids: Set<string>; prefix: string[]; gap: boolean };
   // Claude Code marks tool uses as interrupted when their query ends, which drops the turn on resume.
   gap?: { point: ClaudeSession; previous?: ClaudeSession; ids: string[] };
-  // A withdrawn tool-gap point, re-anchored at CC's interrupted tool result once the CLI exits.
   interrupted?: { point: ClaudeSession; previous?: ClaudeSession; ids: string[] };
   configDir?: string;
   generation: number;
-  // The point this query resumed or forked from.
   point?: ClaudeSession;
   recorded: { uses: Set<string>; results: Set<string> };
   delivered: Map<string, string>;
@@ -258,14 +238,12 @@ function samePoint(a: ClaudeSession, b: ClaudeSession): boolean {
   return a.sessionId === b.sessionId && a.lastUuid === b.lastUuid && a.size === b.size && a.tip === b.tip;
 }
 
-// State files written before points were compact carry the full list of message hashes.
 function migrate(point: ClaudeSession & { prefix?: string[] }): ClaudeSession {
   if (!Array.isArray(point.prefix)) return point;
   const { prefix, ...rest } = point;
   return { ...rest, ...anchor(prefix) };
 }
 
-// Points a resume failed from, shared because bridges fork from each other's points.
 const failedPoints = new WeakSet<ClaudeSession>();
 // How Claude Code's print mode reports a session or message it cannot resume.
 const RESUME_FAILURE = /No conversation found|No message found with message\.uuid|Resume rejected by --resume-drops-turn|Failed to resume session|--resume requires a valid session/;
@@ -275,7 +253,6 @@ export function createClaudeBridge(options: {
   sessionId: () => string;
   save: (state: BridgeState) => void;
   clear: () => void;
-  // Checkpoints of other Sessions' bridges that this bridge may fork from.
   forkSources: () => ClaudeSession[];
   query?: typeof query;
   trace?: (message: string) => void;
@@ -284,7 +261,6 @@ export function createClaudeBridge(options: {
   const running = new Set<RunningQuery>();
   const closing = new Map<string, number>();
   let saved: ClaudeSession | undefined;
-  // Recent resume points of the main CC sessions; other requests fork from the longest one they extend.
   let points: ClaudeSession[] = [];
   let generation = 0;
   let billingError: string | undefined;
@@ -303,7 +279,6 @@ export function createClaudeBridge(options: {
     watch(q);
   }
 
-  // Pi's request timeout bounds Claude Code's silence while Pi waits, outside an API message and the tool gap.
   function watch(q: RunningQuery) {
     clearTimeout(q.watchdog);
     if (!q.stream || q.streaming || !q.timeoutMs || q.stopped) return;
@@ -349,8 +324,6 @@ export function createClaudeBridge(options: {
     } catch {}
   }
 
-  // The state file keeps the main point and the recent points, so /tree, a restart or a fork can fork from them.
-  // Points a resume failed from, here or in another bridge, are left out.
   function persist() {
     const main = saved && !failedPoints.has(saved) ? saved : undefined;
     const kept = points.filter((point) => !failedPoints.has(point));
@@ -363,14 +336,12 @@ export function createClaudeBridge(options: {
   }
 
   function checkpoint(q: RunningQuery, at: { size: number; tip: string }, pending?: string[]) {
-    // A tool-gap point also keeps the results already handed over, in case a deliver came first.
     const delivered = pending && q.delivered.size ? { delivered: Object.fromEntries(q.delivered) } : {};
     saved = { piSessionId: options.sessionId(), sessionId: q.sessionId!, cwd: q.cwd, ...at, lastUuid: q.lastUuid, ...pending ? { pending } : {}, ...delivered };
     points = [...points.slice(-(MAX_POINTS - 1)), saved];
     persist();
   }
 
-  // While the main query runs, its CC session is a resume point once a tool step is recorded.
   function settle(q: RunningQuery) {
     const recorded = q.expect?.gap ? q.recorded.uses : q.recorded.results;
     if (!q.expect || !q.sessionId || [...q.expect.ids].some((id) => !recorded.has(id))) return;
@@ -389,8 +360,6 @@ export function createClaudeBridge(options: {
       saved = q.gap.previous;
       persist();
     }
-    // Keep the resume point after an abort or another error, such as a rate limit; the next turn resumes by prefix.
-    // Only a rejected resume invalidates it: other requests stop forking from it, and the main conversation rebuilds.
     const loaded = q.point ?? q.cut;
     if (loaded && !q.responded && (q.failedToLoad || RESUME_FAILURE.test(error.message))) {
       failedPoints.add(loaded);
@@ -430,7 +399,6 @@ export function createClaudeBridge(options: {
     if (value.cache_creation_input_tokens !== undefined) u.cacheWrite = value.cache_creation_input_tokens;
     if (value.cache_creation?.ephemeral_1h_input_tokens !== undefined) u.cacheWrite1h = value.cache_creation.ephemeral_1h_input_tokens;
     calculateCost(q.model, u);
-    // Input and cache tokens describe the context of the last call; output and cost add up.
     u.totalTokens = u.input + u.output + u.cacheRead + u.cacheWrite;
     if (q.prior) {
       u.output += q.prior.output;
@@ -506,10 +474,8 @@ export function createClaudeBridge(options: {
       }
     } else if (event.type === "message_stop" && q.output.content.some((b) => b.type === "toolCall")) {
       q.history.push(structuredClone(q.output));
-      // With a skipped tool use, the gap lacks Claude Code's result for it; the results checkpoint follows.
       if (q.main && !q.skipped) { q.expect = { ids: new Set(q.ids), prefix: hashes(q.history), gap: true }; settle(q); }
       terminal(q, "toolUse");
-      // Nothing continues a replay, so close it rather than leave its CLI waiting for results.
       if (q.replay) stop(q, new Error("Claude Code replay ended at a tool call"), true);
     }
   }
@@ -567,8 +533,6 @@ export function createClaudeBridge(options: {
     } catch (error) {
       const message = queryError(error);
       if (message.startsWith(USAGE_CREDITS_ERROR)) {
-        // A rate-limit event can arrive after toolUse ended the Pi stream.
-        // Block rebuilding that query on the next tool-result continuation.
         billingError = message;
         for (const active of [...running]) stop(active, new Error(message));
       } else stop(q, new Error(message));
@@ -611,7 +575,6 @@ export function createClaudeBridge(options: {
     const startedGeneration = generation;
     const effective = (await request.onPayload?.(payload, model) ?? payload) as typeof payload;
     const { reasoning, maxTokens } = effective;
-    // Like pi-ai's transformMessages, incomplete turns are never replayed.
     const messages = effective.messages.filter((m) =>
       m.role !== "assistant" || (m.stopReason !== "aborted" && m.stopReason !== "error"));
     const tools = effective.tools.slice().sort((a, b) => a.name.localeCompare(b.name));
@@ -625,15 +588,12 @@ export function createClaudeBridge(options: {
     const env = subscriptionEnvironment(request);
     const configuration = digest([model.id, systemPrompt, tools, reasoning, maxTokens, request.thinkingBudgets, request.env, request.headers, request.cacheRetention]);
     const incoming = hashes(messages), tips = chain(incoming);
-    // Replays such as cache warming must neither continue nor record the main conversation.
     const side = (request as { disableContinuation?: boolean }).disableContinuation === true;
-    // The query at its tool gap whose history this request extends.
     const owner = side ? undefined : [...running].find((q) => !q.stream && q.requester === request.sessionId
       && startsWith(incoming, hashes(q.history)));
     const delta = owner ? messages.slice(owner.history.length) : [];
     const results = delta.filter((m) => m.role === "toolResult");
     const answers = new Set(results.map((m) => m.toolCallId));
-    // A continuation is a result for each call of the batch, then input alone.
     if (owner && owner.configuration === configuration
       && delta.every((m) => m.role === "toolResult" || isInput(m))
       && results.length === owner.ids.size && answers.size === owner.ids.size && [...owner.ids].every((id) => answers.has(id))
@@ -658,7 +618,6 @@ export function createClaudeBridge(options: {
       return;
     }
     if (owner) stop(owner, new Error("Pi context changed; rebuilding Claude Code context"));
-    // If no paused query matched and this is the main conversation's next turn, stop any diverging paused main query.
     else if (!side && request.sessionId === options.sessionId()) {
       for (const stale of [...running]) {
         if (stale.main && !stale.stream) stop(stale, new Error("Pi context changed; rebuilding Claude Code context"));
@@ -677,8 +636,6 @@ export function createClaudeBridge(options: {
       && existsSync(getSessionPath(point.sessionId, cwd, request.env?.CLAUDE_CONFIG_DIR));
     // A session whose CLI is still exiting is forked, never resumed in place.
     let point = main && saved?.piSessionId === options.sessionId() && usable(saved) && !failedPoints.has(saved) && !closing.has(saved.sessionId) ? saved : undefined;
-    // Requests that extend a main history at an earlier or another Session's point fork that CC session
-    // to reuse its prompt cache; for this Session's main conversation, the fork becomes its own session.
     if (!point) {
       fork = true;
       point = [...points, ...options.forkSources()].sort((a, b) => b.size - a.size)
@@ -688,16 +645,13 @@ export function createClaudeBridge(options: {
       promptMessages = unseen(point, messages);
       resume = point.sessionId;
       resumeSessionAt = point.lastUuid;
-      // Another request's fork gets its ID up front, so its file can go even before the CLI reports it.
       if (fork && !main) temp = { sessionId: randomUUID(), configDir: request.env?.CLAUDE_CONFIG_DIR };
       options.trace?.(fork ? "fork: unchanged main history" : "resume: unchanged history");
     } else {
       fork = false;
-      // Import only into a new, bridge-owned session. Never overwrite another session's history.
       const split = messages.findLastIndex((m) => !isInput(m)) + 1;
       const history = messages.slice(0, split);
       promptMessages = messages.slice(split);
-      // The longest point the history still extends is kept verbatim; only the changed tail is imported.
       const cut = main ? [...points, ...options.forkSources()].sort((a, b) => b.size - a.size).find((candidate) =>
         candidate.size > 0 && candidate.size < split && !candidate.answered && !failedPoints.has(candidate)
         && candidate.cwd === cwd && extendsPoint(candidate, tips) && !endsWithToolCalls(messages[candidate.size - 1])) : undefined;
@@ -804,7 +758,6 @@ export function createClaudeBridge(options: {
       });
       return stream;
     },
-    // Load this Session's state; a forked Session also inherits its parent's points.
     restore(state?: BridgeState, inherited: ClaudeSession[] = []) {
       const { points: stored, ...top } = state ?? {};
       let own = "sessionId" in top && top.sessionId ? migrate(top as ClaudeSession) : undefined;
@@ -817,12 +770,9 @@ export function createClaudeBridge(options: {
       const kept = (stored ?? []).map(migrate).filter((point) => !point.pending && !(own && samePoint(point, own)));
       saved = own;
       points = [...inherited, ...kept, ...own ? [own] : []].slice(-MAX_POINTS);
-      // Rewrite a state that was re-anchored or still uses the old point format.
       if (state?.pending || (state as { prefix?: unknown } | undefined)?.prefix) persist();
     },
     points: () => points,
-    // Hand a finished tool's result to Claude Code at once, so an abort later in the batch keeps it.
-    // The batch's last result waits for Pi's continuation request, which writes steering input first.
     deliver(toolCallId: string, content: any[], isError: boolean) {
       const q = [...running].find((candidate) => !candidate.stream && candidate.ids.has(toolCallId));
       if (!q || q.delivered.has(toolCallId)) return;
@@ -837,18 +787,15 @@ export function createClaudeBridge(options: {
       if (resolve) { q.handlers.delete(toolCallId); resolve(result); }
       else q.results.set(toolCallId, result);
     },
-    // Compaction replaces only the main conversation's history; leave independent side/fork requests running.
     compact() {
       for (const q of [...running]) if (q.main) stop(q, new Error("Pi session context changed"), true);
     },
-    // /tree: stop the running queries, but keep the points the new branch may fork from.
     navigate() {
       generation++;
       for (const q of [...running]) stop(q, new Error("Pi session context changed"), true);
     },
     reset() {
       generation++;
-      // Stopping first lets a query at a tool gap withdraw its persisted checkpoint.
       for (const q of [...running]) stop(q, new Error("Pi session context changed"), true);
       saved = undefined;
       points = [];

@@ -41,7 +41,6 @@ after(() => {
 	}
 });
 
-// Each test loads its own extension instance, so caches never leak between tests.
 function load() {
 	const tools = new Map();
 	const handlers = new Map();
@@ -59,7 +58,6 @@ const json = (value, status = 200) => new Response(JSON.stringify(value), { stat
 const textOf = (result) => result.content[0].text;
 const failure = (promise) => promise.then(() => assert.fail("expected a tool error"), (error) => error.message);
 
-// Serves one page through Exa and returns a counter of provider requests.
 function servePage(text, title = "Page") {
 	process.env.EXA_API_KEY = "key";
 	let requests = 0;
@@ -76,7 +74,6 @@ test("search returns sources from each provider", async () => {
 	const { search } = load();
 	for (const [key, body, expected] of [
 		["EXA_API_KEY", { results: [{ title: "Exa", url: "https://a.example", highlights: ["one", "two"] }] }, "- Exa — https://a.example\n  Snippet: one … two"],
-		// Terminal control characters from providers never reach the output.
 		["TAVILY_API_KEY", { results: [{ title: "Tav\u001bily", url: "https://b.example", content: "first\u001b\nsecond\u0007" }] }, "- Tavily — https://b.example\n  Snippet: first second"],
 		["JINA_API_KEY", { data: [{ title: "Jina", url: "https://c.example", description: "found" }] }, "- Jina — https://c.example\n  Snippet: found"],
 	]) {
@@ -187,6 +184,18 @@ test("pattern search pages through excerpts of one fetched copy", async () => {
 	assert.equal(requests(), 1, "every page and pattern reads the same fetched copy");
 });
 
+test("pattern search keeps excerpt slices aligned past case-expanding characters", async () => {
+	const { fetch } = load();
+	servePage(`${"İ".repeat(250)}[Needle]${"z".repeat(250)}`);
+	const aligned = await fetch({ url: "https://unicode.example", pattern: "[needle]" });
+	assert.equal(aligned.details.total, 1);
+	assert.match(textOf(aligned), /İ\[Needle\]z/);
+
+	const folded = await fetch({ url: "https://unicode.example", pattern: "i\u0307", limit: 1 });
+	assert.ok(folded.details.total >= 1);
+	assert.match(textOf(folded), /İ/);
+});
+
 test("an expired copy keeps serving later pages and is refreshed only from offset 0", async () => {
 	const { fetch } = load();
 	const requests = servePage(excerpts);
@@ -290,9 +299,7 @@ test("every match appears on some page, and no page is truncated", async () => {
 	const { fetch } = load();
 	const id = (i) => String(i).padStart(3, "0");
 	for (const [name, text, limit] of [
-		// Excerpts too long for one page: the page shrinks instead of cutting an excerpt.
 		["tall", Array.from({ length: 30 }, (_, i) => `${"\n".repeat(250)}${id(i)}:needle${"\n".repeat(250)}`).join(""), 100],
-		// Matches closer together than the excerpt context.
 		["dense", Array.from({ length: 30 }, (_, i) => `${id(i)}:needle${"x".repeat(90)}`).join(""), 2],
 	]) {
 		servePage(text);

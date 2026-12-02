@@ -139,7 +139,6 @@ export async function createAcpConnection(cwd: string, callbacks: AcpCallbacks, 
     entry.timer = setTimeout(() => close(new Error(`ACP request timed out: ${entry.method}`)), entry.timeoutMs);
   }
 
-  // Prompt timeouts measure silence, excluding Pi's tool/approval gap; never total wall time.
   function setPromptWatchdog(sessionId: string, options: { timeoutMs?: number }) {
     for (const entry of pending.values()) {
       if (entry.method !== "session/prompt" || entry.sessionId !== sessionId) continue;

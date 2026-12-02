@@ -4,7 +4,6 @@ import { rewriteToolReferences } from "../tool-references.js";
 import { withoutPiDefaults } from "../system-prompt.js";
 
 export async function buildClaudeSystemPrompt(message: SystemMessage | undefined, names: Map<string, string>): Promise<Options["systemPrompt"]> {
-  // Forced prompts and auxiliary requests are opaque, exact replacements.
   if (!message?.sections) return message ? getSystemMessageText(message) : "";
   const sections = withoutPiDefaults(message.sections);
   for (const name of ["tools", "rules", "skills"]) {

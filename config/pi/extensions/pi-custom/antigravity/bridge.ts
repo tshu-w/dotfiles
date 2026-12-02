@@ -15,7 +15,6 @@ import { createNativeUsageReader, type NativeUsageSnapshot } from "./usage.js";
 import { rewriteToolReferences } from "../tool-references.js";
 import { withoutPiDefaults } from "../system-prompt.js";
 
-// Resolve the public export from Pi's canonical package, outside extension aliases.
 const aiPackage = findPackageJSON("@earendil-works/pi-ai", pathToFileURL(join(getPackageDir(), "package.json")))!;
 const estimateExport = JSON.parse(readFileSync(aiPackage, "utf8")).exports["./utils/*"].import.replace("*", "estimate");
 const { estimateMessageTokens } = createRequire(aiPackage)(estimateExport);
@@ -33,7 +32,6 @@ function estimateAdmissionTokens(message: any): number {
   if (message.role === "system") {
     tokens = estimateMessageTokens({ ...message, content: ascii(message.content), toolsAdded: undefined });
     if (message.toolsAdded.length) {
-      // Keep schema punctuation and separate rounding without rewriting JSON keys.
       tokens += estimateMessageTokens({ role: "user", content: ascii(JSON.stringify(message.toolsAdded)), timestamp: 0 });
     }
   } else {
@@ -44,7 +42,6 @@ function estimateAdmissionTokens(message: any): number {
     });
     tokens = estimateMessageTokens({ ...message, content });
   }
-  // Only the estimate changes: non-ASCII code points count once, not UTF-16 units.
   return tokens + nonAscii;
 }
 
@@ -61,7 +58,6 @@ function supportsHistory(version: unknown): boolean {
   return !match[4];
 }
 
-// Usage and timestamps do not change the conversation being continued.
 function historyKey(messages: any[]): string {
   return digest(messages.map(({ role, content, toolCallId, toolName, isError }) => ({ role, content, toolCallId, toolName, isError })));
 }
@@ -128,7 +124,7 @@ function geminiRoot(cwd: string, overrides?: Record<string, string>) {
 
 export interface BridgeState {
   sessionId: string;
-  appDataDir?: string; // Legacy isolated-profile checkpoints are rejected.
+  appDataDir?: string;
   imported?: true;
   configuration: string;
   historyLength: number;
@@ -258,7 +254,6 @@ export function createAntigravityBridge(options: {
       reset(aborted);
       return;
     }
-    // Fence model/tool callbacks, but keep RPC replies alive for cancellation.
     const epoch = ++generation, active = connection!, id = sessionId!, response = promptResponse!, pending = tools;
     let confirmed = false;
     try {
@@ -268,7 +263,7 @@ export function createAntigravityBridge(options: {
       const acknowledgement = await active.request("session/close", { sessionId: id });
       if (!acknowledgement || typeof acknowledgement !== "object" || Array.isArray(acknowledgement)) throw aborted;
       confirmed = true;
-    } catch { /* Unconfirmed cancellation must not enable another attempt. */ }
+    } catch {}
     for (const tool of pending) tool.reject(aborted);
     if (epoch === generation) {
       connection = undefined;
@@ -288,7 +283,6 @@ export function createAntigravityBridge(options: {
       || (publishedGeneration !== undefined && snapshot.generationIndex <= publishedGeneration))) {
       throw new Error("Antigravity native usage unavailable");
     }
-    // Later tool calls from an already published generation have no request of their own.
     const current = options.independent ? delta : snapshot.generationIndex === publishedGeneration
       ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } : snapshot;
     Object.assign(output!.usage, {
@@ -326,7 +320,6 @@ export function createAntigravityBridge(options: {
     const activePrompt = promptUsage;
     const event = params.update;
     const used = event?.sessionUpdate === "usage_update" && Number.isSafeInteger(event.used) && event.used > 0 ? event.used : undefined;
-    // Capture the breakdown at receipt, before an async hook or another generation can supersede it.
     if (epoch === generation && params.sessionId === sessionId && activePrompt && used !== undefined) {
       usageReader!.observeUsage(used);
     }
@@ -453,8 +446,6 @@ export function createAntigravityBridge(options: {
       const text = currentPrompt.map(block => block.text).join("");
       if (!text.isWellFormed()) throw new Error("Antigravity cannot import this history. Compact with another model or start a new conversation.");
       chunks = splitPromptText(text);
-      // Rebuild the complete source history into a fresh stopped target, never
-      // append chunks to the database of a live or restored session.
       reset();
     }
     const epoch = generation;
@@ -552,9 +543,8 @@ export function createAntigravityBridge(options: {
         importedLength = boundary;
         importedLosses = prepared.losses;
       } catch (error) {
-        // Native owns the shared profile and summaries; retain failed new sessions.
         if (created) {
-          try { await created.close(); } catch { /* An unconfirmed writer stop grants no write or cleanup authority. */ }
+          try { await created.close(); } catch {}
         }
         if (epoch !== generation || settings.signal?.aborted) throw new DOMException("Antigravity history import aborted", "AbortError");
         throw error;
@@ -610,7 +600,6 @@ export function createAntigravityBridge(options: {
       history = structuredClone(messages);
       if (suffix.length > 1) steer = { release, previous: promptResponse! };
       else {
-        // Attach the next Pi stream before releasing the parked MCP response.
         connection!.setPromptWatchdog(sessionId!, { timeoutMs: settings.timeoutMs });
         release();
         emitTool();

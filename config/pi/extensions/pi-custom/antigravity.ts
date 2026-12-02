@@ -27,7 +27,7 @@ function logContextFailure(reason: string) {
   try {
     mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
     appendFileSync(join(STATE_DIR, "native-errors.log"), `${new Date().toISOString()} ${reason}\n`, { mode: 0o600 });
-  } catch { /* A diagnostic failure must not change the provider error. */ }
+  } catch {}
 }
 
 export function registerAntigravity(pi: ExtensionAPI) {
@@ -118,7 +118,6 @@ export function registerAntigravity(pi: ExtensionAPI) {
     },
     streamSimple,
   });
-  // A successor may resume the same native session, so wait until the old agy process exits.
   const release = async () => {
     const closing = [bridge.reset(), ...[...temporaries].map((temporary) => temporary.reset())];
     temporaries.clear();

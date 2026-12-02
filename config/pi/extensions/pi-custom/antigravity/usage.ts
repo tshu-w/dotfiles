@@ -216,7 +216,6 @@ export function createNativeUsageReader(profile: string, sessionId: string) {
       witnesses: observed.map(row => ({ index: row.usage.index, witness: row.witness, status: row.context.status })) };
   }
   function remember(result: ReturnType<typeof snapshot>): NativeUsageSnapshot {
-    // Publish evidence only after transaction rollback and close both succeed.
     for (const { index, witness, status } of result.witnesses) {
       if (witness) verifiedContexts.set(index, witness);
       else if (status !== "intact") verifiedContexts.delete(index);
@@ -247,7 +246,7 @@ export function createNativeUsageReader(profile: string, sessionId: string) {
           if (candidate.witness && total(candidate.usage) === used) return candidate;
         });
         if (row?.witness) verifiedContexts.set(row.usage.index, row.witness);
-      } catch { /* Best effort; the tool and completion checks still require evidence. */ }
+      } catch {}
     },
     readTool(name: string, args: unknown, declaresToolSummary: boolean): NativeUsageSnapshot {
       const result = transaction(db => {
@@ -285,8 +284,6 @@ export function createNativeUsageReader(profile: string, sessionId: string) {
         if (candidates.length !== 1 || candidates[0] !== generations.at(-1) || total(candidates[0].usage) <= 0) unavailable();
         return { key: pair.key, ...snapshot(generations, candidates[0].usage) };
       });
-      // A failed transaction/close must never consume a call. Successful reads
-      // allocate one native call to one callback, even before another DB update.
       consumedCalls.add(result.key);
       return remember(result);
     },
@@ -294,8 +291,6 @@ export function createNativeUsageReader(profile: string, sessionId: string) {
       return remember(transaction(db => {
         if (!Number.isSafeInteger(used) || used < 0) unavailable();
         const { generations } = fresh(db, false), candidates = generations.filter(row => total(row.usage) === used);
-        // Arithmetic and ordering only; the bridge must additionally require a
-        // fresh owned usage_update ordinal. This is not a native generation ID.
         if (candidates.length !== 1 || candidates[0] !== generations.at(-1)) unavailable();
         return snapshot(generations, candidates[0].usage);
       }));

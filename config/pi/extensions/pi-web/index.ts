@@ -1,14 +1,3 @@
-/**
- * pi-web — Web search and fetch for Pi.
- *
- * Search: Exa → Tavily → Jina Search (uses whichever keys are available).
- * Fetch: Exa contents → Jina Reader.
- *
- * Tools:
- *   web_search — search the web and return sources + snippets
- *   web_fetch  — fetch readable text/markdown
- */
-
 import type { ExtensionAPI, Theme, TruncationResult } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
@@ -49,7 +38,6 @@ interface FetchCacheEntry {
 	fetchedAt: number;
 }
 
-/** A fetch shared by the calls waiting on it; aborted only once every waiting call is cancelled. */
 interface PendingFetch {
 	promise: Promise<FetchCacheEntry>;
 	controller: AbortController;
@@ -80,7 +68,6 @@ function sliceChars(value: string, max: number): string {
 }
 
 function sanitizeExternalText(value: string): string {
-	// Preserve text layout while removing terminal control sequences.
 	// eslint-disable-next-line no-control-regex
 	return value.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, "");
 }
@@ -280,7 +267,6 @@ async function searchWithFallback(
 	const errors: string[] = [];
 	let hadEmptyResult = false;
 
-	// 1. Exa direct API
 	const exaKey = getExaKey();
 	if (exaKey) {
 		try {
@@ -293,7 +279,6 @@ async function searchWithFallback(
 		}
 	}
 
-	// 2. Tavily
 	const tavilyKey = getTavilyKey();
 	if (tavilyKey) {
 		try {
@@ -306,7 +291,6 @@ async function searchWithFallback(
 		}
 	}
 
-	// 3. Jina Search
 	const jinaKey = getJinaKey();
 	if (jinaKey) {
 		try {
@@ -430,7 +414,6 @@ async function readBodyLimited(res: Response, maxBytes: number): Promise<string>
 				result += decoder.decode();
 				break;
 			}
-			// Reject oversized source bytes before decoding or returning partial text.
 			bytes += value.byteLength;
 			if (bytes > maxBytes) {
 				await reader.cancel("response body too large");
@@ -446,9 +429,24 @@ async function readBodyLimited(res: Response, maxBytes: number): Promise<string>
 
 async function findInContent(content: string, pattern: string, signal?: AbortSignal, contextChars = 200): Promise<string[]> {
 	const normalizedPattern = pattern.trim();
-
 	const lower = content.toLowerCase();
 	const patLower = normalizedPattern.toLowerCase();
+	let lowerStarts: number[] | undefined;
+	let lowerEnds: number[] | undefined;
+	if (lower.length !== content.length) {
+		lowerStarts = [];
+		lowerEnds = [];
+		let src = 0;
+		for (const ch of content) {
+			const end = src + ch.length;
+			for (let i = ch.toLowerCase().length; i > 0; i--) {
+				lowerStarts.push(src);
+				lowerEnds.push(end);
+			}
+			src = end;
+		}
+	}
+
 	const matches: string[] = [];
 	let start = 0;
 	let lastTo = -1;
@@ -459,14 +457,16 @@ async function findInContent(content: string, pattern: string, signal?: AbortSig
 		if (signal?.aborted) throw new Error("Fetch cancelled.");
 		const idx = lower.indexOf(patLower, start);
 		if (idx < 0) break;
-		const from = Math.max(0, idx - contextChars);
-		const to = Math.min(content.length, idx + normalizedPattern.length + contextChars);
-		// Skip only matches already fully visible in the previous bounded excerpt.
-		if (idx + normalizedPattern.length > lastTo) {
+		const matchEndLower = idx + patLower.length;
+		const srcStart = lowerStarts ? lowerStarts[idx]! : idx;
+		const srcEnd = lowerEnds ? lowerEnds[matchEndLower - 1]! : matchEndLower;
+		const from = Math.max(0, srcStart - contextChars);
+		const to = Math.min(content.length, srcEnd + contextChars);
+		if (srcEnd > lastTo) {
 			matches.push(content.slice(from, to));
 			lastTo = to;
 		}
-		start = idx + normalizedPattern.length;
+		start = matchEndLower;
 	}
 
 	return matches;
@@ -482,7 +482,6 @@ async function excerptPage(title: string, content: string, pattern: string, exce
 				: `No matches for ${JSON.stringify(pattern)}.`;
 		return `Title: ${title}\n\n${summary}`;
 	};
-	// Keep whole excerpts together so the continuation never skips hidden results.
 	let output = formatPage();
 	while (page.length > 1 && truncateHead(output).truncated) {
 		page.pop();
@@ -522,7 +521,6 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	function fetchShared(url: string, cacheKey: string, signal?: AbortSignal): Promise<FetchCacheEntry> {
-		// Parallel calls for one URL share a fetch, so their offsets refer to the same content.
 		if (signal?.aborted) return Promise.reject(new Error("Fetch cancelled."));
 		let pending = pendingFetches.get(cacheKey);
 		if (!pending) {

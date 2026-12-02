@@ -5,7 +5,6 @@ import { DatabaseSync } from "node:sqlite";
 import type { JsonObject, JsonValue, Message } from "@earendil-works/pi-ai";
 
 export const MAX_PROMPT_TEXT_BYTES = 185_000;
-// Revision covers lossless history projection and per-item normalization.
 export const HISTORY_IMPORT_POLICY = { revision: 6 } as const;
 export const PROMPT_TOO_LONG = "Antigravity prompt is too long. Shorten the input or use another model.";
 
@@ -47,7 +46,6 @@ function resultTextLimit(isError: boolean): number {
   return 48 * 1024 - (isError ? Buffer.byteLength("Encountered error in tool execution: ") : 0);
 }
 
-// JSON encoding must not replace strings or normalize numeric values.
 function losslessJson(value: JsonValue): boolean {
   if (typeof value === "string") return value.isWellFormed();
   if (typeof value === "number") return Number.isFinite(value) && !Object.is(value, -0);
@@ -56,12 +54,9 @@ function losslessJson(value: JsonValue): boolean {
     : Object.entries(value).every(([key, item]) => key.isWellFormed() && losslessJson(item));
 }
 
-// Bound only the target copy, keeping the source tail (including Pi continuation
-// notices), exact omitted bytes and complete UTF-8 characters.
 function truncateText(text: string, limit: number): string {
   if (Buffer.byteLength(text, "utf8") <= limit) return text;
   const bytes = Buffer.from(text, "utf8");
-  // The total byte count reserves enough digits for the smaller omitted count.
   const budget = limit - Buffer.byteLength(`\n\n${formatOmission(bytes.length, "byte")}\n\n`);
   let head = Math.floor(budget / 2), tail = bytes.length - Math.ceil(budget / 2);
   while ((bytes[head] & 0xc0) === 0x80) head--;

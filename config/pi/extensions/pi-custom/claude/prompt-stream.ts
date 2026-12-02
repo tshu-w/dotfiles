@@ -25,7 +25,7 @@ export function makePromptStream(): PromptStream {
         }
         if (failure) throw failure;
         const item = queue.shift();
-        if (!item) return; // ended and drained
+        if (!item) return;
         inflight = item;
         try {
           yield item.msg;
