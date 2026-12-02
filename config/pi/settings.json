@@ -17,15 +17,6 @@
   ],
   "packages": [
     {
-      "source": "git:github.com/anthropics/skills",
-      "extensions": [],
-      "skills": [
-        "skills/pdf/**"
-      ],
-      "prompts": [],
-      "themes": []
-    },
-    {
       "source": "git:github.com/tshu-w/pi-control"
     },
     {
@@ -60,6 +51,10 @@
       "skills": [
         "skills/chinese-web-typography"
       ]
+    },
+    {
+      "source": "git:github.com/backnotprop/pstack",
+      "skills": []
     }
   ],
   "lastChangelogVersion": "1.7.0",
