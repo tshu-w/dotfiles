@@ -220,7 +220,6 @@ export function claimPackageUpdate(statePath: string, lockPath: string, now: num
 
 const PACKAGE_UPDATE_COMMANDS = [
   { command: "pi", args: ["update", "--extensions"] },
-  { command: "npm", args: ["update", "-g", "@browserbridge/bbx"] },
 ] as const;
 
 // Skip `pi update --extensions` while any git package clone has work that its
