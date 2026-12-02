@@ -675,6 +675,117 @@ test("requests extending the running main query at its tool gap fork there with 
   assert.equal((await side.result()).stopReason, "stop");
 });
 
+test("diverging history at a tool gap stops the old main query so later turns resume", { timeout: 10000 }, async (t) => {
+  const h = harness(t), history = [user("compact me")];
+  const first = h.stream(history);
+  await until(() => h.calls.length === 1);
+  const oldQuery = h.calls[0];
+  oldQuery.tools(["call-compact"]); oldQuery.record(["call-compact"], "uuid-gap");
+  await first.result();
+
+  // Compaction replaces history so it no longer extends the paused tool-gap query.
+  const compacted = [user("compacted summary")];
+  const second = h.stream(compacted);
+  await until(() => h.calls.length === 2);
+  assert.equal(oldQuery.closed, true);
+  assert.equal(h.calls[1].options.persistSession, true);
+  h.calls[1].text("after compact"); h.calls[1].finish();
+  const secondAnswer = await second.result();
+  assert.equal(secondAnswer.stopReason, "stop");
+
+  // The next turn resumes the new main session instead of rebuilding every turn.
+  const third = h.stream([...compacted, secondAnswer, user("follow up")]);
+  await until(() => h.calls.length === 3);
+  assert.equal(h.calls[2].options.resume, h.calls[1].sessionId);
+  assert.equal(h.calls[2].options.forkSession, undefined);
+  h.calls[2].text("resumed"); h.calls[2].finish();
+  assert.equal((await third.result()).stopReason, "stop");
+});
+
+test("continuing a concurrent same-session tool gap leaves the paused main query intact", { timeout: 10000 }, async (t) => {
+  const h = harness(t), mainHistory = [user("main task")];
+  const mainTurn = h.stream(mainHistory);
+  await until(() => h.calls.length === 1);
+  const mainQuery = h.calls[0];
+
+  // Start a concurrent same-session request while main is still streaming, then pause both at tool gaps.
+  const forkHistory = [user("fork task")];
+  const forkTurn = h.stream(forkHistory);
+  await until(() => h.calls.length === 2);
+  const forkQuery = h.calls[1];
+  const forkClient = await forkQuery.client();
+  mainQuery.tools(["call-main"]);
+  await mainTurn.result();
+  forkQuery.tools(["call-fork"]);
+  const forkAnswer = await forkTurn.result();
+  const forkMcp = callTool(forkClient, "call-fork");
+
+  // Continuing the fork must resume the fork query and leave the paused main query open.
+  const forkCont = h.stream([...forkHistory, forkAnswer, result("call-fork", "fork output")]);
+  assert.equal((await forkMcp).content[0].text, "fork output");
+  assert.equal(mainQuery.closed, false);
+  assert.equal(h.calls.length, 2);
+  forkQuery.tools(["call-fork-2"]);
+  const forkAnswer2 = await forkCont.result();
+
+  // Rebuilding the fork on a configuration change must stop only the fork and keep the paused main query open.
+  const forkRebuild = h.stream([...forkHistory, forkAnswer, result("call-fork", "fork output"), forkAnswer2, result("call-fork-2", "fork output 2")], { maxTokens: 1024 });
+  await until(() => h.calls.length === 3);
+  await until(() => forkQuery.closed);
+  assert.equal(mainQuery.closed, false);
+  h.calls[2].text("fork rebuilt"); h.calls[2].finish();
+  assert.equal((await forkRebuild.result()).stopReason, "stop");
+});
+
+test("a paused main query whose CLI is still exiting is forked instead of resumed in place", { timeout: 10000 }, async (t) => {
+  const h = harness(t), u1 = user("turn 1");
+  const first = h.stream([u1]);
+  await until(() => h.calls.length === 1);
+  h.calls[0].text("answer 1"); h.calls[0].finish();
+  const a1 = await first.result();
+  await until(() => h.calls[0].closed);
+
+  // Second turn resumes the same CC session and pauses at a tool gap with a slow exit.
+  const second = h.stream([u1, a1, user("turn 2")]);
+  await until(() => h.calls.length === 2);
+  const paused = h.calls[1];
+  assert.equal(paused.options.resume, h.calls[0].sessionId);
+  let releaseInterrupt;
+  paused.interrupt = () => new Promise((resolve) => { releaseInterrupt = resolve; });
+  paused.tools(["call-2"]);
+  await second.result();
+
+  // A diverging history that still matches the earlier checkpoint must fork while the old CLI is exiting.
+  const third = h.stream([u1, a1, user("branch 2")]);
+  await until(() => h.calls.length === 3);
+  assert.equal(paused.closed, false);
+  assert.equal(h.calls[2].options.resume, h.calls[0].sessionId);
+  assert.equal(h.calls[2].options.forkSession, true);
+  releaseInterrupt();
+  await until(() => paused.closed);
+  h.calls[2].text("branched"); h.calls[2].finish();
+  assert.equal((await third.result()).stopReason, "stop");
+});
+
+test("compact stops only the main query and leaves independent side/fork requests running", { timeout: 10000 }, async (t) => {
+  const h = harness(t);
+  const mainTurn = h.stream([user("main")]);
+  await until(() => h.calls.length === 1);
+  const mainQuery = h.calls[0];
+  mainQuery.tools(["call-main"]);
+  await mainTurn.result();
+
+  const sideTurn = h.stream([user("side")], { sessionId: "side" });
+  await until(() => h.calls.length === 2);
+  const sideQuery = h.calls[1];
+
+  h.bridge.compact();
+  await until(() => mainQuery.closed);
+  assert.equal(sideQuery.closed, false);
+  sideQuery.text("side ok"); sideQuery.finish();
+  assert.equal((await sideTurn.result()).stopReason, "stop");
+});
+
 test("a tool-gap point restored after a hard exit resumes at Claude Code's interrupted result", { timeout: 10000 }, async (t) => {
   const h = harness(t), history = [user("tool")];
   const first = h.stream(history);

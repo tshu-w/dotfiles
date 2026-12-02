@@ -248,6 +248,7 @@ interface RunningQuery {
   point?: ClaudeSession;
   recorded: { uses: Set<string>; results: Set<string> };
   delivered: Map<string, string>;
+  closing?: string;
   removeAbort?: () => void;
 }
 
@@ -281,6 +282,7 @@ export function createClaudeBridge(options: {
 }) {
   const runQuery = options.query ?? query;
   const running = new Set<RunningQuery>();
+  const closing = new Map<string, number>();
   let saved: ClaudeSession | undefined;
   // Recent resume points of the main CC sessions; other requests fork from the longest one they extend.
   let points: ClaudeSession[] = [];
@@ -329,12 +331,19 @@ export function createClaudeBridge(options: {
       const timer = setTimeout(settle, 2000);
       void query.interrupt().catch(() => {}).finally(() => { clearTimeout(timer); settle(); });
     } else settle();
+    if (q.sessionId && q.query && !q.closing) {
+      q.closing = q.sessionId;
+      closing.set(q.closing, (closing.get(q.closing) ?? 0) + 1);
+    }
     q.removeAbort?.();
     running.delete(q);
   }
 
-  // Once the CLI exited, a session made for this query alone goes.
+  // Once the CLI exited: its session may be resumed in place again, and a session made for it alone goes.
   function exited(q: RunningQuery) {
+    const id = q.closing;
+    q.closing = undefined;
+    if (id) closing.get(id)! > 1 ? closing.set(id, closing.get(id)! - 1) : closing.delete(id);
     try {
       if (q.temp) rmSync(getSessionPath(q.temp.sessionId, q.cwd, q.temp.configDir), { force: true });
     } catch {}
@@ -649,6 +658,12 @@ export function createClaudeBridge(options: {
       return;
     }
     if (owner) stop(owner, new Error("Pi context changed; rebuilding Claude Code context"));
+    // If no paused query matched and this is the main conversation's next turn, stop any diverging paused main query.
+    else if (!side && request.sessionId === options.sessionId()) {
+      for (const stale of [...running]) {
+        if (stale.main && !stale.stream) stop(stale, new Error("Pi context changed; rebuilding Claude Code context"));
+      }
+    }
 
     const main = !side && request.sessionId === options.sessionId() && ![...running].some((q) => q.main);
     const cwd = options.cwd();
@@ -660,7 +675,8 @@ export function createClaudeBridge(options: {
     let temp: RunningQuery["temp"];
     const usable = (point: ClaudeSession) => point.cwd === cwd && continues(point, messages, tips)
       && existsSync(getSessionPath(point.sessionId, cwd, request.env?.CLAUDE_CONFIG_DIR));
-    let point = main && saved?.piSessionId === options.sessionId() && usable(saved) && !failedPoints.has(saved) ? saved : undefined;
+    // A session whose CLI is still exiting is forked, never resumed in place.
+    let point = main && saved?.piSessionId === options.sessionId() && usable(saved) && !failedPoints.has(saved) && !closing.has(saved.sessionId) ? saved : undefined;
     // Requests that extend a main history at an earlier or another Session's point fork that CC session
     // to reuse its prompt cache; for this Session's main conversation, the fork becomes its own session.
     if (!point) {
@@ -820,6 +836,10 @@ export function createClaudeBridge(options: {
       const resolve = q.handlers.get(toolCallId);
       if (resolve) { q.handlers.delete(toolCallId); resolve(result); }
       else q.results.set(toolCallId, result);
+    },
+    // Compaction replaces only the main conversation's history; leave independent side/fork requests running.
+    compact() {
+      for (const q of [...running]) if (q.main) stop(q, new Error("Pi session context changed"), true);
     },
     // /tree: stop the running queries, but keep the points the new branch may fork from.
     navigate() {
