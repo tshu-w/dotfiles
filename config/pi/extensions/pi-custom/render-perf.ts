@@ -6,8 +6,6 @@
 // path in the frame diff and makes typing latency grow with transcript
 // length. A bounded two-generation memo returns stable string references,
 // so steady-state frames drop to pointer work. Scrollback stays complete.
-//
-// Controlled through the pi-custom preferences panel.
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { Component, TUI } from "@earendil-works/pi-tui";
@@ -20,14 +18,8 @@ const emptyWidget: Component = {
   invalidate: () => {},
 };
 
-export interface RenderPerfControl {
-  setEnabled(value: boolean): void;
-}
-
-export function registerRenderPerf(pi: ExtensionAPI, initiallyEnabled = true): RenderPerfControl {
-  let enabled = initiallyEnabled;
+export function registerRenderPerf(pi: ExtensionAPI): void {
   let restoreFns: Array<() => void> = [];
-  let activeTui: TUI | undefined;
 
   let memoNew = new Map<string, string>();
   let memoOld = new Map<string, string>();
@@ -35,7 +27,6 @@ export function registerRenderPerf(pi: ExtensionAPI, initiallyEnabled = true): R
   const restoreAll = () => {
     for (const restore of restoreFns) restore();
     restoreFns = [];
-    activeTui = undefined;
   };
 
   const installMemoPatch = (tui: TUI): boolean => {
@@ -59,7 +50,6 @@ export function registerRenderPerf(pi: ExtensionAPI, initiallyEnabled = true): R
     };
 
     const patched = (lines: string[]): string[] => {
-      if (!enabled) return original.call(tui, lines);
       for (let i = 0; i < lines.length; i++) lines[i] = lookup(lines[i]!);
       return lines;
     };
@@ -76,7 +66,6 @@ export function registerRenderPerf(pi: ExtensionAPI, initiallyEnabled = true): R
 
     ctx.ui.setWidget(WIDGET_KEY, (tui) => {
       restoreAll();
-      activeTui = tui;
       if (!installMemoPatch(tui)) {
         ctx.ui.notify("Transcript rendering optimization unavailable with this Pi version.", "warning");
       }
@@ -87,11 +76,4 @@ export function registerRenderPerf(pi: ExtensionAPI, initiallyEnabled = true): R
   pi.on("session_shutdown", () => {
     restoreAll();
   });
-
-  return {
-    setEnabled: (value) => {
-      enabled = value;
-      activeTui?.requestRender();
-    },
-  };
 }

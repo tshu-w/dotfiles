@@ -12,13 +12,11 @@ const { createJiti } = require(join(PI_PACKAGE, "node_modules/jiti/lib/jiti.cjs"
 function extensionHarness() {
   const handlers = new Map();
   const commands = new Map();
-  const appended = [];
   return {
     handlers,
     commands,
-    appended,
     pi: {
-      appendEntry(customType, data) { appended.push({ customType, data }); },
+      appendEntry() {},
       on(event, handler) {
         const list = handlers.get(event) ?? [];
         list.push(handler);
@@ -74,70 +72,10 @@ async function main() {
     },
   });
   const piAgent = await jiti.import("@earendil-works/pi-coding-agent");
-  const piTui = await jiti.import("@earendil-works/pi-tui");
   piAgent.initTheme("dark");
   const extension = await jiti.import("../index.ts");
   const titleStatus = await jiti.import("../title-status.ts");
   const factory = extension.default;
-  const calls = [];
-  let closed = false;
-  const panelBindings = {
-    "tui.select.up": ["up"],
-    "tui.select.down": ["down"],
-    "tui.select.confirm": ["enter"],
-    "tui.select.cancel": ["escape", "ctrl+c"],
-    "app.models.save": ["ctrl+s"],
-  };
-  const panelKeybindings = {
-    getKeys: (keybinding) => panelBindings[keybinding] ?? [],
-    matches: (data, keybinding) => (panelBindings[keybinding] ?? []).some((key) => piTui.matchesKey(data, key)),
-  };
-  const panel = new extension.PreferencesPanel(
-    {
-      fg: (_role, text) => text,
-      bold: (text) => text,
-    },
-    panelKeybindings,
-    {
-      get: () => ({
-        fast: { value: false, scope: "global" },
-        transcriptOptimization: { value: true, scope: "global" },
-      }),
-      getHistoryStatus: () => "Recent",
-      toggleSession: (field) => calls.push(`toggle:${field}`),
-      saveGlobal: (field) => calls.push(`global:${field}`),
-      resetSession: (field) => calls.push(`reset:${field}`),
-      showOlderHistory: () => calls.push("history:older"),
-      showRecentHistory: () => calls.push("history:recent"),
-      showFullHistory: () => calls.push("history:full"),
-    },
-    () => {},
-    () => { closed = true; },
-  );
-  const initialPanel = panel.render(80).join("\n");
-  for (const key of [/enter/, /space/, /ctrl\+s/, /\br\b/, /escape/, /ctrl\+c/]) assert.match(initialPanel, key);
-  panel.handleInput(" ");
-  panel.handleInput("\x13");
-  panel.handleInput("\x1b[B");
-  panel.handleInput("\r");
-  panel.handleInput("r");
-  panel.handleInput("\x1b[B");
-  const historyPanel = panel.render(80).join("\n");
-  for (const key of [/enter/, /space/, /\br\b/, /\bf\b/, /escape/, /ctrl\+c/]) assert.match(historyPanel, key);
-  panel.handleInput("\r");
-  panel.handleInput("f");
-  panel.handleInput("r");
-  panel.handleInput("\x1b");
-  assert.deepEqual(calls, [
-    "toggle:fast",
-    "global:fast",
-    "toggle:transcriptOptimization",
-    "reset:transcriptOptimization",
-    "history:older",
-    "history:full",
-    "history:recent",
-  ]);
-  assert.equal(closed, true);
 
   const titleHarness = extensionHarness();
   titleHarness.pi.getSessionName = () => "Named session";
@@ -165,26 +103,7 @@ async function main() {
   await emit(first, "session_start", { reason: "new" }, firstCtx);
   assert.equal(first.commands.has("fast"), false);
   assert.equal(first.commands.has("custom"), false);
-  await first.commands.get("preferences").handler("", {
-    ...firstCtx,
-    mode: "tui",
-    ui: {
-      ...firstCtx.ui,
-      custom: async (create) => {
-        const settingsPanel = create(
-          { requestRender() {} },
-          { fg: (_role, text) => text, bold: (text) => text },
-          panelKeybindings,
-          () => {},
-        );
-        settingsPanel.handleInput(" ");
-      },
-    },
-  });
-  assert.deepEqual(first.appended.at(-1), {
-    customType: "pi-custom:settings",
-    data: { fast: true },
-  });
+  assert.equal(first.commands.has("preferences"), false);
   let restartNotice;
   await first.commands.get("restart").handler("", {
     ...firstCtx,
@@ -199,7 +118,7 @@ async function main() {
 
   const firstResults = await emit(first, "before_provider_request", { payload: { model: "x" } }, firstCtx);
   const secondResults = await emit(second, "before_provider_request", { payload: { model: "x" } }, secondCtx);
-  assert.deepEqual(firstResults.filter(Boolean), [{ model: "x", service_tier: "priority" }]);
+  assert.deepEqual(firstResults.filter(Boolean), []);
   assert.deepEqual(secondResults.filter(Boolean), []);
 
   const originalWrite = process.stdout.write;
@@ -229,7 +148,7 @@ async function main() {
   await emit(second, "session_shutdown", {}, secondCtx);
   assert.equal(piAgent.DefaultPackageManager.prototype.checkForAvailableUpdates, originalUpdateCheck);
 
-  console.log("pi-custom: scoped settings UI and session state verified");
+  console.log("pi-custom: session state verified");
 }
 
 main().catch((error) => {

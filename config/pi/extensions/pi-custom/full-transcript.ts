@@ -1,9 +1,8 @@
-// TUI-only transcript history paging. InteractiveMode renders
-// only compaction-aware entries by default. This scoped patch keeps that fast
-// recent view, while allowing older compaction intervals or the full active
-// branch to be loaded temporarily without changing model context construction.
-// During live compaction, the saved boundary is omitted from the first expanded
-// rebuild because core appends an equivalent synthetic summary immediately after.
+// Show earlier compaction sections in the TUI without changing model context.
+//
+// In fullscreen mode, scrolling to the top of the transcript while idle
+// automatically loads the previous compaction section and preserves the
+// viewport position.
 
 type RenderMethod = (this: TranscriptMode, ...args: unknown[]) => unknown;
 
@@ -17,8 +16,21 @@ interface TranscriptSessionManager {
   getBranch(): TranscriptEntry[];
 }
 
+interface TranscriptScrollView {
+  readonly scrollTop: number;
+  contentHeight?: number;
+  scrollBy(lines: number): unknown;
+  scrollTo(scrollTop: number, options?: { disableFollow?: boolean }): unknown;
+  scrollToStart(): unknown;
+  updateLayout(contentHeight: number, viewportHeight: number, requestRender: () => void): void;
+}
+
 interface TranscriptMode {
   sessionManager: TranscriptSessionManager;
+  session?: { isStreaming?: boolean; isCompacting?: boolean };
+  streamingComponent?: unknown;
+  renderer?: { mode?: string };
+  transcriptScrollView?: TranscriptScrollView;
   rebuildChatFromMessages(): unknown;
 }
 
@@ -27,13 +39,13 @@ interface TranscriptRendererPrototype {
   rebuildChatFromMessages: RenderMethod;
 }
 
-export interface TranscriptHistoryControl {
-  getStatus(): string;
-  showOlder(): void;
-  showRecent(): void;
-  showFull(): void;
-  omitCompactionOnNextRebuild(entryId: string): void;
-  restore(): void;
+function restoreProperty<T extends object, K extends keyof T>(
+  target: T,
+  key: K,
+  descriptor: PropertyDescriptor | undefined,
+): void {
+  if (descriptor) Object.defineProperty(target, key, descriptor);
+  else delete target[key];
 }
 
 function renderWithEntries(
@@ -53,106 +65,156 @@ function renderWithEntries(
   try {
     return original.apply(mode, args);
   } finally {
-    if (ownDescriptor) Object.defineProperty(manager, "buildContextEntries", ownDescriptor);
-    else delete (manager as Partial<TranscriptSessionManager>).buildContextEntries;
+    restoreProperty(manager, "buildContextEntries", ownDescriptor);
   }
+}
+
+function compactionIndicesOf(branch: TranscriptEntry[]): number[] {
+  const indices: number[] = [];
+  for (const [index, entry] of branch.entries()) {
+    if (entry.type === "compaction") indices.push(index);
+  }
+  return indices;
+}
+
+function hasEarlierEntries(manager: TranscriptSessionManager, olderSections: number): boolean {
+  const indices = compactionIndicesOf(manager.getBranch());
+  const currentStart = indices.at(-(olderSections + 1)) ?? 0;
+  return currentStart > 0;
 }
 
 function expandedEntries(
   manager: TranscriptSessionManager,
   olderSections: number,
-  full: boolean,
-  omittedCompactionId?: string,
 ): TranscriptEntry[] | undefined {
-  if (!full && olderSections === 0) return undefined;
-  const branch = manager.getBranch().filter((entry) =>
-    entry.type !== "compaction" || entry.id !== omittedCompactionId
-  );
-  if (full) return branch;
-
-  const compactionIndices: number[] = [];
-  for (const [index, entry] of branch.entries()) {
-    if (entry.type === "compaction") compactionIndices.push(index);
-  }
-  const start = compactionIndices.at(-(olderSections + 1)) ?? 0;
+  if (olderSections === 0) return undefined;
+  const branch = manager.getBranch();
+  const start = compactionIndicesOf(branch).at(-(olderSections + 1)) ?? 0;
   return branch.slice(start);
+}
+
+function isBusy(mode: TranscriptMode): boolean {
+  return Boolean(mode.session?.isStreaming || mode.session?.isCompacting || mode.streamingComponent);
 }
 
 export function installTranscriptHistory(
   prototype: TranscriptRendererPrototype,
-): TranscriptHistoryControl {
+): () => void {
   const originalInitial = prototype.renderInitialMessages;
   const originalRebuild = prototype.rebuildChatFromMessages;
   let olderSections = 0;
-  let full = false;
   let activeMode: TranscriptMode | undefined;
-  let compactionIdToOmit: string | undefined;
+  let hookedScroll: TranscriptScrollView | undefined;
+  let unhookScroll: (() => void) | undefined;
+  let restoreLayout: (() => void) | undefined;
+  let loading = false;
 
-  const render = (
-    mode: TranscriptMode,
-    original: RenderMethod,
-    args: unknown[],
-    omittedCompactionId?: string,
-  ) => {
+  const loadOlderAtTop = (mode: TranscriptMode, scroll: TranscriptScrollView) => {
+    if (loading || restoreLayout || mode.renderer?.mode !== "fullscreen" || isBusy(mode)) return;
+    if (!hasEarlierEntries(mode.sessionManager, olderSections)) return;
+    loading = true;
+    try {
+      const height = scroll.contentHeight ?? 0;
+      const top = scroll.scrollTop;
+      olderSections += 1;
+      const layoutDescriptor = Object.getOwnPropertyDescriptor(scroll, "updateLayout");
+      const origLayout = scroll.updateLayout;
+      const cleanupLayout = () => {
+        restoreLayout = undefined;
+        restoreProperty(scroll, "updateLayout", layoutDescriptor);
+      };
+      restoreLayout = cleanupLayout;
+      scroll.updateLayout = (contentHeight, viewportHeight, requestRender) => {
+        origLayout.call(scroll, contentHeight, viewportHeight, requestRender);
+        cleanupLayout();
+        if (activeMode === mode && mode.renderer?.mode === "fullscreen") {
+          loading = true;
+          try {
+            scroll.scrollTo(top + contentHeight - height, { disableFollow: true });
+          } finally {
+            loading = false;
+          }
+        }
+      };
+      mode.rebuildChatFromMessages();
+    } finally {
+      loading = false;
+    }
+  };
+
+  const attachScroll = (mode: TranscriptMode) => {
+    const scroll = mode.transcriptScrollView;
+    if (!scroll || scroll === hookedScroll) return;
+    unhookScroll?.();
+
+    const scrollByDesc = Object.getOwnPropertyDescriptor(scroll, "scrollBy");
+    const scrollToDesc = Object.getOwnPropertyDescriptor(scroll, "scrollTo");
+    const scrollToStartDesc = Object.getOwnPropertyDescriptor(scroll, "scrollToStart");
+    const origScrollBy = scroll.scrollBy;
+    const origScrollTo = scroll.scrollTo;
+    const origScrollToStart = scroll.scrollToStart;
+
+    scroll.scrollBy = (lines) => {
+      const moved = origScrollBy.call(scroll, lines);
+      if (Number(lines) < 0 && scroll.scrollTop === 0) loadOlderAtTop(mode, scroll);
+      return moved;
+    };
+    scroll.scrollTo = (scrollTop, options) => {
+      const moved = origScrollTo.call(scroll, scrollTop, options);
+      if (scroll.scrollTop === 0) loadOlderAtTop(mode, scroll);
+      return moved;
+    };
+    scroll.scrollToStart = () => {
+      const moved = origScrollToStart.call(scroll);
+      if (scroll.scrollTop === 0) loadOlderAtTop(mode, scroll);
+      return moved;
+    };
+
+    hookedScroll = scroll;
+    unhookScroll = () => {
+      restoreLayout?.();
+      restoreProperty(scroll, "scrollBy", scrollByDesc);
+      restoreProperty(scroll, "scrollTo", scrollToDesc);
+      restoreProperty(scroll, "scrollToStart", scrollToStartDesc);
+      hookedScroll = undefined;
+      unhookScroll = undefined;
+    };
+  };
+
+  const render = (mode: TranscriptMode, original: RenderMethod, args: unknown[]) => {
     activeMode = mode;
-    const entries = expandedEntries(
-      mode.sessionManager,
-      olderSections,
-      full,
-      omittedCompactionId,
-    );
+    attachScroll(mode);
+    if (mode.renderer?.mode !== "fullscreen") {
+      olderSections = 0;
+      restoreLayout?.();
+    }
+    const entries = expandedEntries(mode.sessionManager, olderSections);
     return entries
       ? renderWithEntries(mode, original, args, entries)
       : original.apply(mode, args);
   };
+
   const renderInitialMessages: RenderMethod = function (...args) {
+    olderSections = 0;
+    restoreLayout?.();
     return render(this, originalInitial, args);
   };
+
   const rebuildChatFromMessages: RenderMethod = function (...args) {
-    const omittedCompactionId = compactionIdToOmit;
-    compactionIdToOmit = undefined;
-    return render(this, originalRebuild, args, omittedCompactionId);
+    return render(this, originalRebuild, args);
   };
 
   prototype.renderInitialMessages = renderInitialMessages;
   prototype.rebuildChatFromMessages = rebuildChatFromMessages;
 
-  const rebuild = () => activeMode?.rebuildChatFromMessages();
-  return {
-    getStatus: () => full ? "Full" : olderSections > 0 ? `${olderSections} older` : "Recent",
-    showOlder: () => {
-      const maxSections = activeMode
-        ? activeMode.sessionManager.getBranch().filter((entry) => entry.type === "compaction").length
-        : olderSections + 1;
-      const next = Math.min(olderSections + 1, maxSections);
-      if (!full && next === olderSections) return;
-      full = false;
-      olderSections = next;
-      rebuild();
-    },
-    showRecent: () => {
-      if (!full && olderSections === 0) return;
-      full = false;
-      olderSections = 0;
-      rebuild();
-    },
-    showFull: () => {
-      if (full) return;
-      full = true;
-      rebuild();
-    },
-    omitCompactionOnNextRebuild: (entryId) => {
-      compactionIdToOmit = entryId;
-    },
-    restore: () => {
-      activeMode = undefined;
-      compactionIdToOmit = undefined;
-      if (prototype.renderInitialMessages === renderInitialMessages) {
-        prototype.renderInitialMessages = originalInitial;
-      }
-      if (prototype.rebuildChatFromMessages === rebuildChatFromMessages) {
-        prototype.rebuildChatFromMessages = originalRebuild;
-      }
-    },
+  return () => {
+    unhookScroll?.();
+    activeMode = undefined;
+    if (prototype.renderInitialMessages === renderInitialMessages) {
+      prototype.renderInitialMessages = originalInitial;
+    }
+    if (prototype.rebuildChatFromMessages === rebuildChatFromMessages) {
+      prototype.rebuildChatFromMessages = originalRebuild;
+    }
   };
 }

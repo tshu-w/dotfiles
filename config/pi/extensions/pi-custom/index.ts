@@ -1,46 +1,31 @@
 import type {
   ExtensionAPI,
-  ExtensionCommandContext,
   ExtensionContext,
   KeybindingsManager,
-  Theme,
 } from "@earendil-works/pi-coding-agent";
 import {
   CustomEditor,
   DefaultPackageManager,
-  DynamicBorder,
   getAgentDir,
-  getSettingsListTheme,
   InteractiveMode,
 } from "@earendil-works/pi-coding-agent";
-import type { Component, EditorTheme, TUI } from "@earendil-works/pi-tui";
-import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import type { EditorTheme, TUI } from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { execFile, spawn } from "node:child_process";
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import {
-  createCustomPreferences,
-  CUSTOM_SETTINGS_ENTRY_TYPE,
-  type CustomPreferences,
-  type CustomSetting,
-} from "./custom-settings.ts";
-import { type CodexControl, registerCodex } from "./codex.ts";
+import { registerCodex } from "./codex.ts";
 import { registerClaude } from "./claude.ts";
 import { registerAntigravity } from "./antigravity.ts";
-import {
-  installTranscriptHistory,
-  type TranscriptHistoryControl,
-} from "./full-transcript.ts";
+import { installTranscriptHistory } from "./full-transcript.ts";
 import { registerUvGuard, registerJjHint } from "./guards.ts";
 import { registerNotify } from "./notify.ts";
-import { registerRenderPerf, type RenderPerfControl } from "./render-perf.ts";
+import { registerRenderPerf } from "./render-perf.ts";
 import { registerClampedOutput } from "./clamped-output.ts";
 import { installTranscriptDisplay } from "./transcript-display.ts";
 import { paths as computerUsePaths } from "../../mcp/chatgpt-computer-use/paths.mjs";
-
-// ─── Formatting utils ─────────────────────────────────────────────────────────
 
 function shortenPath(path: string): string {
   const parts = path.split(sep);
@@ -73,7 +58,6 @@ function sanitize(text: string): string {
 }
 
 function stripAnsi(text: string): string {
-  // eslint-disable-next-line no-control-regex
   return text.replace(/\x1b\[[0-9;]*m/g, "");
 }
 
@@ -125,14 +109,10 @@ function fitBorder(
   return `${border("─").repeat(2)}${l}${border("─").repeat(gap)}${r}${border("─").repeat(2)}`;
 }
 
-// ─── Session-local state (editor ↔ footer) ───────────────────────────────────
-
 interface CustomRuntimeState {
   activeTui?: TUI;
   envLocation?: string;
 }
-
-// ─── Package auto-update ──────────────────────────────────────────────────────
 
 const PACKAGE_UPDATE_STATUS_KEY = "pi-custom-package-update";
 const PACKAGE_UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -195,14 +175,12 @@ function writePackageUpdateState(path: string, state: PackageUpdateState): void 
   writeFileSync(path, `${JSON.stringify(state, null, 2)}\n`);
 }
 
-// Claim the next update, so two Pi instances starting together don't both run it. The lock is
-// held only while lastAttempt is read and written; an older lock was left by a crash in between.
 export function claimPackageUpdate(statePath: string, lockPath: string, now: number): boolean {
   const lock = () => { try { writeFileSync(lockPath, "", { flag: "wx" }); return true; } catch { return false; } };
   if (!lock()) {
     try {
       if (now - statSync(lockPath).mtimeMs < PACKAGE_UPDATE_STALE_LOCK_MS) return false;
-    } catch { /* released meanwhile */ }
+    } catch {}
     rmSync(lockPath, { force: true });
     if (!lock()) return false;
   }
@@ -257,7 +235,6 @@ export async function findDirtyGitPackages(gitRoot: string): Promise<string[]> {
 function runUpdateCommand(command: string, args: readonly string[], cwd: string): Promise<number> {
   return new Promise((resolve) => {
     const child = spawn(command, [...args], { cwd, env: process.env, stdio: "ignore" });
-    // An error (e.g. a missing executable) may come without a close event.
     child.on("error", () => resolve(-1));
     child.on("close", (code) => resolve(code ?? -1));
   });
@@ -277,7 +254,7 @@ function registerPackageAutoUpdate(pi: ExtensionAPI): void {
     const lockPath = join(cacheDir, "package-update.lock");
     if (!claimPackageUpdate(statePath, lockPath, Date.now())) return;
     // ctx becomes stale after session replacement/reload; UI updates are best-effort.
-    const safeUi = (fn: () => void) => { try { fn(); } catch { /* stale ctx */ } };
+    const safeUi = (fn: () => void) => { try { fn(); } catch {} };
     safeUi(() => ctx.ui.setStatus(PACKAGE_UPDATE_STATUS_KEY, "pkg update…"));
 
     void (async () => {
@@ -306,8 +283,6 @@ function registerPackageAutoUpdate(pi: ExtensionAPI): void {
     restorePackageUpdateBanner();
   });
 }
-
-// ─── Editor ───────────────────────────────────────────────────────────────────
 
 export class TopBorderEditor extends CustomEditor {
   private statusIndicator: Parameters<CustomEditor["setWorkingStatusIndicator"]>[0];
@@ -340,7 +315,6 @@ export class TopBorderEditor extends CustomEditor {
     if (width <= 0) return "";
     if (this.statusIndicator) {
       const status = this.statusIndicator.renderInBorder(width);
-      // fitBorder needs four border columns, three gap columns, and two status spaces.
       const wraps = this.statusIndicator.render(width + 2).length > 2;
       if (!wraps && visibleWidth(status) + 9 <= width) return this.topBorder(width, ` ${status} `);
       const spinner = this.statusIndicator.renderSpinnerInBorder(width);
@@ -390,8 +364,6 @@ function registerEditor(pi: ExtensionAPI, runtime: CustomRuntimeState): void {
   });
 }
 
-// ─── Footer ───────────────────────────────────────────────────────────────────
-
 export function registerFooter(pi: ExtensionAPI, runtime: CustomRuntimeState): void {
   pi.on("session_start", (_event, ctx) => {
     if (ctx.mode !== "tui") return;
@@ -416,13 +388,10 @@ export function registerFooter(pi: ExtensionAPI, runtime: CustomRuntimeState): v
         render(width: number): string[] {
           const statuses = footerData.getExtensionStatuses();
 
-          // Sync the pi-exec location into shared state for the editor
           const rawEnv = statuses.get("env");
           const newEnv = rawEnv ? sanitize(stripAnsi(rawEnv)).replace(/^(SSH|Docker):\s*/i, (_, kind) => `${kind.toLowerCase()}:`) : undefined;
           if (newEnv !== runtime.envLocation) { runtime.envLocation = newEnv; runtime.activeTui?.requestRender(); }
 
-
-          // Left: token stats + cost + context%
           const dim = (s: string) => theme.fg("dim", s);
           const manager = ctx.sessionManager;
           const sessionId = manager.getSessionId();
@@ -479,7 +448,6 @@ export function registerFooter(pi: ExtensionAPI, runtime: CustomRuntimeState): v
           const styledCtx = pct > 90 ? theme.fg("error", ctxStr) : pct > 70 ? theme.fg("warning", ctxStr) : dim(ctxStr);
           const left = statParts.length > 0 ? dim(statParts.join(" ")) + " " + styledCtx : styledCtx;
 
-          // Right: unconsumed extension statuses + subscription status
           const fg = (color: "dim" | "warning" | "error", s: string) => theme.fg(color, s);
           const subUsage = statuses.get("sub-status:usage");
           const showSubscriptionStatus = model?.provider === "claude-code"
@@ -503,23 +471,17 @@ export function registerFooter(pi: ExtensionAPI, runtime: CustomRuntimeState): v
   });
 }
 
-// ─── Custom settings ─────────────────────────────────────────────────────────
-
-const CUSTOM_SETTINGS_PATH = join(getAgentDir(), "settings.json");
-
-type TranscriptHistoryPanelControl = Pick<TranscriptHistoryControl, "getStatus" | "showOlder" | "showRecent" | "showFull">;
-
-function registerTranscriptHistory(pi: ExtensionAPI): TranscriptHistoryPanelControl {
-  let runtimeControl: TranscriptHistoryControl | undefined;
+function registerTranscriptHistory(pi: ExtensionAPI): void {
+  let restoreHistory: (() => void) | undefined;
   let restoreDisplay: (() => void) | undefined;
 
   pi.on("session_start", (_event, ctx) => {
     restoreDisplay?.();
     restoreDisplay = undefined;
-    runtimeControl?.restore();
-    runtimeControl = undefined;
+    restoreHistory?.();
+    restoreHistory = undefined;
     if (ctx.mode !== "tui") return;
-    runtimeControl = installTranscriptHistory(
+    restoreHistory = installTranscriptHistory(
       InteractiveMode.prototype as unknown as Parameters<typeof installTranscriptHistory>[0],
     );
     restoreDisplay = installTranscriptDisplay(
@@ -528,241 +490,13 @@ function registerTranscriptHistory(pi: ExtensionAPI): TranscriptHistoryPanelCont
     );
   });
 
-  pi.on("session_compact", (event) => {
-    runtimeControl?.omitCompactionOnNextRebuild(event.compactionEntry.id);
-  });
-
   pi.on("session_shutdown", () => {
     restoreDisplay?.();
     restoreDisplay = undefined;
-    runtimeControl?.restore();
-    runtimeControl = undefined;
-  });
-
-  return {
-    getStatus: () => runtimeControl?.getStatus() ?? "Recent",
-    showOlder: () => runtimeControl?.showOlder(),
-    showRecent: () => runtimeControl?.showRecent(),
-    showFull: () => runtimeControl?.showFull(),
-  };
-}
-
-type PreferencePanelItem = CustomSetting | "transcriptHistory";
-type PreferencePanelGroup = "Codex" | "Transcript";
-
-interface PreferencePanelRow {
-  field: PreferencePanelItem;
-  group: PreferencePanelGroup;
-  label: string;
-  description: string;
-}
-
-interface PreferencesPanelActions {
-  get(): ReturnType<CustomPreferences["get"]>;
-  getHistoryStatus(): string;
-  toggleSession(field: CustomSetting): void;
-  saveGlobal(field: CustomSetting): void;
-  resetSession(field: CustomSetting): void;
-  showOlderHistory(): void;
-  showRecentHistory(): void;
-  showFullHistory(): void;
-}
-
-const PREFERENCE_ROWS: PreferencePanelRow[] = [
-  {
-    field: "fast",
-    group: "Codex",
-    label: "Fast mode",
-    description: "Request OpenAI priority service tier with the openai and openai-codex providers.",
-  },
-  {
-    field: "transcriptOptimization",
-    group: "Transcript",
-    label: "Optimization",
-    description: "Improve transcript rendering performance in long sessions.",
-  },
-  {
-    field: "transcriptHistory",
-    group: "Transcript",
-    label: "History",
-    description: "Show older conversation history without changing model context.",
-  },
-];
-
-export class PreferencesPanel implements Component {
-  private selected = 0;
-  private readonly rows = PREFERENCE_ROWS;
-  private readonly listTheme = getSettingsListTheme();
-  private readonly topBorder = new DynamicBorder();
-  private readonly bottomBorder = new DynamicBorder();
-
-  constructor(
-    private readonly theme: Theme,
-    private readonly keybindings: KeybindingsManager,
-    private readonly actions: PreferencesPanelActions,
-    private readonly requestRender: () => void,
-    private readonly close: () => void,
-  ) {}
-
-  private keyText(keybinding: "tui.select.confirm" | "tui.select.cancel" | "app.models.save"): string {
-    return this.keybindings.getKeys(keybinding)
-      .map((key) => key.split("+")
-        .map((part) => process.platform === "darwin" && part.toLowerCase() === "alt" ? "option" : part)
-        .join("+"))
-      .join("/");
-  }
-
-  private helpText(): string {
-    const confirm = this.keyText("tui.select.confirm");
-    const cancel = this.keyText("tui.select.cancel");
-    return this.rows[this.selected]?.field === "transcriptHistory"
-      ? `  ${confirm}/space load older · r recent · f full · ${cancel} cancel`
-      : `  ${confirm}/space toggle · ${this.keyText("app.models.save")} save global · r reset · ${cancel} cancel`;
-  }
-
-  private formatScopedValue(value: string, scope: "global" | "session"): string {
-    return `${value.padEnd(8)}${this.theme.fg("dim", `[${scope}]`)}`;
-  }
-
-  private currentValue(field: PreferencePanelItem): string {
-    if (field === "transcriptHistory") return this.actions.getHistoryStatus();
-    const setting = this.actions.get()[field];
-    return this.formatScopedValue(setting.value ? "On" : "Off", setting.scope);
-  }
-
-  private renderBody(width: number): string[] {
-    const lines: string[] = [];
-    const labelWidth = Math.max(...this.rows.map((row) => visibleWidth(row.label)));
-    let group: PreferencePanelGroup | undefined;
-
-    for (const [index, row] of this.rows.entries()) {
-      if (row.group !== group) {
-        if (group) lines.push("");
-        lines.push(`  ${this.theme.fg("accent", this.theme.bold(row.group))}`);
-        group = row.group;
-      }
-      const isSelected = index === this.selected;
-      const prefix = isSelected ? this.listTheme.cursor : "  ";
-      const label = row.label.padEnd(labelWidth);
-      const value = this.currentValue(row.field);
-      lines.push(
-        prefix
-          + this.listTheme.label(label, isSelected)
-          + "  "
-          + this.listTheme.value(value, isSelected),
-      );
-    }
-
-    const description = this.rows[this.selected]?.description;
-    if (description) {
-      lines.push("");
-      for (const line of wrapTextWithAnsi(description, Math.max(1, width - 4))) {
-        lines.push(this.listTheme.description(`  ${line}`));
-      }
-    }
-    lines.push("", this.listTheme.hint(this.helpText()));
-    return lines.map((line) => truncateToWidth(line, width, ""));
-  }
-
-  handleInput(data: string): void {
-    if (this.keybindings.matches(data, "tui.select.up")) {
-      this.selected = (this.selected + this.rows.length - 1) % this.rows.length;
-    } else if (this.keybindings.matches(data, "tui.select.down")) {
-      this.selected = (this.selected + 1) % this.rows.length;
-    } else if (this.keybindings.matches(data, "tui.select.cancel")) {
-      this.close();
-      return;
-    } else {
-      const field = this.rows[this.selected]!.field;
-      if (field === "transcriptHistory") {
-        if (data === " " || this.keybindings.matches(data, "tui.select.confirm")) this.actions.showOlderHistory();
-        else if (data === "r") this.actions.showRecentHistory();
-        else if (data === "f") this.actions.showFullHistory();
-        else return;
-      } else if (data === " " || this.keybindings.matches(data, "tui.select.confirm")) {
-        this.actions.toggleSession(field);
-      } else if (this.keybindings.matches(data, "app.models.save")) {
-        this.actions.saveGlobal(field);
-      } else if (data === "r") {
-        this.actions.resetSession(field);
-      } else {
-        return;
-      }
-    }
-    this.requestRender();
-  }
-
-  render(width: number): string[] {
-    return [
-      ...this.topBorder.render(width),
-      ...this.renderBody(width),
-      ...this.bottomBorder.render(width),
-    ];
-  }
-
-  invalidate(): void {
-    this.topBorder.invalidate();
-    this.bottomBorder.invalidate();
-  }
-}
-
-function registerCustomSettings(
-  pi: ExtensionAPI,
-  preferences: CustomPreferences,
-  codexControl: CodexControl,
-  transcriptHistory: TranscriptHistoryPanelControl,
-): void {
-  const summary = () => {
-    // Mirrors the panel: its groups, labels, values and scopes.
-    const settings = preferences.get();
-    return PREFERENCE_ROWS.map((row) => {
-      if (row.field === "transcriptHistory") return `${row.group} · ${row.label}: ${transcriptHistory.getStatus()}`;
-      const setting = settings[row.field];
-      const value = row.field === "fast" && codexControl.isDesired() && !codexControl.isActive()
-        ? "Requested (openai and openai-codex only)"
-        : setting.value ? "On" : "Off";
-      return `${row.group} · ${row.label}: ${value} [${setting.scope}]`;
-    }).join("; ");
-  };
-
-  const toggleSession = (field: CustomSetting): void => {
-    preferences.setSession(field, !preferences.get()[field].value);
-  };
-
-  const showPanel = async (ctx: ExtensionCommandContext): Promise<void> => {
-    if (ctx.mode !== "tui") {
-      ctx.ui.notify(summary(), "info");
-      return;
-    }
-    await ctx.ui.custom<void>(
-      (tui, theme, keybindings, done) => new PreferencesPanel(
-        theme,
-        keybindings,
-        {
-          get: () => preferences.get(),
-          getHistoryStatus: () => transcriptHistory.getStatus(),
-          toggleSession,
-          saveGlobal: (field) => preferences.saveGlobal(field),
-          resetSession: (field) => preferences.resetSession(field),
-          showOlderHistory: () => transcriptHistory.showOlder(),
-          showRecentHistory: () => transcriptHistory.showRecent(),
-          showFullHistory: () => transcriptHistory.showFull(),
-        },
-        () => tui.requestRender(),
-        () => done(),
-      ),
-    );
-  };
-
-  pi.registerCommand("preferences", {
-    description: "Configure personal runtime preferences",
-    handler: async (_args, ctx) => {
-      await showPanel(ctx);
-    },
+    restoreHistory?.();
+    restoreHistory = undefined;
   });
 }
-
-// ─── Restart ─────────────────────────────────────────────────────────────────
 
 // ctx.shutdown() runs the normal graceful-quit flow (deferred until idle,
 // terminal restored), then an "exit" hook replaces the dying process via
@@ -774,7 +508,6 @@ function registerCustomSettings(
 // level are restored from the session itself. If execve throws, pi just
 // exits normally — resume manually with `pi -c`.
 
-/** The `pi` on PATH, which an update points at the new install; the running one may have been removed. */
 export function piOnPath(path = process.env.PATH ?? ""): string | undefined {
   for (const dir of path.split(":")) {
     const candidate = join(dir, "pi");
@@ -806,7 +539,6 @@ function registerRestart(pi: ExtensionAPI): void {
         try {
           execve?.(args[0], args, process.env as Record<string, string>);
         } catch {
-          // fall through to a normal exit
         }
       });
       const destination = sessionFile ? " into current session" : "";
@@ -816,8 +548,6 @@ function registerRestart(pi: ExtensionAPI): void {
     },
   });
 }
-
-// ─── Main export ─────────────────────────────────────────────────────────────
 
 export default async function piCustom(pi: ExtensionAPI) {
   if (existsSync(computerUsePaths().client)) pi.registerMcpServer("computer-use", {
@@ -834,39 +564,20 @@ export default async function piCustom(pi: ExtensionAPI) {
     description: "Operate phones through Pinky with human approvals",
   });
 
-  const preferences = createCustomPreferences({
-    path: CUSTOM_SETTINGS_PATH,
-    appendSession: (settings) => pi.appendEntry(CUSTOM_SETTINGS_ENTRY_TYPE, settings),
-  });
-  const restorePreferences = (ctx: ExtensionContext) => {
-    preferences.restore(ctx.sessionManager.getBranch());
-  };
-  pi.on("session_start", (_event, ctx) => restorePreferences(ctx));
-  pi.on("session_tree", (_event, ctx) => restorePreferences(ctx));
-
-  const initial = preferences.get();
   const runtime: CustomRuntimeState = {};
-  const transcriptHistory = registerTranscriptHistory(pi);
-  const renderPerf = registerRenderPerf(pi, initial.transcriptOptimization.value);
+  registerTranscriptHistory(pi);
+  registerRenderPerf(pi);
 
   registerPackageAutoUpdate(pi);
   registerEditor(pi, runtime);
   registerFooter(pi, runtime);
-  const codexControl = registerCodex(pi, runtime, { fast: initial.fast.value });
+  registerCodex(pi);
   registerClaude(pi);
   registerAntigravity(pi);
   registerClampedOutput(pi);
-  const applyPreferences = () => {
-    const settings = preferences.get();
-    codexControl.setDesired(settings.fast.value);
-    renderPerf.setEnabled(settings.transcriptOptimization.value);
-  };
-  preferences.onChange(applyPreferences);
-  applyPreferences();
 
   registerRestart(pi);
   registerNotify(pi);
   registerUvGuard(pi);
   registerJjHint(pi);
-  registerCustomSettings(pi, preferences, codexControl, transcriptHistory);
 }
