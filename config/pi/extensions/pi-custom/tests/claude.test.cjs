@@ -778,6 +778,50 @@ test("compact stops only the main query and leaves independent side/fork request
   assert.equal((await sideTurn.result()).stopReason, "stop");
 });
 
+test("compact invalidates a pre-compaction main request awaiting onPayload without killing side or fork continuations", { timeout: 10000 }, async (t) => {
+  const h = harness(t);
+  // Start a main query and a concurrent same-session fork, then pause the fork at a tool gap.
+  const mainTurn = h.stream([user("main")]);
+  await until(() => h.calls.length === 1);
+  const forkHistory = [user("fork")];
+  const forkTurn = h.stream(forkHistory);
+  await until(() => h.calls.length === 2);
+  const forkQuery = h.calls[1];
+  const forkClient = await forkQuery.client();
+  h.calls[0].text("main done"); h.calls[0].finish();
+  await mainTurn.result();
+  forkQuery.tools(["call-fork"]);
+  const forkAnswer = await forkTurn.result();
+  const forkMcp = callTool(forkClient, "call-fork");
+
+  let releaseStaleMain, releaseForkCont, releaseSide;
+  const staleMain = h.stream([user("before compact")], { onPayload: () => new Promise((resolve) => { releaseStaleMain = resolve; }) });
+  const forkCont = h.stream([...forkHistory, forkAnswer, result("call-fork", "fork output")], {
+    onPayload: () => new Promise((resolve) => { releaseForkCont = resolve; }),
+  });
+  const sideTurn = h.stream([user("side")], { sessionId: "side", onPayload: () => new Promise((resolve) => { releaseSide = resolve; }) });
+  await until(() => releaseStaleMain && releaseForkCont && releaseSide);
+
+  h.bridge.compact();
+  releaseStaleMain();
+  releaseForkCont();
+  releaseSide();
+
+  assert.match((await staleMain.result()).errorMessage, /session context changed/);
+  assert.equal((await forkMcp).content[0].text, "fork output");
+  forkQuery.text("fork ok"); forkQuery.finish();
+  assert.equal((await forkCont.result()).stopReason, "stop");
+  await until(() => h.calls.length === 3);
+  h.calls[2].text("side ok"); h.calls[2].finish();
+  assert.equal((await sideTurn.result()).stopReason, "stop");
+
+  const afterCompact = h.stream([user("compacted summary")]);
+  await until(() => h.calls.length === 4);
+  assert.equal(h.calls[3].options.persistSession, true);
+  h.calls[3].text("new main"); h.calls[3].finish();
+  assert.equal((await afterCompact.result()).stopReason, "stop");
+});
+
 test("a tool-gap point restored after a hard exit resumes at Claude Code's interrupted result", { timeout: 10000 }, async (t) => {
   const h = harness(t), history = [user("tool")];
   const first = h.stream(history);

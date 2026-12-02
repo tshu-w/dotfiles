@@ -10,11 +10,11 @@ function renderValue(value: unknown): string {
 }
 
 export function renderToolCall(name: string, args: unknown, theme: ToolCallTheme, resultReady = false): Text {
-	const entries = Object.entries((args ?? {}) as Record<string, unknown>)
-		.filter(([, value]) => value !== undefined);
+	const entries = typeof args === "object" && args !== null && !Array.isArray(args)
+		? Object.entries(args).filter(([, value]) => value !== undefined)
+		: [];
 	let text = theme.fg("toolTitle", theme.bold(name)) + theme.fg("text", "(");
-	for (let index = 0; index < entries.length; index += 1) {
-		const [key, value] = entries[index]!;
+	for (const [index, [key, value]] of entries.entries()) {
 		if (index > 0) text += theme.fg("text", ", ");
 		text += theme.fg("text", `${key}=${renderValue(value)}`);
 	}

@@ -225,6 +225,7 @@ interface RunningQuery {
   interrupted?: { point: ClaudeSession; previous?: ClaudeSession; ids: string[] };
   configDir?: string;
   generation: number;
+  mainGeneration: number;
   point?: ClaudeSession;
   recorded: { uses: Set<string>; results: Set<string> };
   delivered: Map<string, string>;
@@ -264,6 +265,7 @@ export function createClaudeBridge(options: {
   let saved: ClaudeSession | undefined;
   let points: ClaudeSession[] = [];
   let generation = 0;
+  let mainGeneration = 0;
   const billing = options.billing ?? {};
 
   function terminal(q: RunningQuery, reason: AssistantMessage["stopReason"], error?: string) {
@@ -547,7 +549,7 @@ export function createClaudeBridge(options: {
   // Claude Code answers the tool uses of a stopped query with an interrupted result, which resumes.
   function reanchor(q: RunningQuery) {
     const gap = q.interrupted;
-    if (!gap || q.generation !== generation || saved !== gap.previous || !q.sessionId) return;
+    if (!gap || q.generation !== generation || q.mainGeneration !== mainGeneration || saved !== gap.previous || !q.sessionId) return;
     const uuid = interruption(q.sessionId, q.cwd, q.configDir, gap.ids);
     if (!uuid) return;
     q.lastUuid = uuid;
@@ -573,7 +575,10 @@ export function createClaudeBridge(options: {
       reasoning: request.reasoning,
       maxTokens: request.maxTokens ?? model.maxTokens,
     };
+    const side = (request as { disableContinuation?: boolean }).disableContinuation === true;
+    const isMainSession = !side && request.sessionId === options.sessionId();
     const startedGeneration = generation;
+    const startedMainGeneration = mainGeneration;
     const effective = (await request.onPayload?.(payload, model) ?? payload) as typeof payload;
     const { reasoning, maxTokens } = effective;
     const messages = effective.messages.filter((m) =>
@@ -589,7 +594,6 @@ export function createClaudeBridge(options: {
     const env = subscriptionEnvironment(request);
     const configuration = digest([model.id, systemPrompt, tools, reasoning, maxTokens, request.thinkingBudgets, request.env, request.headers, request.cacheRetention]);
     const incoming = hashes(messages), tips = chain(incoming);
-    const side = (request as { disableContinuation?: boolean }).disableContinuation === true;
     const owner = side ? undefined : [...running].find((q) => !q.stream && q.requester === request.sessionId
       && startsWith(incoming, hashes(q.history)));
     const delta = owner ? messages.slice(owner.history.length) : [];
@@ -618,14 +622,17 @@ export function createClaudeBridge(options: {
       }
       return;
     }
+    if (!owner && isMainSession && mainGeneration !== startedMainGeneration) {
+      throw new Error("Pi session context changed before the request started");
+    }
     if (owner) stop(owner, new Error("Pi context changed; rebuilding Claude Code context"));
-    else if (!side && request.sessionId === options.sessionId()) {
+    else if (isMainSession) {
       for (const stale of [...running]) {
         if (stale.main && !stale.stream) stop(stale, new Error("Pi context changed; rebuilding Claude Code context"));
       }
     }
 
-    const main = !side && request.sessionId === options.sessionId() && ![...running].some((q) => q.main);
+    const main = isMainSession && mainGeneration === startedMainGeneration && ![...running].some((q) => q.main);
     const cwd = options.cwd();
     let promptMessages = messages;
     let prefixCut: ClaudeSession | undefined;
@@ -675,7 +682,7 @@ export function createClaudeBridge(options: {
       input, output: outputFor(model), model, history: structuredClone(messages), configuration,
       ids: new Set(), handlers: new Map(), results: new Map(), blocks: new Map(),
       cwd, main, stopped: false, sawMessage: false, callOutput: 0, recorded: { uses: new Set(), results: new Set() }, delivered: new Map(), requester: request.sessionId, point, cut: prefixCut, replay: side, sessionId: resume,
-      configDir: request.env?.CLAUDE_CONFIG_DIR, generation, temp,
+      configDir: request.env?.CLAUDE_CONFIG_DIR, generation, mainGeneration, temp,
     };
     running.add(q);
     attach(q, stream, request.signal, request.timeoutMs);
@@ -789,6 +796,7 @@ export function createClaudeBridge(options: {
       else q.results.set(toolCallId, result);
     },
     compact() {
+      mainGeneration++;
       for (const q of [...running]) if (q.main) stop(q, new Error("Pi session context changed"), true);
     },
     navigate() {
