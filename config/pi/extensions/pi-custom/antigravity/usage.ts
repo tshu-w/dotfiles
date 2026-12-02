@@ -199,9 +199,9 @@ export function createNativeUsageReader(profile: string, sessionId: string) {
       return readGeneration(index, stored.data, index < Number(generationRows.at(-1)!.idx) ? verifiedContexts.get(index) : undefined);
     });
     const steps = stepRows.map(row => {
-      const stored = db.prepare("SELECT step_type,metadata,step_payload FROM steps WHERE idx=?").get(row.idx);
+      const stored = db.prepare("SELECT status,step_type,metadata,step_payload FROM steps WHERE idx=?").get(row.idx);
       if (!(stored?.metadata instanceof Uint8Array) || !(stored.step_payload instanceof Uint8Array)) unavailable();
-      return { index: Number(row.idx), type: stored.step_type, metadata: parse(stored.metadata), payload: parse(stored.step_payload) };
+      return { index: Number(row.idx), status: Number(stored.status ?? 0), type: stored.step_type, metadata: parse(stored.metadata), payload: parse(stored.step_payload) };
     });
     return { generations, steps };
   }
@@ -265,7 +265,7 @@ export function createNativeUsageReader(profile: string, sessionId: string) {
             return { step: step.index, call: call(parse(item.value)) };
           });
         });
-        const generic = steps.filter(step => step.type === 132).map(step => {
+        const generic = steps.filter(step => step.type === 132 && step.status !== 4).map(step => {
           if (counter(step.payload, 1) !== 132 || step.metadata.has(29)) unavailable();
           child(step.payload, 140);
           return { step: step.index, call: call(child(step.metadata, 4)) };

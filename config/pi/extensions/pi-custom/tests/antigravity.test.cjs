@@ -1604,7 +1604,7 @@ function nativeUsageFixture(t) {
   t.after(() => db.close());
   db.exec(`CREATE TABLE trajectory_meta(cascade_id TEXT);
     CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB);
-    CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, step_payload BLOB);`);
+    CREATE TABLE steps(idx INTEGER PRIMARY KEY, status INTEGER NOT NULL DEFAULT 0, step_type INTEGER, metadata BLOB, step_payload BLOB);`);
   db.prepare("INSERT INTO trajectory_meta VALUES (?)").run(sessionId);
   const data = (...fields) => Buffer.concat(fields);
   const v = n => Buffer.from(n < 128 ? [n] : [n % 128 + 128, n >> 7]);
@@ -1617,7 +1617,7 @@ function nativeUsageFixture(t) {
   };
   const calls = (start, ...values) => {
     const encoded = values.map(value => data(b(1, value), b(2, "mcp_pi_echo"), b(3, JSON.stringify({ value, toolSummary: value }))));
-    const insert = db.prepare("INSERT INTO steps VALUES (?, ?, ?, ?)");
+    const insert = db.prepare("INSERT INTO steps(idx, step_type, metadata, step_payload) VALUES (?, ?, ?, ?)");
     insert.run(start, 15, Buffer.alloc(0), data(b(1, 15), b(20, data(...encoded.map(call => b(7, call))))));
     for (const [i, call] of encoded.entries()) insert.run(start + i + 1, 132, b(4, call), data(b(1, 132), b(140, Buffer.alloc(0))));
     return [start, ...values.map((_, i) => start + i + 1)];

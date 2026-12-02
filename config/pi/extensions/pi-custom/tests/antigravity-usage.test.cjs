@@ -59,7 +59,7 @@ function fixture(options={}){
         if(sql==='SELECT MAX(idx) AS idx FROM steps')return {idx:state.steps.length?Math.max(...state.steps.map(r=>r.idx)):null};
         options.onData?.(state);
         if(sql==='SELECT data FROM gen_metadata WHERE idx=?')return state.generations.find(r=>r.idx===idx);
-        if(sql==='SELECT step_type,metadata,step_payload FROM steps WHERE idx=?')return state.steps.find(r=>r.idx===idx);
+        if(sql==='SELECT status,step_type,metadata,step_payload FROM steps WHERE idx=?')return state.steps.find(r=>r.idx===idx);
         throw Error('unexpected get');
       },
     };}
@@ -85,14 +85,14 @@ test('real SQLite interface reads owned synthetic WAL data across prompt, tool a
     db.exec(`PRAGMA journal_mode=WAL;
       CREATE TABLE trajectory_meta(cascade_id TEXT);
       CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY,data BLOB);
-      CREATE TABLE steps(idx INTEGER PRIMARY KEY,step_type INTEGER,metadata BLOB,step_payload BLOB);`);
+      CREATE TABLE steps(idx INTEGER PRIMARY KEY,status INTEGER NOT NULL DEFAULT 0,step_type INTEGER,metadata BLOB,step_payload BLOB);`);
     db.prepare('INSERT INTO trajectory_meta VALUES (?)').run(ID);
     const reader=createNativeUsageReader(ownedProfile,ID);
     reader.beginPrompt();
     unknown(()=>reader.readCompletion(3055));
     const first=gen(0,2984,0,71,{omitRead:true,packed:true});
     db.prepare('INSERT INTO gen_metadata VALUES (?,?)').run(first.idx,first.data);
-    const insert=db.prepare('INSERT INTO steps VALUES (?,?,?,?)');
+    const insert=db.prepare('INSERT INTO steps(idx,step_type,metadata,step_payload) VALUES (?,?,?,?)');
     for(const step of tools())insert.run(step.idx,step.step_type,step.metadata,step.step_payload);
     assert.ok(fs.existsSync(ownedFile+'-wal'));assert.ok(fs.existsSync(ownedFile+'-shm'));
     const tool=reader.readTool('fixture',{fixtureVersion:1},false);
@@ -311,6 +311,16 @@ test('two unconsumed same-argument native calls remain ambiguous',()=>{
   f.state.steps.push(...tools({id:'second-call'}).map(step=>({...step,idx:step.idx+2})));
   f.state.generations=[gen(0,2984,0,71,{steps:[1,2,3,4]})];
   unknown(()=>f.reader.readTool('fixture',{fixtureVersion:1},false));
+});
+test('a rejected earlier-generation call does not block matching the retried latest-generation call',()=>{
+  const f=started();
+  const rejected=tools({id:'rejected-call',args:{fixtureVersion:1}}).map(step=>step.step_type===132?{...step,status:4}:step);
+  const retried=tools({id:'retried-call',args:{fixtureVersion:1,toolSummary:'added on retry'}}).map(step=>({...step,idx:step.idx+2,status:step.step_type===132?6:3}));
+  f.state.steps=[...rejected,...retried];
+  f.state.generations=[gen(0,2984,0,71,{steps:[1,2]}),gen(1,2214,935,10,{steps:[3,4]})];
+  const usage=f.reader.readTool('fixture',{fixtureVersion:1},false);
+  assert.equal(usage.generationIndex,1);
+  assert.equal(usage.generations.length,2);
 });
 test('call consumption occurs only after successful transaction cleanup',()=>{
   const f=started();seed(f);f.state.closeFailure=true;
