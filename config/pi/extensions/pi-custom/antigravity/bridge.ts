@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 import { getPackageDir } from "@earendil-works/pi-coding-agent";
 import {
   createAssistantMessageEventStream, getCurrentSystemMessage, getCurrentTools, getSystemMessageText,
+  isContextOverflow, isRetryableAssistantError,
   type AssistantMessage, type AssistantMessageEventStream, type Model, type SimpleStreamOptions, type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { AGENT_DEFINITION, createAcpConnection } from "./transport.js";
@@ -107,11 +108,42 @@ function checkedPromptBytes(prompt: any[]): number {
   return bytes;
 }
 
+const USAGE_UNAVAILABLE = "Antigravity usage unavailable";
+const CONTEXT_UNAVAILABLE = "Antigravity context unavailable";
+const MCP_LIMIT_EXCEEDED = "Antigravity usage unavailable: tool call exceeded the 3-minute MCP limit";
+const TRUNCATED_AFTER_TOOL = "Antigravity context was truncated after tool delivery";
+const TRUNCATED_UNCLOSED = "Antigravity context was truncated and the session could not be closed cleanly";
+const FAILED_AFTER_TOOL = "Antigravity failed after tool delivery; not retried (see native-errors.log)";
+const MAX_WAIT_TIMEOUT_SECONDS = 150;
+const MCP_TOOL_LIMIT_MS = 175_000;
+
 class TruncatedContextError extends Error {}
 
 function requireIntactContext(snapshot: NativeUsageSnapshot) {
   if (snapshot.contextIntegrity.status === "truncated") throw new TruncatedContextError(PROMPT_TOO_LONG);
-  if (snapshot.contextIntegrity.status !== "intact") throw new Error("Antigravity native context unavailable");
+  if (snapshot.contextIntegrity.status !== "intact") throw new Error(CONTEXT_UNAVAILABLE);
+}
+
+function clampWaitTimeout<T>(name: string, args: T): T {
+  if ((name !== "agent" && name !== "program") || !args || typeof args !== "object" || Array.isArray(args)) return args;
+  const record = args as Record<string, unknown>;
+  if (record.action !== "wait" || typeof record.timeout !== "number" || record.timeout <= MAX_WAIT_TIMEOUT_SECONDS) return args;
+  return { ...record, timeout: MAX_WAIT_TIMEOUT_SECONDS } as T;
+}
+
+function isRecoverableErrorMessage(message: string, contextWindow = 0): boolean {
+  const probe = {
+    role: "assistant",
+    content: [],
+    api: PROVIDER_ID,
+    provider: PROVIDER_ID,
+    model: "",
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    stopReason: "error",
+    errorMessage: message,
+    timestamp: 0,
+  } as AssistantMessage;
+  return isRetryableAssistantError(probe) || isContextOverflow(probe, contextWindow);
 }
 
 const DEFAULT_PROFILE = "antigravity-cli";
@@ -132,7 +164,7 @@ export interface BridgeState {
 }
 
 type Connection = Awaited<ReturnType<typeof createAcpConnection>>;
-type PendingTool = { id: string; name: string; args: any; declaresToolSummary: boolean; resolve(value: any): void; reject(error: Error): void; emitted: boolean };
+type PendingTool = { id: string; name: string; args: any; declaresToolSummary: boolean; resolve(value: any): void; reject(error: Error): void; emitted: boolean; emittedAt?: number };
 
 export function createAntigravityBridge(options: {
   cwd(): string;
@@ -212,18 +244,23 @@ export function createAntigravityBridge(options: {
     target.end();
   }
 
-  function reset(error = new Error("Antigravity session context changed")) {
-    if (error.message === "Antigravity native usage unavailable" || error.message === "Antigravity native context unavailable") {
+  function reset(error = new Error("Antigravity session context changed"), rawError = error) {
+    if (error.message === USAGE_UNAVAILABLE || error.message === CONTEXT_UNAVAILABLE || error.message === MCP_LIMIT_EXCEEDED) {
       options.onContextFailure?.(error.message);
     }
-    if (toolDelivered && error.name !== "AbortError") error = new DOMException(error.message, "AbortError");
-    const pending = !stream && error.name === "AbortError" ? tools.find((tool) => tool.emitted) : undefined;
-    interruptedTool = pending ? { id: pending.id, error } : undefined;
+    const userAborted = !!request.signal?.aborted;
+    let surfaced = error;
+    if (!userAborted && toolDelivered && isRecoverableErrorMessage(error.message, model?.contextWindow ?? 0)) {
+      options.onContextFailure?.(error.message);
+      surfaced = new Error(FAILED_AFTER_TOOL);
+    }
+    const pending = !stream && toolDelivered ? tools.find((tool) => tool.emitted) : undefined;
+    interruptedTool = pending ? { id: pending.id, error: surfaced } : undefined;
     generation++;
-    terminal(request.signal?.aborted || error.name === "AbortError" ? "aborted" : "error", error);
+    terminal(userAborted ? "aborted" : "error", surfaced);
     removeAbort?.();
     removeAbort = undefined;
-    for (const tool of tools) tool.reject(error);
+    for (const tool of tools) tool.reject(rawError);
     tools = [];
     const closing = connection?.close().catch(() => {});
     if (closing) stopping = closing;
@@ -249,39 +286,46 @@ export function createAntigravityBridge(options: {
   }
 
   async function failContext(error: unknown) {
-    const aborted = new DOMException(error instanceof Error ? error.message : String(error), "AbortError");
-    if (!(error instanceof TruncatedContextError) || toolDelivered) {
-      reset(aborted);
+    const raw = error instanceof Error ? error : new Error(String(error));
+    if (!(error instanceof TruncatedContextError)) {
+      const surfaced = !toolDelivered && isRecoverableErrorMessage(raw.message, model?.contextWindow ?? 0)
+        ? (options.onContextFailure?.(raw.message), new Error(USAGE_UNAVAILABLE))
+        : raw;
+      reset(surfaced, raw);
+      return;
+    }
+    if (toolDelivered) {
+      reset(new Error(TRUNCATED_AFTER_TOOL), raw);
       return;
     }
     const epoch = ++generation, active = connection!, id = sessionId!, response = promptResponse!, pending = tools;
     let confirmed = false;
     try {
-      if (!active.initialized.agentCapabilities.sessionCapabilities?.close) throw aborted;
+      if (!active.initialized.agentCapabilities.sessionCapabilities?.close) throw raw;
       active.cancel(id);
-      if ((await response).stopReason !== "cancelled" || epoch !== generation) throw aborted;
+      if ((await response).stopReason !== "cancelled" || epoch !== generation) throw raw;
       const acknowledgement = await active.request("session/close", { sessionId: id });
-      if (!acknowledgement || typeof acknowledgement !== "object" || Array.isArray(acknowledgement)) throw aborted;
+      if (!acknowledgement || typeof acknowledgement !== "object" || Array.isArray(acknowledgement)) throw raw;
       confirmed = true;
     } catch {}
-    for (const tool of pending) tool.reject(aborted);
+    for (const tool of pending) tool.reject(raw);
     if (epoch === generation) {
       connection = undefined;
       tools = [];
     }
     try { await active.close(); } catch { confirmed = false; }
-    if (epoch === generation) reset(confirmed ? error : aborted);
+    if (epoch === generation) reset(confirmed ? raw : new Error(TRUNCATED_UNCLOSED));
   }
 
   function publishUsage(snapshot: NativeUsageSnapshot, raw: typeof reportedUsage, source: "native_generation" | "acp_used", acp?: Record<string, unknown>) {
     const delta = { ...raw };
     for (const field of ["input", "output", "cacheRead", "cacheWrite"] as const) {
       delta[field] -= reportedUsage[field];
-      if (!Number.isSafeInteger(delta[field]) || delta[field] < 0) throw new Error("Antigravity native usage unavailable");
+      if (!Number.isSafeInteger(delta[field]) || delta[field] < 0) throw new Error(USAGE_UNAVAILABLE);
     }
     if (source === "acp_used" && (promptUsage!.ordinal <= publishedOrdinal
       || (publishedGeneration !== undefined && snapshot.generationIndex <= publishedGeneration))) {
-      throw new Error("Antigravity native usage unavailable");
+      throw new Error(USAGE_UNAVAILABLE);
     }
     const current = options.independent ? delta : snapshot.generationIndex === publishedGeneration
       ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } : snapshot;
@@ -306,12 +350,14 @@ export function createAntigravityBridge(options: {
     publishUsage(snapshot, raw, "native_generation");
     requireIntactContext(snapshot);
     tool.emitted = true;
+    tool.emittedAt = Date.now();
     toolDelivered = true;
     closeBlock();
     const index = output.content.length;
-    output.content.push({ type: "toolCall", id: tool.id, name: tool.name, arguments: tool.args });
+    const args = clampWaitTimeout(tool.name, tool.args);
+    output.content.push({ type: "toolCall", id: tool.id, name: tool.name, arguments: args });
     stream.push({ type: "toolcall_start", contentIndex: index, partial: output });
-    stream.push({ type: "toolcall_delta", contentIndex: index, delta: JSON.stringify(tool.args), partial: output });
+    stream.push({ type: "toolcall_delta", contentIndex: index, delta: JSON.stringify(args), partial: output });
     stream.push({ type: "toolcall_end", contentIndex: index, toolCall: output.content[index] as any, partial: output });
     terminal("toolUse");
   }
@@ -352,7 +398,12 @@ export function createAntigravityBridge(options: {
       stream.push({ type: `${type}_delta`, contentIndex: openBlock, delta: value, partial: output } as any);
     });
     void queue.catch((error) => {
-      if (epoch === generation) reset(prompting ? new DOMException(error.message, "AbortError") : error);
+      if (epoch !== generation) return;
+      const raw = error instanceof Error ? error : new Error(String(error));
+      const surfaced = !request.signal?.aborted && prompting && !toolDelivered && isRecoverableErrorMessage(raw.message, model?.contextWindow ?? 0)
+        ? (options.onContextFailure?.(raw.message), new Error("Antigravity stream hook failed"))
+        : raw;
+      reset(surfaced, raw);
     });
   }
 
@@ -650,8 +701,11 @@ export function createAntigravityBridge(options: {
     }
     if (epoch !== generation || promptResponse !== sent) return;
     if (response.stopReason === "cancelled" || tools.length || !output) {
+      const timedOutTool = response.stopReason !== "cancelled"
+        && tools.some((tool) => tool.emitted && tool.emittedAt !== undefined && Date.now() - tool.emittedAt >= MCP_TOOL_LIMIT_MS);
       reset(new Error(response.stopReason === "cancelled"
-        ? "Antigravity cancelled the request" : "Antigravity finished while a Pi tool was pending"));
+        ? "Antigravity cancelled the request"
+        : timedOutTool ? MCP_LIMIT_EXCEEDED : "Antigravity finished while a Pi tool was pending"));
       return;
     }
     if (response.stopReason === "max_tokens" && toolDelivered) {
@@ -659,7 +713,7 @@ export function createAntigravityBridge(options: {
       return;
     }
     try {
-      if (promptUsage?.used === undefined) throw new Error("Antigravity native usage unavailable");
+      if (promptUsage?.used === undefined) throw new Error(USAGE_UNAVAILABLE);
       const snapshot = usageReader!.readCompletion(promptUsage.used);
       const usage = response.usage;
       const raw = snapshot.generations.reduce((sum, row) => ({
@@ -701,14 +755,18 @@ export function createAntigravityBridge(options: {
       const followsTool = prompting && toolDelivered;
       void start(target, selected, context, settings).catch((error) => {
         if (ended.has(target)) return;
+        const raw = error instanceof Error ? error : new Error(String(error));
+        const userAborted = !!settings.signal?.aborted;
         const unsafe = followsTool || (stream === target && prompting && toolDelivered);
-        if (unsafe) error = new DOMException(error instanceof Error ? error.message : String(error), "AbortError");
-        if (stream === target) reset(error instanceof Error ? error : new Error(String(error)));
+        const surfaced = !userAborted && unsafe && isRecoverableErrorMessage(raw.message, selected.contextWindow)
+          ? (options.onContextFailure?.(raw.message), new Error(FAILED_AFTER_TOOL))
+          : raw;
+        if (stream === target) reset(surfaced, raw);
         else {
-          if (unsafe && originalPrompt === promptUsage && originalStreamRevision === streamRevision) reset(error);
+          if (unsafe && originalPrompt === promptUsage && originalStreamRevision === streamRevision) reset(surfaced, raw);
           const message = outputFor(selected);
-          message.stopReason = settings.signal?.aborted || (error instanceof Error && error.name === "AbortError") ? "aborted" : "error";
-          message.errorMessage = error instanceof Error ? error.message : String(error);
+          message.stopReason = userAborted ? "aborted" : "error";
+          message.errorMessage = surfaced.message;
           ended.add(target);
           target.push({ type: "error", reason: message.stopReason, error: message });
           target.end();

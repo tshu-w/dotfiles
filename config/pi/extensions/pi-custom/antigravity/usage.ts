@@ -13,7 +13,7 @@ export type NativeUsageSnapshot = Omit<NativeGenerationUsage, "index"> & {
 };
 type Field = { wire: number; value: bigint | Buffer };
 type Fields = Map<number, Field[]>;
-function unavailable(): never { throw new Error("Antigravity native usage unavailable"); }
+function unavailable(): never { throw new Error("Antigravity usage unavailable"); }
 function parse(bytes: Uint8Array): Fields {
   if (!(bytes instanceof Uint8Array)) unavailable();
   const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), fields: Fields = new Map();

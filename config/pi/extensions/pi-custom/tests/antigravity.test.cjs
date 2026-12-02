@@ -820,7 +820,8 @@ test("missing or stale used observations cannot publish an occupancy pair or ret
     if (phase === "same-generation-new-update") first.connection.handlers.update({ sessionId: first.connection.sessionId, update: { sessionUpdate: "usage_update", used: 1 } });
     first.connection.chunk("done"); first.connection.finish();
     const answer = await stream.result();
-    assert.equal(answer.stopReason, "aborted", phase);
+    assert.equal(answer.stopReason, "error", phase);
+    assert.equal(answer.errorMessage, "Antigravity usage unavailable", phase);
     assert.equal(answer.usage.antigravity, undefined);
     assert.equal(ai.isRetryableAssistantError(answer), false);
     assert.equal(ai.isContextOverflow(answer, model.contextWindow), false);
@@ -829,11 +830,14 @@ test("missing or stale used observations cannot publish an occupancy pair or ret
 });
 
 test("unavailable native tool usage stops before delivering a Pi tool", async (t) => {
-  const h = harness(t, undefined, {}, { usageReader: () => ({ beginPrompt() {}, readTool() { throw new Error("Antigravity native usage unavailable"); } }) });
+  const h = harness(t, undefined, {}, { usageReader: () => ({ beginPrompt() {}, readTool() { throw new Error("Antigravity usage unavailable"); } }) });
   const { stream, connection } = await started(h, [user("tool")]);
-  await assert.rejects(connection.handlers.tool("echo", { value: "side effect" }), /native usage unavailable/);
+  await assert.rejects(connection.handlers.tool("echo", { value: "side effect" }), /Antigravity usage unavailable/);
   const answer = await stream.result();
-  assert.equal(answer.stopReason, "aborted");
+  assert.equal(answer.stopReason, "error");
+  assert.equal(answer.errorMessage, "Antigravity usage unavailable");
+  assert.equal(ai.isRetryableAssistantError(answer), false);
+  assert.equal(ai.isContextOverflow(answer, model.contextWindow), false);
   assert.equal(answer.content.some(block => block.type === "toolCall"), false);
   assert.equal(connection.closed, true);
 });
@@ -905,7 +909,9 @@ test("truncation with unconfirmed cancellation or session close stays aborted", 
     const { stream, connection } = await started(h, [user("tool")]);
     await assert.rejects(connection.handlers.tool("echo", {}), /prompt is too long/);
     const answer = await stream.result();
-    assert.equal(answer.stopReason, "aborted", mode);
+    assert.equal(answer.stopReason, "error", mode);
+    assert.equal(answer.errorMessage, "Antigravity context was truncated and the session could not be closed cleanly", mode);
+    assert.equal(ai.isRetryableAssistantError(answer), false, mode);
     assert.equal(ai.isContextOverflow(answer, model.contextWindow), false, mode);
     assert.equal(connection.closed, true, mode);
     assert.deepEqual(answer.content, []);
@@ -921,7 +927,9 @@ test("truncation with failed shutdown stays aborted", async (t) => {
     const { stream, connection } = await started(h, [user("tool")]);
     await assert.rejects(connection.handlers.tool("echo", {}), /prompt is too long/);
     const answer = await stream.result();
-    assert.equal(answer.stopReason, "aborted");
+    assert.equal(answer.stopReason, "error");
+    assert.equal(answer.errorMessage, "Antigravity context was truncated and the session could not be closed cleanly");
+    assert.equal(ai.isRetryableAssistantError(answer), false);
     assert.equal(ai.isContextOverflow(answer, model.contextWindow), false);
     assert.deepEqual(answer.content, []);
   }
@@ -957,7 +965,9 @@ test("overflow text without typed native truncation remains aborted", async (t) 
   const { stream, connection } = await started(h, [user("tool")]);
   await assert.rejects(connection.handlers.tool("echo", {}), /prompt is too long/);
   const answer = await stream.result();
-  assert.equal(answer.stopReason, "aborted");
+  assert.equal(answer.stopReason, "error");
+  assert.equal(answer.errorMessage, "Antigravity usage unavailable");
+  assert.equal(ai.isRetryableAssistantError(answer), false);
   assert.equal(ai.isContextOverflow(answer, model.contextWindow), false);
 });
 
@@ -973,7 +983,9 @@ test("truncation at another tool cannot recover after any prior tool delivery", 
   options.toolIntegrity = { status: "truncated" };
   await assert.rejects(connection.handlers.tool("echo", { value: "second" }), /prompt is too long/);
   const answer = await next.result();
-  assert.equal(answer.stopReason, "aborted");
+  assert.equal(answer.stopReason, "error");
+  assert.equal(answer.errorMessage, "Antigravity context was truncated after tool delivery");
+  assert.equal(ai.isRetryableAssistantError(answer), false);
   assert.equal(ai.isContextOverflow(answer, model.contextWindow), false);
   assert.equal(answer.content.some(block => block.type === "toolCall"), false);
   assert.equal(connection.prompts.length, 1);
@@ -983,9 +995,9 @@ test("unknown or truncated native context stops before a Pi tool can execute", a
   for (const status of ["unknown", "truncated"]) {
     const h = harness(t, undefined, {}, { toolIntegrity: { status } });
     const { stream, connection } = await started(h, [user("tool")]);
-    await assert.rejects(connection.handlers.tool("echo", { value: "side effect" }), status === "truncated" ? /prompt is too long/ : /native context unavailable/);
+    await assert.rejects(connection.handlers.tool("echo", { value: "side effect" }), status === "truncated" ? /prompt is too long/ : /Antigravity context unavailable/);
     const answer = await stream.result();
-    assert.equal(answer.stopReason, status === "truncated" ? "error" : "aborted");
+    assert.equal(answer.stopReason, "error");
     assert.equal(answer.content.some(block => block.type === "toolCall"), false);
     assert.equal(answer.usage.totalTokens, 1, "retain measured usage despite integrity failure");
     assert.equal(ai.isRetryableAssistantError(answer), false);
@@ -995,7 +1007,7 @@ test("unknown or truncated native context stops before a Pi tool can execute", a
   }
 });
 
-test("late integrity failure without a cancelled prompt remains aborted", async (t) => {
+test("late integrity failure without a cancelled prompt remains non-recoverable", async (t) => {
   for (const status of ["unknown", "truncated"]) for (const mode of ["ordinary", "independent", "after-tool"]) {
     const h = harness(t, undefined, {}, { independent: mode === "independent", lastIntegrity: { status } });
     const messages = [user("summary")], first = await started(h, messages);
@@ -1008,7 +1020,7 @@ test("late integrity failure without a cancelled prompt remains aborted", async 
     }
     first.connection.chunk("Visible answer"); first.connection.finish();
     const answer = await stream.result();
-    assert.equal(answer.stopReason, "aborted", `${status}/${mode}`);
+    assert.equal(answer.stopReason, "error", `${status}/${mode}`);
     assert.equal(answer.content[0].text, "Visible answer");
     assert.ok(answer.usage.antigravity);
     assert.equal(ai.isRetryableAssistantError(answer), false);
@@ -1447,7 +1459,8 @@ test("admission overflow after tool delivery stops without releasing its result 
   const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", isError: false, content: [{ type: "text", text: "r".repeat(100000) }] };
   const failed = await h.bridge.streamSimple({ ...model, contextWindow: 1000 }, ai.normalizeContext({ systemPrompt: "Use Pi tools only.", tools: [tool], messages: [...messages, answer, result] })).result();
   await rejected;
-  assert.equal(failed.stopReason, "aborted");
+  assert.equal(failed.stopReason, "error");
+  assert.equal(failed.errorMessage, "Antigravity failed after tool delivery; not retried (see native-errors.log)");
   assert.equal(ai.isContextOverflow(failed), false);
   assert.equal(ai.isRetryableAssistantError(failed), false);
   assert.equal(connection.prompts.length, 1);
@@ -1594,6 +1607,26 @@ test("steering in a tool gap hands the native turn over before releasing the rea
   assert.deepEqual(connection.calls.filter(call => call.method === "session/new").length, 1);
 });
 
+test("wait timeouts for agent and program are clamped to 150s without altering run or short waits", { timeout: 3000 }, async (t) => {
+  for (const [name, args, expected] of [
+    ["agent", { action: "wait", timeout: 600 }, { action: "wait", timeout: 150 }],
+    ["program", { action: "wait", timeout: 300 }, { action: "wait", timeout: 150 }],
+    ["program", { action: "run", code: "1", timeout: 300 }, { action: "run", timeout: 300, code: "1" }],
+    ["agent", { action: "wait", timeout: 120 }, { action: "wait", timeout: 120 }],
+  ]) {
+    const h = harness(t);
+    const { stream, connection } = await started(h, [user("wait")]);
+    const pending = connection.handlers.tool(name, args);
+    const answer = await stream.result();
+    assert.equal(answer.stopReason, "toolUse");
+    assert.deepEqual(answer.content[0].arguments, expected);
+    const next = h.stream([user("wait"), answer, { role: "toolResult", toolCallId: answer.content[0].id, toolName: name, content: [{ type: "text", text: "ok" }], isError: false, timestamp: 0 }]);
+    assert.deepEqual(await pending, { content: [{ type: "text", text: "ok" }], isError: false });
+    connection.chunk("done"); connection.finish();
+    assert.equal((await next.result()).stopReason, "stop");
+  }
+});
+
 function nativeUsageFixture(t) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-agy-round-test-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -1700,7 +1733,7 @@ test("a steer aborted or refused before handover closes the session without rele
       connection.prompts[0].resolve({ stopReason: phase === "abort" ? "end_turn" : "cancelled" });
     }
     const failure = await next.result();
-    assert.equal(failure.stopReason, "aborted");
+    assert.equal(failure.stopReason, phase === "abort" ? "aborted" : "error");
     assert.equal(ai.isRetryableAssistantError(failure), false);
     assert.ok(await pending instanceof Error);
     assert.equal(connection.closed, true);
@@ -1748,8 +1781,10 @@ test("an interrupted prompt aborts the tool-result continuation without retrying
       } else interrupt();
     }
     const failure = await next.result();
-    assert.equal(failure.stopReason, "aborted");
-    assert.equal(failure.errorMessage, phase === "queued-hook" ? "Hook timed out" : "ACP output closed");
+    assert.equal(failure.stopReason, "error");
+    assert.equal(failure.errorMessage, phase === "queued-hook"
+      ? "Antigravity failed after tool delivery; not retried (see native-errors.log)"
+      : "ACP output closed");
     assert.equal(ai.isRetryableAssistantError(failure), false);
     assert.equal(connection.closed, true);
     assert.equal(h.connections.length, 1);
@@ -1783,7 +1818,10 @@ test("failures after tool delivery cannot trigger retry or overflow recovery", {
       else connection.prompts[0].reject(new Error("503 overloaded"));
     }
     const failure = await next.result();
-    assert.equal(failure.stopReason, "aborted", phase);
+    assert.equal(failure.stopReason, "error", phase);
+    assert.equal(failure.errorMessage, phase.endsWith("length")
+      ? "Antigravity stopped after tool delivery: max_tokens"
+      : "Antigravity failed after tool delivery; not retried (see native-errors.log)", phase);
     if (phase === "payload") assert.ok(await pending instanceof Error);
     assert.equal(ai.isRetryableAssistantError(failure), false);
     assert.equal(ai.isContextOverflow(failure, model.contextWindow), false);
@@ -1817,7 +1855,7 @@ test("a late tool-gap payload failure cannot reset another continuation or the n
       nextTool = await current.result();
       payload.resolve(undefined);
     } else payload.reject(new Error("503 overloaded"));
-    assert.equal((await late.result()).stopReason, "aborted");
+    assert.equal((await late.result()).stopReason, "error");
     assert.equal(connection.closed, false, phase);
     if (nextTool) {
       current = h.stream([...messages, nextTool, { role: "toolResult", toolCallId: nextTool.content[0].id, toolName: "echo", content: [{ type: "text", text: "second done" }] }]);
