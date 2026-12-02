@@ -254,6 +254,7 @@ export function createClaudeBridge(options: {
   save: (state: BridgeState) => void;
   clear: () => void;
   forkSources: () => ClaudeSession[];
+  billing?: { error?: string };
   query?: typeof query;
   trace?: (message: string) => void;
 }) {
@@ -263,7 +264,7 @@ export function createClaudeBridge(options: {
   let saved: ClaudeSession | undefined;
   let points: ClaudeSession[] = [];
   let generation = 0;
-  let billingError: string | undefined;
+  const billing = options.billing ?? {};
 
   function terminal(q: RunningQuery, reason: AssistantMessage["stopReason"], error?: string) {
     if (!q.stream) return;
@@ -533,7 +534,7 @@ export function createClaudeBridge(options: {
     } catch (error) {
       const message = queryError(error);
       if (message.startsWith(USAGE_CREDITS_ERROR)) {
-        billingError = message;
+        billing.error = message;
         for (const active of [...running]) stop(active, new Error(message));
       } else stop(q, new Error(message));
     } finally {
@@ -558,7 +559,7 @@ export function createClaudeBridge(options: {
 
   async function start(model: Model<any>, context: TranscriptContext, request: SimpleStreamOptions, stream: AssistantMessageEventStream) {
     request.signal?.throwIfAborted();
-    if (billingError) throw new Error(billingError);
+    if (billing.error) throw new Error(billing.error);
     if (request.fetch) throw new Error("Claude Code uses an SDK subprocess and cannot accept a custom fetch");
     // Like Pi's native Anthropic path, later system messages stay in place when the model accepts them;
     // the prompt comes from the leading one, so a patch appends to the history instead of changing the prefix.
@@ -584,7 +585,7 @@ export function createClaudeBridge(options: {
       : effective.systemPrompt;
     request.signal?.throwIfAborted();
     if (generation !== startedGeneration) throw new Error("Pi session context changed before the request started");
-    if (billingError) throw new Error(billingError);
+    if (billing.error) throw new Error(billing.error);
     const env = subscriptionEnvironment(request);
     const configuration = digest([model.id, systemPrompt, tools, reasoning, maxTokens, request.thinkingBudgets, request.env, request.headers, request.cacheRetention]);
     const incoming = hashes(messages), tips = chain(incoming);

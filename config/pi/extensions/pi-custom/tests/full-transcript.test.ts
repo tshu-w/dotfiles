@@ -99,7 +99,7 @@ function createFixture(rendererMode = "fullscreen") {
 test("fullscreen scroll to top loads one older section per layout and preserves viewport position", () => {
   const { prototype, mode, compacted, full } = createFixture();
   const originalBuilder = mode.sessionManager.buildContextEntries;
-  const restore = installTranscriptHistory(prototype);
+  const restore = installTranscriptHistory(prototype as Parameters<typeof installTranscriptHistory>[0]);
   prototype.renderInitialMessages.call(mode);
   assert.deepEqual(mode.rendered, compacted);
   assert.equal(mode.transcriptScrollView.contentHeight, 30);
@@ -145,7 +145,7 @@ test("fullscreen scroll to top loads one older section per layout and preserves 
 
 test("skips loading while streaming or compacting, and resets when leaving fullscreen", () => {
   const { prototype, mode, compacted, full } = createFixture();
-  const restore = installTranscriptHistory(prototype);
+  const restore = installTranscriptHistory(prototype as Parameters<typeof installTranscriptHistory>[0]);
   prototype.renderInitialMessages.call(mode);
 
   mode.session.isStreaming = true;

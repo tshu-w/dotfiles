@@ -29,7 +29,7 @@ export function splitPromptText(text: string): string[] {
 // session, stops its creator, and supplies its file identity in the shared profile.
 // This module never starts agy or writes shared conversation indexes.
 // Validate whole histories; signatures/thinking are excluded.
-type TextStep = { role: "user" | "assistant"; text: string };
+type TextStep = { role: "user"; text: string } | { role: "assistant"; text: string };
 type Call = { id: string; name: string; arguments: JsonObject };
 export type PreparedHistory = readonly (TextStep | { role: "image"; text: string; data: string } | { role: "call"; calls: Call[]; text?: string } | { role: "result"; call: Call; text: string; isError: boolean })[];
 

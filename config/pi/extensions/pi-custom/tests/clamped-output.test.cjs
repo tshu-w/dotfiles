@@ -1,11 +1,6 @@
 const assert = require("node:assert/strict");
-const { execFileSync } = require("node:child_process");
-const { realpathSync } = require("node:fs");
-const { dirname, join } = require("node:path");
-
-const PI_PREFIX = dirname(dirname(realpathSync(execFileSync("which", ["pi"], { encoding: "utf8" }).trim())));
-const PI_PACKAGE = join(PI_PREFIX, "libexec/lib/node_modules/@earendil-works/pi-coding-agent");
-const { createJiti } = require(join(PI_PACKAGE, "node_modules/jiti/lib/jiti.cjs"));
+const { join } = require("node:path");
+const { PI_PACKAGE, createPiJiti } = require("./pi-loader.cjs");
 
 function assistant({ content = [{ type: "text", text: "ok" }], stopReason = "stop" } = {}) {
   return {
@@ -24,7 +19,7 @@ function assistant({ content = [{ type: "text", text: "ok" }], stopReason = "sto
 }
 
 async function main() {
-  const jiti = createJiti(__filename, { interopDefault: true });
+  const jiti = createPiJiti(__filename);
   const clamped = await jiti.import("../clamped-output.ts");
   const { isContextOverflow, isRecoverableLength, isRetryableAssistantError } = await import(
     join(PI_PACKAGE, "node_modules/@earendil-works/pi-ai/dist/index.js")

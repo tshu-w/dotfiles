@@ -9,20 +9,12 @@ const { pathToFileURL } = require("node:url");
 // Keep the once-per-process orphan cleanup away from the real state directory.
 globalThis[Symbol.for("pi-custom:claude-orphans-removed")] = true;
 
-const PI_PREFIX = dirname(dirname(realpathSync(execFileSync("which", ["pi"], { encoding: "utf8" }).trim())));
-const PI_PACKAGE = join(PI_PREFIX, "libexec/lib/node_modules/@earendil-works/pi-coding-agent");
+const { PI_PACKAGE, createPiJiti } = require("./pi-loader.cjs");
 const CUSTOM = join(__dirname, "..");
 const directory = mkdtempSync(join(tmpdir(), "pi-claude-test-"));
 process.env.CLAUDE_CONFIG_DIR = join(directory, "claude");
 process.env.XDG_STATE_HOME = join(directory, "state");
-const { createJiti } = require(join(PI_PACKAGE, "node_modules/jiti/lib/jiti.cjs"));
-const jiti = createJiti(__filename, {
-  alias: {
-    "@earendil-works/pi-ai/compat": join(PI_PACKAGE, "node_modules/@earendil-works/pi-ai/dist/compat.js"),
-    "@earendil-works/pi-ai": join(PI_PACKAGE, "node_modules/@earendil-works/pi-ai/dist/compat.js"),
-    "@earendil-works/pi-coding-agent": join(PI_PACKAGE, "dist/index.js"),
-  },
-});
+const jiti = createPiJiti(__filename);
 let createClaudeBridge, ai, sessions, Client, InMemoryTransport, model;
 const user = (content) => ({ role: "user", content, timestamp: Date.now() });
 const tool = { name: "echo", description: "Echo input", parameters: {

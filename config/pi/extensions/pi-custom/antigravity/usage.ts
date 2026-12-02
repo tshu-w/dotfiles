@@ -13,7 +13,7 @@ export type NativeUsageSnapshot = Omit<NativeGenerationUsage, "index"> & {
 };
 type Field = { wire: number; value: bigint | Buffer };
 type Fields = Map<number, Field[]>;
-const unavailable = (): never => { throw new Error("Antigravity native usage unavailable"); };
+function unavailable(): never { throw new Error("Antigravity native usage unavailable"); }
 function parse(bytes: Uint8Array): Fields {
   if (!(bytes instanceof Uint8Array)) unavailable();
   const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), fields: Fields = new Map();
@@ -138,11 +138,11 @@ export function createNativeUsageReader(profile: string, sessionId: string) {
     if (!isAbsolute(profile) || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(sessionId)) unavailable();
     for (const directory of [profile, join(profile, "conversations")]) {
       const stat = lstatSync(directory);
-      if (!stat.isDirectory() || stat.uid !== process.getuid() || realpathSync(directory) !== directory) unavailable();
+      if (!stat.isDirectory() || stat.uid !== process.getuid?.() || realpathSync(directory) !== directory) unavailable();
     }
     const ordinary = (path: string) => {
       const stat = lstatSync(path);
-      if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid() || realpathSync(path) !== path) unavailable();
+      if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid?.() || realpathSync(path) !== path) unavailable();
       return stat;
     };
     const stat = ordinary(file);
@@ -205,7 +205,7 @@ export function createNativeUsageReader(profile: string, sessionId: string) {
     });
     return { generations, steps };
   }
-  function snapshot(generations: ReturnType<typeof fresh>["generations"], selected: NativeGenerationUsage): NativeUsageSnapshot {
+  function snapshot(generations: ReturnType<typeof fresh>["generations"], selected: NativeGenerationUsage) {
     const observed = generations.filter(row => row.usage.index <= selected.index);
     const present = new Set(observed.map(row => row.usage.index));
     const integrity: NativeContextIntegrity = observed.find(row => row.context.status === "truncated")?.context

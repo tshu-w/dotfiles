@@ -1,20 +1,8 @@
 const assert = require("node:assert/strict");
-const { execFileSync } = require("node:child_process");
-const { realpathSync } = require("node:fs");
-const { dirname, join } = require("node:path");
-
-const PI_PREFIX = dirname(dirname(realpathSync(execFileSync("which", ["pi"], { encoding: "utf8" }).trim())));
-const PI_PACKAGE = join(PI_PREFIX, "libexec/lib/node_modules/@earendil-works/pi-coding-agent");
-const { createJiti } = require(join(PI_PACKAGE, "node_modules/jiti/lib/jiti.cjs"));
+const { createPiJiti } = require("./pi-loader.cjs");
 
 async function main() {
-  const jiti = createJiti(__filename, {
-    interopDefault: true,
-    alias: {
-      "@earendil-works/pi-coding-agent": `${PI_PACKAGE}/dist/index.js`,
-      "@earendil-works/pi-ai": `${PI_PACKAGE}/node_modules/@earendil-works/pi-ai/dist/index.js`,
-    },
-  });
+  const jiti = createPiJiti(__filename);
   const codex = await jiti.import("../codex.ts");
 
   const handlers = new Map();

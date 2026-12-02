@@ -8,17 +8,9 @@ const { dirname, join } = require("node:path");
 const { tmpdir } = require("node:os");
 const { request: httpRequest } = require("node:http");
 
-const PI_PREFIX = dirname(dirname(realpathSync(execFileSync("which", ["pi"], { encoding: "utf8" }).trim())));
-const PI_PACKAGE = join(PI_PREFIX, "libexec/lib/node_modules/@earendil-works/pi-coding-agent");
+const { PI_PACKAGE, createPiJiti } = require("./pi-loader.cjs");
 const CUSTOM = join(__dirname, "..");
-const { createJiti } = require(join(PI_PACKAGE, "node_modules/jiti/lib/jiti.cjs"));
-const jiti = createJiti(__filename, {
-  alias: {
-    "@earendil-works/pi-ai/compat": join(PI_PACKAGE, "node_modules/@earendil-works/pi-ai/dist/compat.js"),
-    "@earendil-works/pi-ai": join(PI_PACKAGE, "node_modules/@earendil-works/pi-ai/dist/compat.js"),
-    "@earendil-works/pi-coding-agent": join(PI_PACKAGE, "dist/index.js"),
-  },
-});
+const jiti = createPiJiti(__filename);
 let createAntigravityBridge, createNativeUsageReader, registerAntigravity, ai, model, estimateMessageTokens, splitPromptText;
 const user = (content) => ({ role: "user", content, timestamp: 0 });
 const tool = { name: "echo", description: "Echo input", parameters: { type: "object", properties: { value: { type: "string" } }, required: ["value"] } };
@@ -2079,10 +2071,7 @@ for (const disableContinuation of [false, true]) test(`${disableContinuation ? "
     instances.push({ ...h, options });
     return h.bridge;
   };
-  const isolated = createJiti(__filename, { moduleCache: false, alias: {
-    "./antigravity/bridge.js": stub,
-    "@earendil-works/pi-ai/compat": join(PI_PACKAGE, "node_modules/@earendil-works/pi-ai/dist/compat.js"),
-  } });
+  const isolated = createPiJiti(__filename, { moduleCache: false, alias: { "./antigravity/bridge.js": stub } });
   const { registerAntigravity: register } = await isolated.import(join(CUSTOM, "antigravity.ts"));
   const handlers = new Map(), owner = randomUUID();
   let provider;
@@ -2146,10 +2135,7 @@ test("independent requests without a routing ID can import history without conti
     instances.push({ ...h, options });
     return h.bridge;
   };
-  const isolated = createJiti(__filename, { moduleCache: false, alias: {
-    "./antigravity/bridge.js": stub,
-    "@earendil-works/pi-ai/compat": join(PI_PACKAGE, "node_modules/@earendil-works/pi-ai/dist/compat.js"),
-  } });
+  const isolated = createPiJiti(__filename, { moduleCache: false, alias: { "./antigravity/bridge.js": stub } });
   const { registerAntigravity: register } = await isolated.import(join(CUSTOM, "antigravity.ts"));
   let provider;
   register({ registerProvider(name, value) { provider = value; }, on() {} });
@@ -2180,10 +2166,7 @@ exports.createAntigravityBridge = options => {
     streamSimple(model, transcript, request) { options.onImport(request.losses); return options.piSessionId(); }
   };
 };`);
-  const isolated = createJiti(__filename, { moduleCache: false, alias: {
-    "./antigravity/bridge.js": stub,
-    "@earendil-works/pi-ai/compat": join(PI_PACKAGE, "node_modules/@earendil-works/pi-ai/dist/compat.js"),
-  } });
+  const isolated = createPiJiti(__filename, { moduleCache: false, alias: { "./antigravity/bridge.js": stub } });
   const { registerAntigravity: register } = await isolated.import(join(CUSTOM, "antigravity.ts"));
   const registerSession = (hasUI) => {
     const handlers = new Map(), notices = [], id = randomUUID();

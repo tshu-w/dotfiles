@@ -1,24 +1,10 @@
 const assert = require("node:assert/strict");
-const { execFileSync } = require("node:child_process");
-const { realpathSync } = require("node:fs");
-const { dirname, join } = require("node:path");
+const { PI_PACKAGE, createPiJiti } = require("./pi-loader.cjs");
 // Keep the once-per-process orphan cleanup away from the real state directory.
 globalThis[Symbol.for("pi-custom:claude-orphans-removed")] = true;
 
-const PI_PREFIX = dirname(dirname(realpathSync(execFileSync("which", ["pi"], { encoding: "utf8" }).trim())));
-const PI_PACKAGE = join(PI_PREFIX, "libexec/lib/node_modules/@earendil-works/pi-coding-agent");
-const { createJiti } = require(join(PI_PACKAGE, "node_modules/jiti/lib/jiti.cjs"));
-
 async function main() {
-  const jiti = createJiti(__filename, {
-    interopDefault: true,
-    alias: {
-      "@earendil-works/pi-coding-agent": `${PI_PACKAGE}/dist/index.js`,
-      "@earendil-works/pi-ai/compat": `${PI_PACKAGE}/node_modules/@earendil-works/pi-ai/dist/compat.js`,
-      "@earendil-works/pi-ai": `${PI_PACKAGE}/node_modules/@earendil-works/pi-ai/dist/compat.js`,
-      "@earendil-works/pi-tui": `${PI_PACKAGE}/node_modules/@earendil-works/pi-tui/dist/index.js`,
-    },
-  });
+  const jiti = createPiJiti(__filename);
   const { registerFooter } = await jiti.import("../index.ts");
   const { visibleWidth } = await jiti.import(`${PI_PACKAGE}/node_modules/@earendil-works/pi-tui/dist/index.js`);
   let start;

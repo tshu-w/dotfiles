@@ -1,20 +1,8 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
-const { execFileSync } = require("node:child_process");
-const { realpathSync } = require("node:fs");
-const { dirname, join } = require("node:path");
 const { stripVTControlCharacters: stripAnsi } = require("node:util");
-
-const prefix = dirname(dirname(realpathSync(execFileSync("which", ["pi"], { encoding: "utf8" }).trim())));
-const pkg = join(prefix, "libexec/lib/node_modules/@earendil-works/pi-coding-agent");
-const { createJiti } = require(join(pkg, "node_modules/jiti/lib/jiti.cjs"));
-const jiti = createJiti(__filename, {
-  interopDefault: true,
-  alias: {
-    "@earendil-works/pi-coding-agent": `${pkg}/dist/index.js`,
-    "@earendil-works/pi-tui": `${pkg}/node_modules/@earendil-works/pi-tui/dist/index.js`,
-  },
-});
+const { PI_PACKAGE: pkg, createPiJiti } = require("./pi-loader.cjs");
+const jiti = createPiJiti(__filename);
 
 async function setup() {
   const { installTranscriptDisplay } = await jiti.import("../transcript-display.ts");

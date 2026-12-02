@@ -1,15 +1,9 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
-const { execFileSync } = require("node:child_process");
-const { realpathSync } = require("node:fs");
-const { dirname, join } = require("node:path");
-
-const PI_PREFIX = dirname(dirname(realpathSync(execFileSync("which", ["pi"], { encoding: "utf8" }).trim())));
-const PI_PACKAGE = join(PI_PREFIX, "libexec/lib/node_modules/@earendil-works/pi-coding-agent");
-const { createJiti } = require(join(PI_PACKAGE, "node_modules/jiti/lib/jiti.cjs"));
+const { createPiJiti } = require("./pi-loader.cjs");
 
 test("the uv guard blocks pip, poetry and bare python with a uv suggestion", async () => {
-  const { registerUvGuard } = await createJiti(__filename, { interopDefault: true }).import("../guards.ts");
+  const { registerUvGuard } = await createPiJiti(__filename).import("../guards.ts");
   let handler;
   registerUvGuard({ on: (_event, fn) => { handler = fn; } });
   const run = (command, toolName = "bash") => handler({ toolName, input: { command } });

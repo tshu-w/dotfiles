@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -7,6 +7,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { getSessionPath } from "cc-session-io";
 import { createClaudeBridge, type BridgeState } from "./claude/bridge.js";
 import { PROVIDER_ID } from "./claude/convert.js";
+import { createSessionProviderRouter, getSessionProviderRegistry } from "./session-provider-router.js";
 
 const STATE_DIR = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "pi", "claude-bridge");
 
@@ -78,20 +79,34 @@ function parentSessionId(sessionFile: string): string | undefined {
 type Bridge = ReturnType<typeof createClaudeBridge>;
 
 const ORPHANS_REMOVED = Symbol.for("pi-custom:claude-orphans-removed");
-
-// Sessions in one process share the provider registry, where the last registration wins.
-// Route each request to the bridge of the Session that sent it.
-const bridges: Map<string, Bridge> = (globalThis as Record<symbol, any>)[Symbol.for("pi-custom:claude-bridges")] ??= new Map();
+const bridges = getSessionProviderRegistry<Bridge>(Symbol.for("pi-custom:claude-bridges"));
 
 export function registerClaude(pi: ExtensionAPI) {
   let context: ExtensionContext | undefined;
-  let sessionId: string | undefined;
-  const bridge = createClaudeBridge({
+  const billing: { error?: string } = {};
+  const bridge: Bridge = createClaudeBridge({
     cwd: () => context!.cwd,
     sessionId: () => context!.sessionManager.getSessionId(),
     save: (state) => saveState(state, context!.sessionManager.getSessionFile()),
     clear: () => rmSync(statePath(context!.sessionManager.getSessionId()), { force: true }),
     forkSources: () => [...bridges.values()].filter((other) => other !== bridge).flatMap((other) => other.points()),
+    billing,
+  });
+  const router = createSessionProviderRouter<Bridge>({
+    bridges,
+    bridge,
+    createTemporary: (): Bridge => {
+      const cwd = context?.cwd ?? process.cwd();
+      const temporaryId = randomUUID();
+      return createClaudeBridge({
+        cwd: () => cwd,
+        sessionId: () => temporaryId,
+        save: () => {},
+        clear: () => {},
+        forkSources: () => [...bridges.values()].flatMap((other) => other.points()),
+        billing,
+      });
+    },
   });
 
   pi.registerProvider(PROVIDER_ID, {
@@ -112,19 +127,14 @@ export function registerClaude(pi: ExtensionAPI) {
       promptCache: { short: 3600, long: 3600 },
       maxTokens: model.maxTokens,
     })),
-    streamSimple: (model, transcript, request) =>
-      ((request?.sessionId && bridges.get(request.sessionId)) || bridge).streamSimple(model, transcript, request),
+    streamSimple: router.streamSimple,
   });
 
-  const release = () => {
-    if (sessionId && bridges.get(sessionId) === bridge) bridges.delete(sessionId);
-  };
   const restore = (event: { reason?: string; previousSessionFile?: string }, ctx: ExtensionContext) => {
-    bridge.reset();
-    release();
+    void router.release();
     context = ctx;
-    sessionId = ctx.sessionManager.getSessionId();
-    bridges.set(sessionId, bridge);
+    const sessionId = ctx.sessionManager.getSessionId();
+    router.bind(sessionId);
     const parent = event.reason === "fork" && event.previousSessionFile ? parentSessionId(event.previousSessionFile) : undefined;
     bridge.restore(loadState(sessionId), parent && parent !== sessionId ? loadState(parent)?.points ?? [] : []);
   };
@@ -138,10 +148,7 @@ export function registerClaude(pi: ExtensionAPI) {
   pi.on("session_tree", () => bridge.navigate());
   pi.on("session_compact", () => bridge.compact());
   pi.on("tool_execution_end", (event) => bridge.deliver(event.toolCallId, event.result?.content ?? [], event.isError));
-  pi.on("session_shutdown", () => {
-    bridge.reset();
-    release();
-  });
+  pi.on("session_shutdown", () => router.release());
 }
 
 export default registerClaude;

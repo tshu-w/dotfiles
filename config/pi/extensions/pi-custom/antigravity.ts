@@ -6,6 +6,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { createAntigravityBridge, PROVIDER_ID, type BridgeState } from "./antigravity/bridge.js";
 import { catalogModel, isGeminiModelId, discoverModels } from "./antigravity/catalog.js";
 import { isAuthenticationRequired } from "./antigravity/transport.js";
+import { createSessionProviderRouter, getSessionProviderRegistry } from "./session-provider-router.js";
 
 const STATE_DIR = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "pi", "antigravity-bridge");
 const statePath = (id: string) => join(STATE_DIR, `${createHash("sha256").update(id).digest("hex")}.json`);
@@ -19,9 +20,7 @@ function loadState(ctx: ExtensionContext): BridgeState | undefined {
   }
 }
 
-// Sessions in one process share the provider registry. Route to the requesting Session.
-const bridges: Map<string, ReturnType<typeof createAntigravityBridge>> =
-  (globalThis as Record<symbol, any>)[Symbol.for("pi-custom:antigravity-bridges")] ??= new Map();
+const bridges = getSessionProviderRegistry<ReturnType<typeof createAntigravityBridge>>(Symbol.for("pi-custom:antigravity-bridges"));
 
 function logContextFailure(reason: string) {
   try {
@@ -74,22 +73,20 @@ export function registerAntigravity(pi: ExtensionAPI) {
       return true;
     },
   });
-  const temporaries = new Set<ReturnType<typeof createAntigravityBridge>>();
-  const streamSimple: ReturnType<typeof createAntigravityBridge>["streamSimple"] = (model, transcript, request) => {
-    const id = request?.sessionId;
-    const registered = request?.disableContinuation ? undefined : id === undefined ? bridge : bridges.get(id);
-    if (registered) return registered.streamSimple(model, transcript, request);
-    const cwd = context?.cwd ?? process.cwd();
-    const temporaryId = id ?? randomUUID();
-    const temporary = createAntigravityBridge({ cwd: () => cwd, piSessionId: () => temporaryId, independent: true,
-      onContextFailure: logContextFailure });
-    temporaries.add(temporary);
-    const stream = temporary.streamSimple(model, transcript, request);
-    void stream.result().then(() => {
-      if (temporaries.delete(temporary)) temporary.reset();
-    });
-    return stream;
-  };
+  const router = createSessionProviderRouter({
+    bridges,
+    bridge,
+    isolateDisableContinuation: true,
+    createTemporary: (temporaryId) => {
+      const cwd = context?.cwd ?? process.cwd();
+      return createAntigravityBridge({
+        cwd: () => cwd,
+        piSessionId: () => temporaryId,
+        independent: true,
+        onContextFailure: logContextFailure,
+      });
+    },
+  });
   pi.registerProvider(PROVIDER_ID, {
     name: "Antigravity",
     api: PROVIDER_ID,
@@ -116,26 +113,20 @@ export function registerAntigravity(pi: ExtensionAPI) {
       } });
       return models;
     },
-    streamSimple,
+    streamSimple: router.streamSimple,
   });
-  const release = async () => {
-    const closing = [bridge.reset(), ...[...temporaries].map((temporary) => temporary.reset())];
-    temporaries.clear();
-    if (sessionId && bridges.get(sessionId) === bridge) bridges.delete(sessionId);
-    await Promise.all(closing);
-  };
   pi.on("session_start", (_event, ctx) => {
-    void release();
+    void router.release();
     context = ctx;
     sessionId = ctx.sessionManager.getSessionId();
-    bridges.set(sessionId, bridge);
+    router.bind(sessionId);
     bridge.restore(loadState(ctx));
   });
   const navigate = () => { bridge.reset(); clear(); };
   pi.on("session_tree", navigate);
   pi.on("session_compact", navigate);
   pi.on("agent_settled", () => bridge.settle());
-  pi.on("session_shutdown", release);
+  pi.on("session_shutdown", () => router.release());
 }
 
 export default registerAntigravity;
