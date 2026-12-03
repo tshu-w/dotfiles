@@ -21,6 +21,10 @@ function loadState(ctx: ExtensionContext): BridgeState | undefined {
 }
 
 const bridges = getSessionProviderRegistry<ReturnType<typeof createAntigravityBridge>>(Symbol.for("pi-custom:antigravity-bridges"));
+const MODELS_KEY = Symbol.for("pi-custom:antigravity-models");
+type CachedModel = ReturnType<typeof catalogModel>;
+const cachedModels = () => (globalThis as Record<symbol, CachedModel[] | undefined>)[MODELS_KEY] ?? [];
+const setCachedModels = (models: CachedModel[]) => { (globalThis as Record<symbol, CachedModel[] | undefined>)[MODELS_KEY] = models; };
 
 function logContextFailure(reason: string) {
   try {
@@ -93,11 +97,13 @@ export function registerAntigravity(pi: ExtensionAPI) {
     baseUrl: "https://cloudcode-pa.googleapis.com",
     // Authentication belongs to agy; Pi never reads or stores its credentials.
     apiKey: "antigravity-cli-managed",
-    models: [],
+    models: cachedModels(),
     async refreshModels({ allowNetwork, stored, publish, signal }) {
       if (!allowNetwork) {
         const cached = stored?.models.filter((model) => model.provider === PROVIDER_ID && isGeminiModelId(model.id)) ?? [];
-        return cached.map((model) => catalogModel(model.id));
+        const models = cached.map((model) => catalogModel(model.id));
+        if (!signal.aborted) setCachedModels(models);
+        return models;
       }
       let models;
       try {
@@ -107,10 +113,10 @@ export function registerAntigravity(pi: ExtensionAPI) {
           ? "agy is not signed in" : (error as Error).message}).`, "warning");
         throw error;
       }
-      await publish({ persist: {
+      if (await publish({ persist: {
         models: models.map((model) => ({ ...model, api: PROVIDER_ID, provider: PROVIDER_ID, baseUrl: "https://cloudcode-pa.googleapis.com" })),
         checkedAt: Date.now(),
-      } });
+      } })) setCachedModels(models);
       return models;
     },
     streamSimple: router.streamSimple,

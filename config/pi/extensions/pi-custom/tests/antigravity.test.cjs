@@ -2695,6 +2695,15 @@ test("native runtime refresh discovers real IDs and registers only antigravity",
   assert.equal(model.provider, "antigravity");
   assert.deepEqual(runtime.getModels("antigravity").map(model => model.id), ["gemini-4-neon"]);
   assert.ok(runtime.getAvailableSnapshot().some(model => model.provider === "antigravity" && model.id === "gemini-4-neon"));
+  // Re-registering on the shared runtime (as an in-process child session does) must keep cached models synchronously.
+  t.after(() => { delete globalThis[Symbol.for("pi-custom:antigravity-models")]; });
+  registerAntigravity({ registerProvider: (id, config) => runtime.registerProvider(id, config), on() {} });
+  assert.equal(runtime.getModel("antigravity", "gemini-4-neon")?.id, "gemini-4-neon");
+  assert.ok(runtime.getAvailableSnapshot().some(model => model.provider === "antigravity" && model.id === "gemini-4-neon"));
+  // A superseded refresh whose publish() is rejected must not overwrite the cached models.
+  fixture(t, undefined, { configOptions: [{ id: "model", type: "select", options: [{ value: "gemini-4-carbon", name: "Stale" }] }] });
+  await provider().refreshModels(context({ allowNetwork: true, publish: async () => false }));
+  assert.deepEqual(provider().models.map(model => model.id), ["gemini-4-neon"]);
 });
 
 
