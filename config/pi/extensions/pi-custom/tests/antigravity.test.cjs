@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const { test, before, after } = require("node:test");
-const { execFileSync } = require("node:child_process");
+const { ChildProcess, execFileSync } = require("node:child_process");
+const { once } = require("node:events");
 const { realpathSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync, statSync } = require("node:fs");
 const { createHash, randomUUID } = require("node:crypto");
 const { DatabaseSync } = require("node:sqlite");
@@ -78,7 +79,7 @@ function harness(t, initialized = { agentCapabilities }, session = {}, options =
     let toolUsage;
     return {
       beginPrompt() { toolUsage = undefined; },
-      observeUsage() {},
+      observeContext() { options.observeContext?.(); },
       readTool() {
         toolUsage = options.toolUsage ?? { index: 0, input: 1, output: 0, cacheRead: 0, cacheWrite: 0 };
         return { ...toolUsage, generationIndex: toolUsage.index, totalTokens: toolUsage.input + toolUsage.cacheRead + toolUsage.output, generations: [toolUsage],
@@ -137,7 +138,7 @@ function harness(t, initialized = { agentCapabilities }, session = {}, options =
       },
     };
     connections.push(connection);
-    await options.connectionReady?.();
+    await options.connectionReady?.(connection);
     return connection;
   } });
   t.after(() => bridge.reset());
@@ -866,6 +867,42 @@ test("truncated request waits for shutdown before reporting recoverable overflow
   assert.equal(connection.prompts.length, 1);
 });
 
+test("over-budget tool requests recover only after confirmed shutdown", async (t) => {
+  for (const mode of ["confirmed", "unclosed", "aborted"]) {
+    const controller = new AbortController(), stopped = deferred(), diagnostic = [];
+    const h = harness(t, undefined, {}, {
+      toolIntegrity: { status: "over_budget", generationIndex: 11, reason: "estimated_over_max" },
+      onContextFailure: (...args) => diagnostic.push(args),
+      stopped: (connection) => connection === h.connections[0] ? stopped.promise : Promise.resolve(),
+    });
+    const { stream, connection } = await started(h, [user("tool")], 0, { signal: controller.signal });
+    const completion = stream.result();
+    await assert.rejects(connection.handlers.tool("echo", {}), /Antigravity context window exceeded/);
+    await until(() => connection.closed);
+    assert.deepEqual(diagnostic, [["Antigravity context window exceeded.", {
+      nativeSessionId: connection.sessionId, generationIndex: 11, reason: "estimated_over_max", phase: "tool",
+    }]]);
+    assert.deepEqual(connection.calls.slice(-2).map(call => call.method), ["session/cancel", "session/close"]);
+    if (mode === "aborted") {
+      controller.abort();
+      await started(h, [user("new request")], 1);
+      let resetFinished = false;
+      const reset = h.bridge.reset().then(() => { resetFinished = true; });
+      await tick();
+      assert.equal(resetFinished, false, "reset must still wait for every detached process");
+      stopped.resolve();
+      await reset;
+    } else if (mode === "unclosed") stopped.reject(new Error("shutdown failed")); else stopped.resolve();
+    const answer = await completion;
+    assert.equal(answer.stopReason, mode === "aborted" ? "aborted" : "error");
+    assert.equal(answer.errorMessage, mode === "unclosed" ? "Antigravity ran out of context and could not close the session cleanly."
+      : mode === "aborted" ? "Antigravity request aborted" : "Antigravity context window exceeded.");
+    assert.equal(ai.isContextOverflow(answer, model.contextWindow), mode === "confirmed");
+    assert.equal(ai.isRetryableAssistantError(answer), false);
+    assert.deepEqual(answer.content, []);
+  }
+});
+
 test("truncation requires original cancellation and session-close acknowledgements in order", async (t) => {
   const cancelled = deferred(), closed = deferred();
   const h = harness(t, undefined, {}, { toolIntegrity: { status: "truncated" },
@@ -960,6 +997,7 @@ test("cancelled or superseded truncation cannot publish a late overflow", async 
 test("overflow text without typed native truncation remains aborted", async (t) => {
   const h = harness(t, undefined, {}, { usageReader: () => ({
     beginPrompt() {},
+    observeContext() {},
     readTool() { throw new Error("Antigravity prompt is too long. Shorten the input or use another model."); },
   }) });
   const { stream, connection } = await started(h, [user("tool")]);
@@ -995,7 +1033,7 @@ test("unknown or truncated native context stops before a Pi tool can execute", a
   for (const status of ["unknown", "truncated"]) {
     const h = harness(t, undefined, {}, { toolIntegrity: { status } });
     const { stream, connection } = await started(h, [user("tool")]);
-    await assert.rejects(connection.handlers.tool("echo", { value: "side effect" }), status === "truncated" ? /prompt is too long/ : /Antigravity context unavailable/);
+    await assert.rejects(connection.handlers.tool("echo", { value: "side effect" }), status === "truncated" ? /prompt is too long/ : /Antigravity could not verify the conversation context\./);
     const answer = await stream.result();
     assert.equal(answer.stopReason, "error");
     assert.equal(answer.content.some(block => block.type === "toolCall"), false);
@@ -1007,8 +1045,8 @@ test("unknown or truncated native context stops before a Pi tool can execute", a
   }
 });
 
-test("late integrity failure closes cleanly on non-tool truncation and stays non-recoverable otherwise", async (t) => {
-  for (const status of ["unknown", "truncated"]) for (const mode of ["ordinary", "independent", "after-tool"]) {
+test("late integrity failure closes cleanly on overflow and never retries after tool delivery", async (t) => {
+  for (const status of ["unknown", "truncated", "over_budget"]) for (const mode of ["ordinary", "independent", "after-tool"]) {
     const h = harness(t, undefined, {}, { independent: mode === "independent", lastIntegrity: { status },
       cancel() { throw new Error("Antigravity has no active prompt to cancel"); } });
     const messages = [user("summary")], first = await started(h, messages);
@@ -1021,8 +1059,10 @@ test("late integrity failure closes cleanly on non-tool truncation and stays non
     }
     first.connection.chunk("Visible answer"); first.connection.finish();
     const answer = await stream.result();
-    const recoverable = status === "truncated" && mode !== "after-tool";
+    const recoverable = status !== "unknown" && mode !== "after-tool";
     assert.equal(answer.stopReason, "error", `${status}/${mode}`);
+    if (status === "over_budget") assert.equal(answer.errorMessage, mode === "after-tool"
+      ? "Antigravity ran out of context after handing off tools. The turn was not retried." : "Antigravity context window exceeded.");
     assert.equal(answer.content[0].text, "Visible answer");
     assert.ok(answer.usage.antigravity);
     assert.equal(ai.isRetryableAssistantError(answer), false);
@@ -1032,6 +1072,20 @@ test("late integrity failure closes cleanly on non-tool truncation and stays non
     assert.equal(first.connection.prompts.length, 1);
     assert.equal(h.connections.length, 1);
   }
+});
+
+test("native context is sampled during a prompt even without ACP usage updates", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  let samples = 0;
+  const h = harness(t, undefined, {}, { observeContext: () => samples++ });
+  const { stream, connection } = await started(h, [user("wait")]);
+  t.mock.timers.tick(250);
+  assert.equal(samples, 1);
+  connection.chunk("Done"); connection.finish();
+  assert.equal((await stream.result()).stopReason, "stop");
+  const settled = samples;
+  t.mock.timers.tick(1000);
+  assert.equal(samples, settled);
 });
 
 test("text and thinking chunks have balanced events and native usage is independent of quota", { timeout: 3000 }, async (t) => {
@@ -1697,7 +1751,8 @@ test("steer keeps the baseline for a second tool from the old native generation"
   assert.equal(h.connections.length, 1);
 });
 
-test("native usage updates witness a rejected tool generation after reconnect", { timeout: 3000 }, async (t) => {
+test("native sampling witnesses a rejected generation without an ACP usage update after reconnect", { timeout: 3000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
   const h = nativeUsageFixture(t), history = [user("first turn")];
   const first = await started(h, history, 0, h.settings);
   h.gen(0, 11); h.usage(first.connection, 11);
@@ -1706,8 +1761,8 @@ test("native usage updates witness a rejected tool generation after reconnect", 
   h.reconnect();
   const { stream, connection } = await started(h, history, 1, h.settings);
   assert.equal(connection.sessionId, first.connection.sessionId);
-  h.gen(1, 21);
-  h.usage(connection, 21); // Native rejected the call; no MCP callback for this generation.
+  h.gen(1, 21); // Native rejected the call; no MCP callback or ACP usage update.
+  t.mock.timers.tick(250);
   h.gen(1, 21, [], false);
   h.gen(2, 23, h.calls(1, "accepted"));
   const pending = connection.handlers.tool("echo", { value: "accepted" }).catch(error => error);
@@ -2142,6 +2197,26 @@ test("reset settles only after the native process stops", async (t) => {
   await Promise.all(closing);
 });
 
+test("reset waits for a late startup process even if closing it fails", async (t) => {
+  const ready = deferred(), stopped = deferred();
+  t.after(() => stopped.resolve());
+  const h = harness(t, undefined, {}, {
+    connectionReady(connection) { connection.stopped = stopped.promise; return ready.promise; },
+    stopped: () => Promise.reject(new Error("could not confirm exit")),
+  });
+  const stream = h.stream([user("hello")]);
+  await until(() => h.connections.length === 1);
+  let settled = false;
+  const closing = h.bridge.reset().then(() => { settled = true; });
+  ready.resolve();
+  await until(() => h.connections[0].closed);
+  await tick();
+  assert.equal(settled, false);
+  assert.equal((await stream.result()).stopReason, "error");
+  stopped.resolve();
+  await closing;
+});
+
 test("changing thinking resumes the native session only after the old process stops", async (t) => {
   const stopped = deferred(), history = [user("hello")];
   t.after(() => stopped.resolve());
@@ -2530,6 +2605,31 @@ test("process exit and malformed output reject all pending requests and clean up
     await assert.rejects(connection.request("echo", {}), /closed/);
     await assert.rejects(fetch(connection.mcpServer.url));
   }
+});
+
+test("a live child process error does not acknowledge transport shutdown", async (t) => {
+  fixture(t);
+  const connection = await createAcpConnection(root, { update() {}, tool: async () => ({ content: [] }) });
+  let child;
+  const kill = t.mock.method(ChildProcess.prototype, "kill", function () {
+    child = this;
+    this.emit("error", Object.assign(new Error("fixture kill denied"), { code: "EPERM" }));
+    return false;
+  });
+  let stopped = false;
+  const processClosed = connection.stopped.then(() => { stopped = true; });
+  try {
+    await assert.rejects(connection.close(), /Could not confirm agy ACP exited/);
+    assert.equal(stopped, false);
+  } finally {
+    kill.mock.restore();
+    if (child?.exitCode === null && child.signalCode === null) {
+      const exited = once(child, "close");
+      child.kill("SIGKILL");
+      await exited;
+    }
+  }
+  await processClosed;
 });
 
 test("startup failure and absent executable reject without exposing stderr", async (t) => {

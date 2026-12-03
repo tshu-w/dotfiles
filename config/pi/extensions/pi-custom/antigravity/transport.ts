@@ -139,10 +139,15 @@ export async function createAcpConnection(cwd: string, callbacks: AcpCallbacks, 
     }
   })();
   const lines = createInterface({ input: child.stdout });
-  const stopped = new Promise<void>((resolve) => {
-    child.once("close", () => resolve());
-    child.once("error", () => resolve());
-  });
+  const stopped = new Promise<void>(resolve => { child.once("close", () => resolve()); });
+  const shutdown = Promise.race([stopped, new Promise<never>((_, reject) => {
+    child.once("error", () => {
+      if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+        reject(new Error("Could not confirm agy ACP exited"));
+      }
+    });
+  })]);
+  void shutdown.catch(() => {});
   let closed = false;
   let nextId = 0;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
@@ -284,7 +289,7 @@ export async function createAcpConnection(cwd: string, callbacks: AcpCallbacks, 
     const initialized = await request("initialize", {
       protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "pi", version: "1.0.0" },
     });
-    return { request, cancel, setPromptWatchdog, close: () => { close(); return stopped; }, get closed() { return closed; }, mcpServer, initialized };
+    return { request, cancel, setPromptWatchdog, close: () => { close(); return shutdown; }, stopped, get closed() { return closed; }, mcpServer, initialized };
   } catch (error) {
     close();
     await stopped;

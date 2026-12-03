@@ -3,8 +3,10 @@ import { isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 export type NativeGenerationUsage = { index: number; input: number; output: number; cacheRead: number; cacheWrite: number };
-export type NativeContextIntegrity = { status: "intact" | "unknown" }
-  | { status: "truncated"; generationIndex: number; reason: "max_token_limit" };
+export type NativeContextIntegrity = { status: "intact" }
+  | { status: "unknown"; generationIndex: number; reason: "invalid_context_metadata" | "missing_breakdown" | "missing_generation" }
+  | { status: "truncated"; generationIndex: number; reason: "max_token_limit" }
+  | { status: "over_budget"; generationIndex: number; reason: "estimated_over_max" };
 export type NativeUsageSnapshot = Omit<NativeGenerationUsage, "index"> & {
   generationIndex: number;
   totalTokens: number;
@@ -58,34 +60,37 @@ function counter(fields: Fields, number: number): number {
   return Number(value);
 }
 function contextEvidence(fields: Fields, usage: NativeGenerationUsage, verified?: string): { context: NativeContextIntegrity; witness?: string } {
+  const generationIndex = usage.index;
+  const invalid = { status: "unknown", generationIndex, reason: "invalid_context_metadata" } as const;
   try {
     // CortexStepGeneratorMetadata.chat_model -> chat_start_metadata ->
     // context_window_metadata. Only MAX_TOKEN_LIMIT has calibrated loss evidence.
     const context = child(child(child(fields, 1), 9), 10);
     const reason = counter(context, 2);
-    if (reason === 2) return { context: { status: "truncated", generationIndex: usage.index, reason: "max_token_limit" } };
-    if (reason !== 0) return { context: { status: "unknown" } };
+    if (reason === 2) return { context: { status: "truncated", generationIndex, reason: "max_token_limit" } };
+    if (reason !== 0) return { context: invalid };
     const estimated = counter(context, 1), maximum = counter(context, 4);
     const validCount = (value: number) => value >= 0 && value <= 0x7fffffff;
-    if (!validCount(estimated) || !validCount(maximum) || estimated === 0 || maximum === 0 || estimated > maximum)
-      return { context: { status: "unknown" } };
-    const witness = [usage.input, usage.output, usage.cacheRead, usage.cacheWrite, estimated, maximum].join(":");
+    if (!validCount(estimated) || !validCount(maximum) || estimated === 0 || maximum === 0) return { context: invalid };
+    const evidence: NativeContextIntegrity = estimated > maximum
+      ? { status: "over_budget", generationIndex, reason: "estimated_over_max" } : { status: "intact" };
+    const counters = [usage.input, usage.output, usage.cacheRead, usage.cacheWrite, estimated, maximum].join(":");
     // Native storage can discard an older generation's breakdown. Retain only
     // evidence already verified for that generation with unchanged counters.
-    if (!context.has(3)) return witness === verified
-      ? { context: { status: "intact" } } : { context: { status: "unknown" } };
+    if (!context.has(3)) return verified === counters
+      ? { context: evidence } : { context: { status: "unknown", generationIndex, reason: "missing_breakdown" } };
     const breakdown = child(context, 3);
-    if (counter(breakdown, 2) !== estimated) return { context: { status: "unknown" } };
+    if (counter(breakdown, 2) !== estimated) return { context: invalid };
     let sum = 0;
     for (const group of breakdown.get(1) ?? []) {
-      if (group.wire !== 2 || !Buffer.isBuffer(group.value)) return { context: { status: "unknown" } };
+      if (group.wire !== 2 || !Buffer.isBuffer(group.value)) return { context: invalid };
       const count = counter(parse(group.value), 4);
-      if (!validCount(count)) return { context: { status: "unknown" } };
+      if (!validCount(count)) return { context: invalid };
       sum += count;
-      if (!Number.isSafeInteger(sum)) return { context: { status: "unknown" } };
+      if (!Number.isSafeInteger(sum)) return { context: invalid };
     }
-    return sum === estimated ? { context: { status: "intact" }, witness } : { context: { status: "unknown" } };
-  } catch { return { context: { status: "unknown" } }; }
+    return sum === estimated ? { context: evidence, witness: counters } : { context: invalid };
+  } catch { return { context: invalid }; }
 }
 function indices(fields: Fields): number[] {
   const result: number[] = [];
@@ -133,6 +138,8 @@ export function createNativeUsageReader(profile: string, sessionId: string) {
   let baseline: { generation: number; step: number } | undefined;
   const consumedCalls = new Set<string>();
   const verifiedContexts = new Map<number, string>();
+  const observedGenerations = new Set<number>();
+  let missingGeneration: number | undefined;
   const file = join(profile, "conversations", sessionId + ".db");
   const check = () => {
     if (!isAbsolute(profile) || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(sessionId)) unavailable();
@@ -208,18 +215,32 @@ export function createNativeUsageReader(profile: string, sessionId: string) {
   function snapshot(generations: ReturnType<typeof fresh>["generations"], selected: NativeGenerationUsage) {
     const observed = generations.filter(row => row.usage.index <= selected.index);
     const present = new Set(observed.map(row => row.usage.index));
-    const integrity: NativeContextIntegrity = observed.find(row => row.context.status === "truncated")?.context
-      ?? { status: observed.some(row => row.context.status === "unknown") || [...verifiedContexts.keys()].some(index => !present.has(index))
-        ? "unknown" : "intact" };
+    const missing = missingGeneration ?? [...observedGenerations].find(index => !present.has(index));
+    const integrity: NativeContextIntegrity = missing !== undefined ? { status: "unknown", generationIndex: missing, reason: "missing_generation" }
+      : observed.find(row => row.context.status === "truncated")?.context
+      ?? observed.find(row => row.context.status === "over_budget")?.context
+      ?? observed.find(row => row.context.status === "unknown")?.context
+      ?? { status: "intact" };
     return { snapshot: { generationIndex: selected.index, input: selected.input, output: selected.output, cacheRead: selected.cacheRead,
       cacheWrite: selected.cacheWrite, totalTokens: total(selected), generations: observed.map(row => ({ ...row.usage })), contextIntegrity: integrity },
-      witnesses: observed.map(row => ({ index: row.usage.index, witness: row.witness, status: row.context.status })) };
+      observed };
+  }
+  function rememberGenerations(present: number[]) {
+    const current = new Set(present);
+    for (const index of observedGenerations) {
+      if (current.has(index)) continue;
+      missingGeneration ??= index;
+      verifiedContexts.delete(index);
+    }
+    for (const index of present) observedGenerations.add(index);
+  }
+  function rememberContext(index: number, row: ReturnType<typeof readGeneration> | undefined) {
+    if (row?.witness) verifiedContexts.set(index, row.witness);
+    else if (!row || row.context.status === "unknown" || row.context.status === "truncated") verifiedContexts.delete(index);
   }
   function remember(result: ReturnType<typeof snapshot>): NativeUsageSnapshot {
-    for (const { index, witness, status } of result.witnesses) {
-      if (witness) verifiedContexts.set(index, witness);
-      else if (status !== "intact") verifiedContexts.delete(index);
-    }
+    rememberGenerations(result.observed.map(row => row.usage.index));
+    for (const row of result.observed) rememberContext(row.usage.index, row);
     return result.snapshot;
   }
   return {
@@ -227,6 +248,8 @@ export function createNativeUsageReader(profile: string, sessionId: string) {
       baseline = undefined;
       consumedCalls.clear();
       verifiedContexts.clear();
+      observedGenerations.clear();
+      missingGeneration = undefined;
       const value = transaction(db => {
         const generation = db.prepare("SELECT MAX(idx) AS idx FROM gen_metadata").get()?.idx ?? -1;
         const step = db.prepare("SELECT MAX(idx) AS idx FROM steps").get()?.idx ?? -1;
@@ -235,17 +258,19 @@ export function createNativeUsageReader(profile: string, sessionId: string) {
       });
       baseline = value;
     },
-    observeUsage(used: number): void {
+    observeContext(): void {
       if (!baseline) return;
-      const after = baseline.generation;
       try {
-        const row = transaction(db => {
-          const stored = db.prepare("SELECT idx, data FROM gen_metadata WHERE idx>? ORDER BY idx DESC LIMIT 1").get(after);
-          if (!stored || !Number.isSafeInteger(stored.idx) || !(stored.data instanceof Uint8Array)) return;
-          const candidate = readGeneration(Number(stored.idx), stored.data);
-          if (candidate.witness && total(candidate.usage) === used) return candidate;
-        });
-        if (row?.witness) verifiedContexts.set(row.usage.index, row.witness);
+        const samples = transaction(db => db.prepare("SELECT idx, data FROM gen_metadata WHERE idx>? ORDER BY idx").all(baseline!.generation).map(stored => {
+          if (!Number.isSafeInteger(stored.idx)) unavailable();
+          const index = Number(stored.idx);
+          try {
+            if (!(stored.data instanceof Uint8Array)) unavailable();
+            return { index, row: readGeneration(index, stored.data, verifiedContexts.get(index)) };
+          } catch { return { index, row: undefined }; }
+        }));
+        rememberGenerations(samples.map(sample => sample.index));
+        for (const { index, row } of samples) rememberContext(index, row);
       } catch {}
     },
     readTool(name: string, args: unknown, declaresToolSummary: boolean): NativeUsageSnapshot {

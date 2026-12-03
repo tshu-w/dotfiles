@@ -3,7 +3,7 @@ import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileS
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { createAntigravityBridge, PROVIDER_ID, type BridgeState } from "./antigravity/bridge.js";
+import { createAntigravityBridge, PROVIDER_ID, type BridgeState, type ContextDiagnostic } from "./antigravity/bridge.js";
 import { catalogModel, isGeminiModelId, discoverModels } from "./antigravity/catalog.js";
 import { isAuthenticationRequired } from "./antigravity/transport.js";
 import { createSessionProviderRouter, getSessionProviderRegistry } from "./session-provider-router.js";
@@ -26,10 +26,11 @@ type CachedModel = ReturnType<typeof catalogModel>;
 const cachedModels = () => (globalThis as Record<symbol, CachedModel[] | undefined>)[MODELS_KEY] ?? [];
 const setCachedModels = (models: CachedModel[]) => { (globalThis as Record<symbol, CachedModel[] | undefined>)[MODELS_KEY] = models; };
 
-function logContextFailure(reason: string) {
+function logContextFailure(message: string, diagnostic?: ContextDiagnostic) {
   try {
     mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
-    appendFileSync(join(STATE_DIR, "native-errors.log"), `${new Date().toISOString()} ${reason}\n`, { mode: 0o600 });
+    const fields = diagnostic ? ` ${JSON.stringify(diagnostic)}` : "";
+    appendFileSync(join(STATE_DIR, "native-errors.log"), `${new Date().toISOString()} ${message}${fields}\n`, { mode: 0o600 });
   } catch {}
 }
 

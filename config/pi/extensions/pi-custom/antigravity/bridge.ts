@@ -12,7 +12,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { AGENT_DEFINITION, createAcpConnection } from "./transport.js";
 import { HISTORY_IMPORT_POLICY, MAX_PROMPT_TEXT_BYTES, PROMPT_TOO_LONG, boundedToolResultText, prepareHistory, splitPromptText, writeHistory, type ImportLosses } from "./history.js";
-import { createNativeUsageReader, type NativeUsageSnapshot } from "./usage.js";
+import { createNativeUsageReader, type NativeContextIntegrity, type NativeUsageSnapshot } from "./usage.js";
 import { rewriteToolReferences } from "../tool-references.js";
 import { withoutPiDefaults } from "../system-prompt.js";
 
@@ -109,7 +109,10 @@ function checkedPromptBytes(prompt: any[]): number {
 }
 
 const USAGE_UNAVAILABLE = "Antigravity usage unavailable";
-const CONTEXT_UNAVAILABLE = "Antigravity context unavailable";
+const CONTEXT_UNAVAILABLE = "Antigravity could not verify the conversation context.";
+const CONTEXT_WINDOW_EXCEEDED = "Antigravity context window exceeded.";
+const OVER_BUDGET_AFTER_TOOL = "Antigravity ran out of context after handing off tools. The turn was not retried.";
+const OVER_BUDGET_UNCLOSED = "Antigravity ran out of context and could not close the session cleanly.";
 const MCP_LIMIT_EXCEEDED = "Antigravity usage unavailable: tool call exceeded the 3-minute MCP limit";
 const TRUNCATED_AFTER_TOOL = "Antigravity context was truncated after tool delivery";
 const TRUNCATED_UNCLOSED = "Antigravity context was truncated and the session could not be closed cleanly";
@@ -117,11 +120,14 @@ const FAILED_AFTER_TOOL = "Antigravity failed after tool delivery; not retried (
 const MAX_WAIT_TIMEOUT_SECONDS = 150;
 const MCP_TOOL_LIMIT_MS = 175_000;
 
-class TruncatedContextError extends Error {}
+type ContextFailure = Exclude<NativeContextIntegrity, { status: "intact" }>;
+export type ContextDiagnostic = { nativeSessionId: string; generationIndex: number; reason: ContextFailure["reason"]; phase: "tool" | "completion" };
 
-function requireIntactContext(snapshot: NativeUsageSnapshot) {
-  if (snapshot.contextIntegrity.status === "truncated") throw new TruncatedContextError(PROMPT_TOO_LONG);
-  if (snapshot.contextIntegrity.status !== "intact") throw new Error(CONTEXT_UNAVAILABLE);
+class ContextIntegrityError extends Error {
+  constructor(readonly integrity: ContextFailure) {
+    super(integrity.status === "truncated" ? PROMPT_TOO_LONG
+      : integrity.status === "over_budget" ? CONTEXT_WINDOW_EXCEEDED : CONTEXT_UNAVAILABLE);
+  }
 }
 
 function clampWaitTimeout<T>(name: string, args: T): T {
@@ -171,7 +177,7 @@ export function createAntigravityBridge(options: {
   piSessionId?(): string | undefined;
   independent?: boolean;
   onImport?(losses: ImportLosses): void;
-  onContextFailure?(reason: string): void;
+  onContextFailure?(message: string, diagnostic?: ContextDiagnostic): void;
   save?(state: BridgeState): boolean | void;
   claim?(state: BridgeState): boolean;
   connect?: typeof createAcpConnection;
@@ -201,6 +207,7 @@ export function createAntigravityBridge(options: {
   let promptUsage: { used?: number; ordinal: number } | undefined;
   let promptResponse: Promise<any> | undefined;
   let usageReader: ReturnType<typeof createNativeUsageReader> | undefined;
+  let contextSampler: ReturnType<typeof setInterval> | undefined;
   let publishedGeneration: number | undefined;
   let publishedOrdinal = 0;
   let reportedUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -248,7 +255,9 @@ export function createAntigravityBridge(options: {
   }
 
   function reset(error = new Error("Antigravity session context changed"), rawError = error) {
-    if (error.message === USAGE_UNAVAILABLE || error.message === CONTEXT_UNAVAILABLE || error.message === MCP_LIMIT_EXCEEDED) {
+    clearInterval(contextSampler);
+    contextSampler = undefined;
+    if (error.message === USAGE_UNAVAILABLE || error.message === MCP_LIMIT_EXCEEDED) {
       options.onContextFailure?.(error.message);
     }
     const userAborted = !!request.signal?.aborted;
@@ -269,7 +278,7 @@ export function createAntigravityBridge(options: {
     opening = undefined;
     startup?.controller.abort(new DOMException("Antigravity session context changed", "AbortError"));
     const closing = connection?.close().catch(() => {});
-    if (closing || startup) stopping = Promise.all([closing, startup?.done]).then(() => {});
+    if (closing || startup) stopping = Promise.all([stopping, closing, connection?.stopped, startup?.done]).then(() => {});
     connection = undefined;
     sessionId = undefined;
     imported = false;
@@ -293,19 +302,30 @@ export function createAntigravityBridge(options: {
     return stopping;
   }
 
+  function requireIntactContext(snapshot: NativeUsageSnapshot, phase: ContextDiagnostic["phase"]) {
+    const integrity = snapshot.contextIntegrity;
+    if (integrity.status === "intact") return;
+    const error = new ContextIntegrityError(integrity);
+    options.onContextFailure?.(error.message, { nativeSessionId: sessionId!, generationIndex: integrity.generationIndex, reason: integrity.reason, phase });
+    throw error;
+  }
+
   async function failContext(error: unknown) {
     const raw = error instanceof Error ? error : new Error(String(error));
-    if (!(error instanceof TruncatedContextError)) {
+    if (!(error instanceof ContextIntegrityError) || error.integrity.status === "unknown") {
       const surfaced = !toolDelivered && isRecoverableErrorMessage(raw.message, model?.contextWindow ?? 0)
         ? (options.onContextFailure?.(raw.message), new Error(USAGE_UNAVAILABLE))
         : raw;
       reset(surfaced, raw);
       return;
     }
+    const overBudget = error.integrity.status === "over_budget";
     if (toolDelivered) {
-      reset(new Error(TRUNCATED_AFTER_TOOL), raw);
+      reset(new Error(overBudget ? OVER_BUDGET_AFTER_TOOL : TRUNCATED_AFTER_TOOL), raw);
       return;
     }
+    clearInterval(contextSampler);
+    contextSampler = undefined;
     const epoch = ++generation, active = connection!, id = sessionId!, response = promptResponse, pending = tools;
     let confirmed = false;
     try {
@@ -320,12 +340,14 @@ export function createAntigravityBridge(options: {
       confirmed = true;
     } catch {}
     for (const tool of pending) tool.reject(raw);
+    const closing = Promise.resolve().then(() => active.close());
     if (epoch === generation) {
+      stopping = Promise.all([stopping, closing.catch(() => {}), active.stopped]).then(() => {});
       connection = undefined;
       tools = [];
     }
-    try { await active.close(); } catch { confirmed = false; }
-    if (epoch === generation) reset(confirmed ? raw : new Error(TRUNCATED_UNCLOSED));
+    try { await closing; } catch { confirmed = false; }
+    if (epoch === generation) reset(confirmed ? raw : new Error(overBudget ? OVER_BUDGET_UNCLOSED : TRUNCATED_UNCLOSED));
   }
 
   function publishUsage(snapshot: NativeUsageSnapshot, raw: typeof reportedUsage, source: "native_generation" | "acp_used", acp?: Record<string, unknown>) {
@@ -359,7 +381,7 @@ export function createAntigravityBridge(options: {
       cacheRead: sum.cacheRead + row.cacheRead, cacheWrite: sum.cacheWrite + row.cacheWrite,
     }), { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
     publishUsage(snapshot, raw, "native_generation");
-    requireIntactContext(snapshot);
+    requireIntactContext(snapshot, "tool");
     tool.emitted = true;
     tool.emittedAt = Date.now();
     toolDelivered = true;
@@ -378,7 +400,7 @@ export function createAntigravityBridge(options: {
     const event = params.update;
     const used = event?.sessionUpdate === "usage_update" && Number.isSafeInteger(event.used) && event.used > 0 ? event.used : undefined;
     if (epoch === generation && params.sessionId === sessionId && activePrompt && used !== undefined) {
-      usageReader!.observeUsage(used);
+      usageReader!.observeContext();
     }
     const turn = steerEpoch;
     const dropped = handingOver ? Promise.resolve().then(() => handingOver) : false;
@@ -558,7 +580,10 @@ export function createAntigravityBridge(options: {
             });
           },
         }, availableTools, settings.env, controller.signal, profile);
-        if (epoch !== generation) { await created.close(); throw new DOMException("Antigravity session context changed", "AbortError"); }
+        if (epoch !== generation) {
+          try { await created.close(); } finally { await created.stopped; }
+          throw new DOMException("Antigravity session context changed", "AbortError");
+        }
         connection = created;
         return created;
       } finally {
@@ -681,7 +706,8 @@ export function createAntigravityBridge(options: {
       else {
         connection!.setPromptWatchdog(sessionId!, { timeoutMs: settings.timeoutMs });
         release();
-        emitTool();
+        try { emitTool(); }
+        catch (error) { await failContext(error); }
         return;
       }
     }
@@ -705,7 +731,13 @@ export function createAntigravityBridge(options: {
       }
       if ((!settings.sessionId || settings.sessionId === owner)
         && importedLosses && Object.values(importedLosses).some(count => count > 0)) options.onImport?.(importedLosses);
-      if (!steer) usageReader!.beginPrompt();
+      if (!steer) {
+        const reader = usageReader!;
+        reader.beginPrompt();
+        // agy can finish an internal retry without an ACP usage update and
+        // prune its breakdown when the next generation is written.
+        contextSampler = setInterval(() => reader.observeContext(), 250).unref();
+      }
       handingOver = !!steer;
       holdingTools = !!steer;
       if (steer) steerEpoch++;
@@ -735,6 +767,8 @@ export function createAntigravityBridge(options: {
       return;
     }
     if (epoch !== generation || promptResponse !== sent) return;
+    clearInterval(contextSampler);
+    contextSampler = undefined;
     promptResponse = undefined;
     if (response.stopReason === "cancelled" || tools.length || !output) {
       const timedOutTool = response.stopReason !== "cancelled"
@@ -761,7 +795,7 @@ export function createAntigravityBridge(options: {
           [key, Number.isSafeInteger(usage[key]) && usage[key] >= 0 ? usage[key] : null]),
       ) : undefined;
       publishUsage(snapshot, raw, "acp_used", acp);
-      requireIntactContext(snapshot);
+      requireIntactContext(snapshot, "completion");
     } catch (error) {
       await failContext(error);
       return;

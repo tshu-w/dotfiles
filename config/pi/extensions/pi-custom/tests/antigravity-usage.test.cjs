@@ -51,6 +51,7 @@ function fixture(options={}){
       all:(lower)=>{
         if(sql==='SELECT cascade_id FROM trajectory_meta'){options.onSnapshot?.(state);return [{cascade_id:options.wrongSession?'other':ID}];}
         if(sql==='SELECT idx FROM gen_metadata WHERE idx>? ORDER BY idx')return state.generations.filter(r=>r.idx>lower).map(r=>({idx:r.idx}));
+        if(sql==='SELECT idx, data FROM gen_metadata WHERE idx>? ORDER BY idx')return state.generations.filter(r=>r.idx>lower);
         if(sql==='SELECT idx FROM steps WHERE idx>? ORDER BY idx')return state.steps.filter(r=>r.idx>lower).map(r=>({idx:r.idx}));
         throw Error('unexpected all');
       },
@@ -120,6 +121,12 @@ test('MAX_TOKEN_LIMIT is explicit truncation at both tool and completion checkpo
   assert.equal(tool.contextIntegrity.status,'truncated');assert.equal(tool.contextIntegrity.reason,'max_token_limit');assert.equal(tool.contextIntegrity.generationIndex,0);
   assert.equal(f.reader.readCompletion(3055).contextIntegrity.status,'truncated');
 });
+test('a complete native estimate above the Neon budget is over budget rather than truncated',()=>{
+  const f=started();seed(f,{context:contextMetadata({estimated:512927,maximum:512000})});
+  const integrity=f.reader.readTool('fixture',{fixtureVersion:1},false).contextIntegrity;
+  assert.equal(integrity.status,'over_budget');assert.equal(integrity.generationIndex,0);assert.equal(integrity.reason,'estimated_over_max');
+  assert.equal(f.reader.readCompletion(3055).contextIntegrity.status,'over_budget');
+});
 test('missing, placeholder, TTL and unknown-enum context are unknown rather than intact or overflow',()=>{
   for(const context of [undefined,Buffer.alloc(0),field(2,0),contextMetadata({reason:1}),contextMetadata({reason:99})]){
     const f=started();seed(f,{context});
@@ -133,7 +140,8 @@ test('malformed context scalar or inconsistent completeness witness is unknown',
     blob(contextMetadata(),field(2,'wrong-wire')),
     Buffer.from([10,255]),
     contextMetadata({estimated:0}),contextMetadata({maximum:0}),contextMetadata({maximum:2147483648}),
-    contextMetadata({estimated:300000,maximum:256000}),
+    contextMetadata({estimated:512927,maximum:512000,groups:[512926]}),
+    contextMetadata({estimated:512927,maximum:512000,clearBreakdown:true}),
     contextMetadata({reportedTotal:99}),contextMetadata({groups:[99]}),
     blob(field(1,100),field(4,256000)),
   ]){
@@ -182,6 +190,48 @@ test('validated tool-generation witness survives later removal of only its break
   clearEarlierBreakdown(f);
   const final=f.reader.readCompletion(77605);
   assert.equal(final.generationIndex,2);assert.equal(final.contextIntegrity.status,'intact');
+});
+test('sampling preserves the witness of an internal attempt that never handed off a tool',()=>{
+  for(const changed of [false,true]){
+    const f=started();
+    f.state.generations=[gen(0,136961,0,585,{steps:[1,2],context:contextMetadata({estimated:159356,maximum:512000})})];
+    f.reader.observeContext();
+    f.state.generations[0]=gen(0,136961,0,changed?586:585,{steps:[1,2],context:contextMetadata({estimated:159356,maximum:512000,clearBreakdown:true})});
+    f.state.generations.push(gen(1,2674,134912,276,{steps:[3,4],context:contextMetadata({estimated:159976,maximum:512000})}));
+    f.state.steps=tools().map(step=>({...step,idx:step.idx+2}));
+    const integrity=f.reader.readTool('fixture',{fixtureVersion:1},false).contextIntegrity;
+    assert.equal(integrity.status,changed?'unknown':'intact');
+    if(changed){assert.equal(integrity.generationIndex,0);assert.equal(integrity.reason,'missing_breakdown');}
+  }
+});
+test('an unreadable new generation does not prevent sampling or invalidating the preceding witness',()=>{
+  for(const valid of [true,false]){
+    const f=started();
+    const old=(context)=>gen(0,136961,0,585,{steps:[1],context:contextMetadata({estimated:512927,maximum:512000,...context})});
+    f.state.generations=[old()];
+    if(!valid){
+      f.state.generations.push(gen(1,2674,134912,276,{steps:[3],context:contextMetadata()}));
+      f.reader.observeContext();
+    }
+    f.state.generations=[old(valid?{}:{reportedTotal:512926}),gen(1,0,0,0,{missingUsage:true})];
+    f.reader.observeContext();
+    f.state.generations=[old({clearBreakdown:true}),gen(1,2674,134912,276,{steps:[3],context:contextMetadata()})];
+    const result=f.reader.readCompletion(137862).contextIntegrity;
+    assert.equal(result.status,valid?'over_budget':'unknown');
+    assert.equal(result.generationIndex,0);
+  }
+});
+test('a sampled generation that disappears cannot be hidden by a later intact generation',()=>{
+  const f=started();
+  const old=gen(0,2984,0,71,{steps:[1],context:field(2,2)});
+  f.state.generations=[old];f.reader.observeContext();
+  const latest=gen(1,2214,935,10,{steps:[3],context:contextMetadata()});
+  f.state.generations=[latest];f.reader.observeContext();
+  for(const rows of [[latest],[old,latest]]){
+    f.state.generations=rows;
+    const integrity=f.reader.readCompletion(3159).contextIntegrity;
+    assert.equal(integrity.status,'unknown');assert.equal(integrity.generationIndex,0);assert.equal(integrity.reason,'missing_generation');
+  }
 });
 test('earlier missing breakdown without a successfully validated witness stays unknown',()=>{
   const f=contextCleanupFixture();clearEarlierBreakdown(f);
