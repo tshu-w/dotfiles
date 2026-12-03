@@ -278,11 +278,14 @@ export function createNativeUsageReader(profile: string, sessionId: string) {
           && canonical(planner.call.args) === canonical(tool.call.args)).map(tool => ({
           planner: planner.step, generic: tool.step, key: planner.call.id.toString("hex"),
         }))).filter(pair => !consumedCalls.has(pair.key));
-        if (pairs.length !== 1) unavailable();
-        const pair = pairs[0];
-        const candidates = generations.filter(row => row.steps.includes(pair.planner) && row.steps.includes(pair.generic));
-        if (candidates.length !== 1 || candidates[0] !== generations.at(-1) || total(candidates[0].usage) <= 0) unavailable();
-        return { key: pair.key, ...snapshot(generations, candidates[0].usage) };
+        if (!pairs.length) unavailable();
+        const latest = generations.at(-1);
+        if (!latest || total(latest.usage) <= 0) unavailable();
+        for (const pair of pairs) {
+          const candidates = generations.filter(row => row.steps.includes(pair.planner) && row.steps.includes(pair.generic));
+          if (candidates.length !== 1 || candidates[0] !== latest) unavailable();
+        }
+        return { key: pairs[0].key, ...snapshot(generations, latest.usage) };
       });
       consumedCalls.add(result.key);
       return remember(result);

@@ -1007,9 +1007,10 @@ test("unknown or truncated native context stops before a Pi tool can execute", a
   }
 });
 
-test("late integrity failure without a cancelled prompt remains non-recoverable", async (t) => {
+test("late integrity failure closes cleanly on non-tool truncation and stays non-recoverable otherwise", async (t) => {
   for (const status of ["unknown", "truncated"]) for (const mode of ["ordinary", "independent", "after-tool"]) {
-    const h = harness(t, undefined, {}, { independent: mode === "independent", lastIntegrity: { status } });
+    const h = harness(t, undefined, {}, { independent: mode === "independent", lastIntegrity: { status },
+      cancel() { throw new Error("Antigravity has no active prompt to cancel"); } });
     const messages = [user("summary")], first = await started(h, messages);
     let stream = first.stream;
     if (mode === "after-tool") {
@@ -1020,11 +1021,14 @@ test("late integrity failure without a cancelled prompt remains non-recoverable"
     }
     first.connection.chunk("Visible answer"); first.connection.finish();
     const answer = await stream.result();
+    const recoverable = status === "truncated" && mode !== "after-tool";
     assert.equal(answer.stopReason, "error", `${status}/${mode}`);
     assert.equal(answer.content[0].text, "Visible answer");
     assert.ok(answer.usage.antigravity);
     assert.equal(ai.isRetryableAssistantError(answer), false);
-    assert.equal(ai.isContextOverflow(answer, model.contextWindow), false);
+    assert.equal(ai.isContextOverflow(answer, model.contextWindow), recoverable, `${status}/${mode}`);
+    assert.equal(first.connection.calls.some(call => call.method === "session/cancel"), false, `${status}/${mode}`);
+    assert.equal(first.connection.calls.some(call => call.method === "session/close"), recoverable, `${status}/${mode}`);
     assert.equal(first.connection.prompts.length, 1);
     assert.equal(h.connections.length, 1);
   }
@@ -1717,6 +1721,88 @@ test("native usage updates witness a rejected tool generation after reconnect", 
   assert.equal((await next.result()).stopReason, "stop");
 });
 
+test("steering in a tool gap preserves updates arriving immediately after old end_turn", { timeout: 3000 }, async (t) => {
+  const h = harness(t), history = [user("use echo")];
+  const { stream, connection } = await started(h, history);
+  const pending = connection.handlers.tool("echo", { value: "hello" });
+  const answer = await stream.result();
+  const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "echoed" }], isError: false, timestamp: 0 };
+  const next = h.stream([...history, answer, result, user("steer now")]);
+  await until(() => connection.prompts.length === 2);
+  connection.chunk("stale");
+  connection.prompts[0].resolve({ stopReason: "end_turn" });
+  connection.handlers.update({ sessionId: connection.sessionId, update: { sessionUpdate: "usage_update", used: 30 } });
+  connection.chunk("steered immediately");
+  connection.prompts[1].resolve({ stopReason: "end_turn" });
+  assert.deepEqual(await pending, { content: result.content, isError: false });
+  const final = await next.result();
+  assert.equal(final.stopReason, "stop");
+  assert.deepEqual(final.content, [{ type: "text", text: "steered immediately" }]);
+  assert.equal(final.usage.totalTokens, 30);
+});
+
+test("steer drops pre-steer queued text and holds parallel tools until the first result releases", { timeout: 3000 }, async (t) => {
+  const h = harness(t), history = [user("use echo")], gate = deferred();
+  const seen = [];
+  const { stream, connection } = await started(h, history, 0, {
+    onProviderStreamEvent: async (params) => {
+      if (params.update?.content?.text === "gate") await gate.promise;
+      seen.push(params.update?.content?.text);
+    },
+  });
+  const firstTool = connection.handlers.tool("echo", { value: "first" });
+  const answer = await stream.result();
+  connection.chunk("gate");
+  connection.chunk("pre-steer stale");
+  const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "first done" }], isError: false, timestamp: 0 };
+  const steeredHistory = [...history, answer, result, user("steer")];
+  const steered = h.stream(steeredHistory, {
+    onProviderStreamEvent: async (params) => { seen.push(params.update?.content?.text); },
+  });
+  await until(() => connection.prompts.length === 2);
+  let released = false;
+  const firstReleased = firstTool.then((value) => { released = true; return value; });
+  const secondTool = connection.handlers.tool("echo", { value: "second" });
+  connection.prompts[0].resolve({ stopReason: "end_turn" });
+  connection.chunk("fresh");
+  await tick();
+  assert.equal(released, false);
+  gate.resolve();
+  assert.deepEqual(await firstReleased, { content: result.content, isError: false });
+  const secondCall = await steered.result();
+  assert.equal(secondCall.stopReason, "toolUse");
+  assert.equal(secondCall.content[0].text, "fresh");
+  assert.equal(secondCall.content[1].arguments.value, "second");
+  assert.equal(seen.includes("pre-steer stale"), false);
+  const final = h.stream([...steeredHistory, secondCall, {
+    role: "toolResult", toolCallId: secondCall.content[1].id, toolName: "echo",
+    content: [{ type: "text", text: "second done" }], isError: false, timestamp: 0,
+  }]);
+  assert.deepEqual(await secondTool, { content: [{ type: "text", text: "second done" }], isError: false });
+  connection.chunk("done"); connection.finish();
+  assert.equal((await final.result()).stopReason, "stop");
+});
+
+test("reset during steer handover drop check does not invoke provider hook", { timeout: 3000 }, async (t) => {
+  const h = harness(t), history = [user("use echo")];
+  const { stream, connection } = await started(h, history);
+  const pending = connection.handlers.tool("echo", { value: "hello" }).catch(() => {});
+  const answer = await stream.result();
+  const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "done" }], isError: false, timestamp: 0 };
+  let hookCalled = false;
+  const next = h.stream([...history, answer, result, user("steer")], {
+    onProviderStreamEvent: () => { hookCalled = true; },
+  });
+  await until(() => connection.prompts.length === 2);
+  connection.prompts[0].resolve({ stopReason: "end_turn" });
+  connection.chunk("after reset");
+  h.bridge.reset();
+  await pending;
+  await next.result();
+  await tick();
+  assert.equal(hookCalled, false);
+});
+
 test("a steer aborted or refused before handover closes the session without releasing the result", { timeout: 3000 }, async (t) => {
   for (const phase of ["abort", "refused", "rejected"]) {
     const h = harness(t), history = [user("use echo")];
@@ -1727,13 +1813,15 @@ test("a steer aborted or refused before handover closes the session without rele
     const controller = new AbortController();
     const next = h.stream([...history, answer, result, user("steer")], { signal: controller.signal });
     await until(() => connection.prompts.length === 2);
-    if (phase === "rejected") connection.prompts[1].reject(new Error("ACP request failed"));
+    if (phase === "rejected") connection.prompts[1].reject(new Error("ACP request failed (-32000)"));
     else {
       if (phase === "abort") controller.abort();
       connection.prompts[0].resolve({ stopReason: phase === "abort" ? "end_turn" : "cancelled" });
     }
     const failure = await next.result();
     assert.equal(failure.stopReason, phase === "abort" ? "aborted" : "error");
+    if (phase === "rejected") assert.equal(failure.errorMessage, "ACP request failed (-32000)");
+    if (phase === "refused") assert.equal(failure.errorMessage, "Antigravity did not hand over the steered turn");
     assert.equal(ai.isRetryableAssistantError(failure), false);
     assert.ok(await pending instanceof Error);
     assert.equal(connection.closed, true);
@@ -2463,6 +2551,33 @@ test("provider environment overrides reach the child and cancellation interrupts
   await assert.rejects(pending, /startup aborted/);
   assert.equal(started, true);
   assert.equal(process.env.ACP_FIXTURE_MODE, undefined);
+});
+
+test("bridge.reset aborts createAcpConnection startup and cleans up child and MCP server", { timeout: 3000 }, async (t) => {
+  fixture(t);
+  const childStarted = deferred();
+  let observedSignal;
+  const bridge = createAntigravityBridge({
+    cwd: () => root,
+    connect(cwd, handlers, tools, env, signal, profile) {
+      observedSignal = signal;
+      return createAcpConnection(cwd, {
+        ...handlers,
+        update(params) {
+          if (params.started) childStarted.resolve();
+          handlers.update(params);
+        },
+      }, tools, env, signal, profile);
+    },
+  });
+  t.after(() => bridge.reset());
+  const stream = bridge.streamSimple(model, { messages: [user("hello")] }, { env: { ACP_FIXTURE_MODE: "silent" } });
+  await childStarted.promise;
+  assert.equal(observedSignal?.aborted, false);
+  await bridge.reset();
+  assert.equal(observedSignal?.aborted, true);
+  const answer = await stream.result();
+  assert.equal(answer.stopReason, "error");
 });
 
 test("prompt timeout is an idle watchdog that refreshes on matching session activity", async (t) => {

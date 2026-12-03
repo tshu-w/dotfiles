@@ -112,21 +112,37 @@ export async function createAcpConnection(cwd: string, callbacks: AcpCallbacks, 
   });
   if (signal?.aborted) {
     http.close();
+    http.closeAllConnections();
     signal.throwIfAborted();
   }
   const address = http.address();
-  if (!address || typeof address === "string") throw new Error("ACP MCP listener failed");
+  if (!address || typeof address === "string") {
+    http.close();
+    http.closeAllConnections();
+    throw new Error("ACP MCP listener failed");
+  }
   host = `127.0.0.1:${address.port}`;
   const mcpServer = { type: "http" as const, name: "pi", url: `http://${host}/mcp`, headers: [{ name: "Authorization", value: token }] };
   // Only empty-target creation keeps the writer in the child we can await.
   // Normal sessions need the per-session worker's HTTP MCP support.
-  const child = spawn(env.AGY_ACP_BIN || "agy", ["acp", ...(profile?.historyTarget ? [] : ["--process-per-session"]),
-    ...(profile ? ["--gemini-dir", profile.geminiDir] : []),
-    "--disable-telemetry", "--include-default-customizations=false", "--agent", "pi"], {
-    cwd, env, stdio: ["pipe", "pipe", "ignore"],
-  });
+  const child = (() => {
+    try {
+      return spawn(env.AGY_ACP_BIN || "agy", ["acp", ...(profile?.historyTarget ? [] : ["--process-per-session"]),
+        ...(profile ? ["--gemini-dir", profile.geminiDir] : []),
+        "--disable-telemetry", "--include-default-customizations=false", "--agent", "pi"], {
+        cwd, env, stdio: ["pipe", "pipe", "ignore"],
+      });
+    } catch (error) {
+      http.close();
+      http.closeAllConnections();
+      throw error;
+    }
+  })();
   const lines = createInterface({ input: child.stdout });
-  const stopped = new Promise<void>((resolve) => child.once("close", () => resolve()));
+  const stopped = new Promise<void>((resolve) => {
+    child.once("close", () => resolve());
+    child.once("error", () => resolve());
+  });
   let closed = false;
   let nextId = 0;
   let killTimer: ReturnType<typeof setTimeout> | undefined;

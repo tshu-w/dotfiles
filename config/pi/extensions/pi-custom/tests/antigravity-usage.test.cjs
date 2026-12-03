@@ -306,10 +306,21 @@ test('distinct calls with different arguments in one generation are each consume
   unknown(()=>f.reader.readTool('fixture',{fixtureVersion:1},false));
   unknown(()=>f.reader.readTool('fixture',{fixtureVersion:2},false));
 });
-test('two unconsumed same-argument native calls remain ambiguous',()=>{
+test('parallel same-argument native calls in one generation are deterministically consumed once each',()=>{
   const f=started();seed(f);
   f.state.steps.push(...tools({id:'second-call'}).map(step=>({...step,idx:step.idx+2})));
   f.state.generations=[gen(0,2984,0,71,{steps:[1,2,3,4]})];
+  const first=f.reader.readTool('fixture',{fixtureVersion:1},false);
+  const second=f.reader.readTool('fixture',{fixtureVersion:1},false);
+  assert.equal(first.generationIndex,0);
+  assert.equal(second.generationIndex,0);
+  assert.equal(second.generations.length,1);
+  unknown(()=>f.reader.readTool('fixture',{fixtureVersion:1},false));
+});
+test('unconsumed same-argument native calls across different generations remain ambiguous',()=>{
+  const f=started();seed(f);
+  f.state.steps.push(...tools({id:'second-call'}).map(step=>({...step,idx:step.idx+2})));
+  f.state.generations=[gen(0,2984,0,71,{steps:[1,2]}),gen(1,2214,935,10,{steps:[3,4]})];
   unknown(()=>f.reader.readTool('fixture',{fixtureVersion:1},false));
 });
 test('a rejected earlier-generation call does not block matching the retried latest-generation call',()=>{

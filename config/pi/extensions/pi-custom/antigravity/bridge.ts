@@ -194,7 +194,10 @@ export function createAntigravityBridge(options: {
   let prompting = false;
   let toolDelivered = false;
   let handingOver = false;
+  let holdingTools = false;
+  let steerEpoch = 0;
   let stopping: Promise<void> | undefined;
+  let opening: { controller: AbortController; done: Promise<void> } | undefined;
   let promptUsage: { used?: number; ordinal: number } | undefined;
   let promptResponse: Promise<any> | undefined;
   let usageReader: ReturnType<typeof createNativeUsageReader> | undefined;
@@ -262,8 +265,11 @@ export function createAntigravityBridge(options: {
     removeAbort = undefined;
     for (const tool of tools) tool.reject(rawError);
     tools = [];
+    const startup = opening;
+    opening = undefined;
+    startup?.controller.abort(new DOMException("Antigravity session context changed", "AbortError"));
     const closing = connection?.close().catch(() => {});
-    if (closing) stopping = closing;
+    if (closing || startup) stopping = Promise.all([closing, startup?.done]).then(() => {});
     connection = undefined;
     sessionId = undefined;
     imported = false;
@@ -275,6 +281,8 @@ export function createAntigravityBridge(options: {
     prompting = false;
     toolDelivered = false;
     handingOver = false;
+    holdingTools = false;
+    steerEpoch = 0;
     promptUsage = undefined;
     promptResponse = undefined;
     usageReader = undefined;
@@ -298,14 +306,17 @@ export function createAntigravityBridge(options: {
       reset(new Error(TRUNCATED_AFTER_TOOL), raw);
       return;
     }
-    const epoch = ++generation, active = connection!, id = sessionId!, response = promptResponse!, pending = tools;
+    const epoch = ++generation, active = connection!, id = sessionId!, response = promptResponse, pending = tools;
     let confirmed = false;
     try {
       if (!active.initialized.agentCapabilities.sessionCapabilities?.close) throw raw;
-      active.cancel(id);
-      if ((await response).stopReason !== "cancelled" || epoch !== generation) throw raw;
+      if (response) {
+        active.cancel(id);
+        if ((await response).stopReason !== "cancelled" || epoch !== generation) throw raw;
+      }
       const acknowledgement = await active.request("session/close", { sessionId: id });
       if (!acknowledgement || typeof acknowledgement !== "object" || Array.isArray(acknowledgement)) throw raw;
+      if (epoch !== generation) throw raw;
       confirmed = true;
     } catch {}
     for (const tool of pending) tool.reject(raw);
@@ -341,7 +352,7 @@ export function createAntigravityBridge(options: {
 
   function emitTool() {
     const tool = tools.find((entry) => !entry.emitted);
-    if (!tool || !stream || !output || handingOver) return;
+    if (!tool || !stream || !output || holdingTools) return;
     const snapshot = usageReader!.readTool(tool.name, tool.args, tool.declaresToolSummary);
     const raw = snapshot.generations.reduce((sum, row) => ({
       input: sum.input + row.input, output: sum.output + row.output,
@@ -369,11 +380,14 @@ export function createAntigravityBridge(options: {
     if (epoch === generation && params.sessionId === sessionId && activePrompt && used !== undefined) {
       usageReader!.observeUsage(used);
     }
+    const turn = steerEpoch;
+    const dropped = handingOver ? Promise.resolve().then(() => handingOver) : false;
     queue = queue.then(async () => {
-      if (epoch !== generation || params.sessionId !== sessionId || handingOver) return;
+      if (dropped && await dropped) return;
+      if (epoch !== generation || params.sessionId !== sessionId || turn !== steerEpoch) return;
       const owner = stream;
       await request.onProviderStreamEvent?.(params, model);
-      if (epoch !== generation || params.sessionId !== sessionId) return;
+      if (epoch !== generation || params.sessionId !== sessionId || turn !== steerEpoch) return;
       if (event?.sessionUpdate === "usage_update") {
         if (prompting && activePrompt && activePrompt === promptUsage && used !== undefined) {
           activePrompt.used = used;
@@ -520,24 +534,38 @@ export function createAntigravityBridge(options: {
     if (restored?.appDataDir !== undefined
       || (restored?.imported && (!root || !owner || !validSessionId(restored.sessionId)))) restored = undefined;
     const open = async (profile?: { geminiDir: string; historyTarget?: true }, availableTools = effective.tools) => {
-      const created = await (options.connect ?? createAcpConnection)(options.cwd(), {
-        update: (params) => update(params, epoch),
-        tool: async (name, args) => {
-          if (!availableTools.length) throw new Error("Antigravity history setup cannot execute tools");
-          await queue;
-          if (epoch !== generation) throw new Error("Antigravity session closed");
-          return new Promise((resolve, reject) => {
-            tools.push({ id: `agy-${randomUUID()}`, name, args,
-              declaresToolSummary: Object.hasOwn(availableTools.find(tool => tool.name === name)?.parameters?.properties ?? {}, "toolSummary"),
-              resolve, reject, emitted: false });
-            try { emitTool(); }
-            catch (error) { void failContext(error); }
-          });
-        },
-      }, availableTools, settings.env, settings.signal, profile);
-      if (epoch !== generation) { await created.close(); throw new DOMException("Antigravity session context changed", "AbortError"); }
-      connection = created;
-      return created;
+      if (epoch !== generation) throw new DOMException("Antigravity session context changed", "AbortError");
+      const controller = new AbortController();
+      const abort = () => controller.abort(settings.signal?.reason);
+      if (settings.signal?.aborted) abort();
+      else settings.signal?.addEventListener("abort", abort, { once: true });
+      let finishOpening!: () => void;
+      const entry = { controller, done: new Promise<void>((resolve) => { finishOpening = resolve; }) };
+      opening = entry;
+      try {
+        const created = await (options.connect ?? createAcpConnection)(options.cwd(), {
+          update: (params) => update(params, epoch),
+          tool: async (name, args) => {
+            if (!availableTools.length) throw new Error("Antigravity history setup cannot execute tools");
+            await queue;
+            if (epoch !== generation) throw new Error("Antigravity session closed");
+            return new Promise((resolve, reject) => {
+              tools.push({ id: `agy-${randomUUID()}`, name, args,
+                declaresToolSummary: Object.hasOwn(availableTools.find(tool => tool.name === name)?.parameters?.properties ?? {}, "toolSummary"),
+                resolve, reject, emitted: false });
+              try { emitTool(); }
+              catch (error) { void failContext(error); }
+            });
+          },
+        }, availableTools, settings.env, controller.signal, profile);
+        if (epoch !== generation) { await created.close(); throw new DOMException("Antigravity session context changed", "AbortError"); }
+        connection = created;
+        return created;
+      } finally {
+        settings.signal?.removeEventListener("abort", abort);
+        if (opening === entry) opening = undefined;
+        finishOpening();
+      }
     };
     let importedLength = 0;
     let importedSession: string | undefined;
@@ -679,17 +707,24 @@ export function createAntigravityBridge(options: {
         && importedLosses && Object.values(importedLosses).some(count => count > 0)) options.onImport?.(importedLosses);
       if (!steer) usageReader!.beginPrompt();
       handingOver = !!steer;
+      holdingTools = !!steer;
+      if (steer) steerEpoch++;
       sent = promptResponse = connection!.request("session/prompt", { sessionId, prompt }, { timeoutMs: settings.timeoutMs });
       if (steer) {
         // end_turn hands off the RPC, not the generation: the old tool batch can still be running.
         // Keep the native baseline until the turn completes; generation IDs deduplicate its usage.
-        const handoff = await Promise.race([steer.previous, sent.then(() => undefined, () => undefined)]);
+        const handedOff = steer.previous.then((result) => {
+          if (epoch === generation && result?.stopReason === "end_turn") handingOver = false;
+          return result;
+        });
+        const handoff = await Promise.race([handedOff, sent.then(() => undefined)]);
         if (epoch !== generation) return;
         if (handoff?.stopReason !== "end_turn") throw new Error("Antigravity did not hand over the steered turn");
+        handingOver = false;
         await queue;
         if (epoch !== generation) return;
-        handingOver = false;
         steer.release();
+        holdingTools = false;
         try { emitTool(); }
         catch (error) { await failContext(error); return; }
       }
@@ -700,6 +735,7 @@ export function createAntigravityBridge(options: {
       return;
     }
     if (epoch !== generation || promptResponse !== sent) return;
+    promptResponse = undefined;
     if (response.stopReason === "cancelled" || tools.length || !output) {
       const timedOutTool = response.stopReason !== "cancelled"
         && tools.some((tool) => tool.emitted && tool.emittedAt !== undefined && Date.now() - tool.emittedAt >= MCP_TOOL_LIMIT_MS);
@@ -732,7 +768,6 @@ export function createAntigravityBridge(options: {
     }
     prompting = false;
     promptUsage = undefined;
-    promptResponse = undefined;
     if (["refusal", "max_turn_requests"].includes(response.stopReason)) reset(new Error(`Antigravity stopped: ${response.stopReason}`));
     else if (!output.content.some((block) => block.type === "text" && block.text.trim())) {
       reset(new Error("Antigravity finished without a text response; check tool permissions and ACP events"));
