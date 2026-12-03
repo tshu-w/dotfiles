@@ -1,0 +1,58 @@
+#!/bin/sh
+# On macOS 26+, AppleSystemPolicy hangs newly installed Homebrew cask binaries
+# launched outside iTerm (SSH, screen, launchd); a copy outside the Caskroom runs.
+set -e
+
+name=$(basename "$0")
+cache_root=${XDG_CACHE_HOME:-$HOME/.cache}/cask-bin/$name
+
+copy_file() {
+  src=$1
+  dst=$2
+  mkdir -p "$(dirname "$dst")"
+  tmp=$(mktemp "$(dirname "$dst")/.$(basename "$dst").XXXXXX")
+  cp "$src" "$tmp"
+  chmod 755 "$tmp"
+  mv -f "$tmp" "$dst"
+}
+
+target=$(readlink "/opt/homebrew/bin/$name")
+
+case "$name" in
+  agy)
+    dir=${target%/.homebrew-command-wrappers/agy}
+    version=${dir##*/}
+    bin=$cache_root/$version/antigravity
+    if [ ! -x "$bin" ]; then
+      copy_file "$dir/antigravity" "$bin"
+    fi
+    AGY_CLI_DISABLE_AUTO_UPDATE=true exec "$bin" "$@"
+    ;;
+  claude)
+    dir=${target%/claude}
+    version=${dir##*/}
+    bin=$cache_root/$version/claude
+    if [ ! -x "$bin" ]; then
+      copy_file "$dir/claude" "$bin"
+    fi
+    exec "$bin" "$@"
+    ;;
+  codex)
+    dir=${target%/bin/codex}
+    version=${dir##*/}
+    bin=$cache_root/$version/bin/codex
+    if [ ! -x "$bin" ]; then
+      for f in "$dir"/bin/*; do
+        base=$(basename "$f")
+        [ "$base" = "codex" ] && continue
+        copy_file "$f" "$cache_root/$version/bin/$base"
+      done
+      copy_file "$dir/bin/codex" "$bin"
+    fi
+    exec "$bin" "$@"
+    ;;
+  *)
+    echo "cask-exec: unsupported command: $name" >&2
+    exit 1
+    ;;
+esac

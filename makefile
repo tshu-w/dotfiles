@@ -56,11 +56,17 @@ link:
 	stow -v --adopt --dotfiles -t $(HOME) runcom
 	stow -v --adopt -t $(XDG_CONFIG_HOME) config
 	stow -v --adopt --no-folding -t $(HOME)/.local local
+ifeq ($(OS),darwin)
+	stow -d $(DOTFILES_DIR)/darwin -v --no-folding -t $(HOME)/.local local
+endif
 
 unlink:
 	stow -v -D -t $(HOME) --dotfiles runcom
 	stow -v -D -t $(XDG_CONFIG_HOME) config
 	stow -v -D -t $(HOME)/.local local
+ifeq ($(OS),darwin)
+	stow -d $(DOTFILES_DIR)/darwin -v -D -t $(HOME)/.local local
+endif
 	for f in $$(ls -A $(DOTFILES_DIR)/runcom); do \
 		tf=$(HOME)/$${f//"dot-"/"."}; \
 		if [[ -f $${tf}.bak ]]; then \
