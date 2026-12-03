@@ -27,6 +27,7 @@ Match host "*172*,*192*,*124*" user "*tianshu*"
 Match host "*172*,*192*,*124*" exec "! timeout 1 nc -z %h %p &> /dev/null"
   ProxyCommand nc -X 5 -x 127.0.0.1:6153 %h %p
 Host *
+  KexAlgorithms -
   Compression yes
   HashKnownHosts yes
   ServerAliveInterval 60
