@@ -41,12 +41,6 @@
       "source": "git:github.com/tshu-w/pi-codex-remote"
     },
     {
-      "source": "git:github.com/vercel-labs/agent-desktop",
-      "skills": [
-        "skills/agent-desktop"
-      ]
-    },
-    {
       "source": "git:github.com/Skywt2003/chinese-web-typography",
       "skills": [
         "skills/chinese-web-typography"

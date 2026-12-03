@@ -2,8 +2,6 @@ tap "d12frosted/emacs-plus", trusted: true
 tap "deb-sig/tap"
 tap "diygod/tap"
 tap "tshu-w/malt", trusted: true
-# Native desktop automation CLI for AI agents
-brew "agent-desktop"
 # Open-source, cross-platform JavaScript runtime environment
 brew "node"
 # Secure and free password manager for all of your devices
@@ -239,6 +237,5 @@ mas "Peek", id: 1554235898
 mas "Surfingkeys", id: 1609752330
 mas "Userscripts", id: 1463298887
 mas "WeChat", id: 836500024
-npm "@browserbridge/bbx"
 npm "@tshu-w/pi-agents"
 npm "corepack"

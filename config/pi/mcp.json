@@ -12,6 +12,14 @@
       "auth": {
         "provider": "radius"
       }
+    },
+    "cua-driver": {
+      "command": "/Users/wangtianshu/.local/bin/cua-driver",
+      "args": [
+        "mcp"
+      ],
+      "exposure": "codemode",
+      "description": "Drive native macOS apps in the background without stealing focus"
     }
   }
 }
