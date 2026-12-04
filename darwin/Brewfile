@@ -1,6 +1,7 @@
 tap "d12frosted/emacs-plus", trusted: true
 tap "deb-sig/tap"
 tap "diygod/tap"
+tap "laishulu/homebrew"
 tap "tshu-w/malt", trusted: true
 # Open-source, cross-platform JavaScript runtime environment
 brew "node"
@@ -116,6 +117,8 @@ brew "zoxide"
 brew "d12frosted/emacs-plus/emacs-plus@31", args: ["with-xwidgets"]
 # Rule-based double-entry bookkeeping importer (from Alipay/WeChat/Huobi to Beancount).
 brew "deb-sig/tap/double-entry-generator", trusted: true
+# macOS Input Source Manager
+brew "laishulu/homebrew/macism", trusted: true
 # Menu bar tool to limit maximum charging percentage
 cask "aldente"
 # Terminal interface for Antigravity agents

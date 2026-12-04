@@ -8,6 +8,7 @@
     "diygod/tap/pinky"
   ],
   "trustedformulae": [
-    "deb-sig/tap/double-entry-generator"
+    "deb-sig/tap/double-entry-generator",
+    "laishulu/homebrew/macism"
   ]
 }
