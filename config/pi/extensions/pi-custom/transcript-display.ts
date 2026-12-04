@@ -9,7 +9,7 @@ import {
   type Theme,
 } from "@earendil-works/pi-coding-agent";
 import { Container, Spacer, Text, truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, TextContent } from "@earendil-works/pi-ai";
 
 // Scoped private-API patch: retain Pi's live components and project only their display.
 interface DisplayMode {
@@ -60,7 +60,8 @@ function isUserInput(child: Component): boolean {
 
 // A failure is recovered when its turn goes on before the next user input.
 function recovered(children: Component[], index: number): boolean {
-  for (const child of children.slice(index + 1)) {
+  for (let i = index + 1; i < children.length; i++) {
+    const child = children[i];
     if (isUserInput(child)) return false;
     if (child instanceof ToolExecutionComponent) return true;
     if (child instanceof AssistantMessageComponent && (child as unknown as AssistantView).lastMessage) return true;
@@ -75,7 +76,14 @@ function compactTranscript(mode: DisplayMode, getTheme: () => Theme): () => void
   const handleMouse = chat.handleMouse;
   const invalidate = chat.invalidate;
   const projection = new Container();
-  const assistants = new WeakMap<Component, { key: string; outputPad: number; component: AssistantMessageComponent }>();
+  const assistants = new WeakMap<Component, {
+    texts: string[];
+    stopReason: AssistantMessage["stopReason"];
+    errorMessage: AssistantMessage["errorMessage"];
+    isStreaming: boolean;
+    outputPad: number;
+    component: AssistantMessageComponent;
+  }>();
   // When live replies were first seen finished; rebuilt ones carry their entry's time.
   const streamed = new WeakSet<Component>();
   const finished = new WeakMap<Component, number>();
@@ -179,7 +187,7 @@ function compactTranscript(mode: DisplayMode, getTheme: () => Theme): () => void
         const source = child as unknown as AssistantView;
         const message = source.lastMessage;
         if (!message) continue;
-        const content = message.content.filter((part) => part.type === "text" && part.text.trim());
+        const content = message.content.filter((part): part is TextContent => part.type === "text" && !!part.text.trim());
         const failed = FAILED.includes(message.stopReason);
         const retried = failed && recovered(children, index);
         if (!content.length && (!failed || retried)) {
@@ -193,15 +201,19 @@ function compactTranscript(mode: DisplayMode, getTheme: () => Theme): () => void
         }
         fold();
         // A retried failure keeps its text but not its error.
-        const shown = retried ? { ...message, content, stopReason: "stop" as const, errorMessage: undefined } : { ...message, content };
-        const key = JSON.stringify([content, shown.stopReason, shown.errorMessage, source.isStreaming, source.outputPad]);
+        const stopReason = retried ? "stop" : message.stopReason;
+        const errorMessage = retried ? undefined : message.errorMessage;
+        const { isStreaming, outputPad } = source;
         let cached = assistants.get(child);
-        if (!cached || cached.key !== key) {
-          const component = cached?.outputPad === source.outputPad
+        if (!cached || cached.stopReason !== stopReason || cached.errorMessage !== errorMessage
+          || cached.isStreaming !== isStreaming || cached.outputPad !== outputPad
+          || cached.texts.length !== content.length || content.some((part, i) => part.text !== cached!.texts[i])) {
+          const component = cached?.outputPad === outputPad
             ? cached.component
-            : new AssistantMessageComponent(undefined, true, source.markdownTheme, "", source.outputPad, source.markdownTransformers);
-          component.updateContent(shown, source.isStreaming);
-          cached = { key, outputPad: source.outputPad, component };
+            : new AssistantMessageComponent(undefined, true, source.markdownTheme, "", outputPad, source.markdownTransformers);
+          const shown = { ...message, content, stopReason, errorMessage };
+          component.updateContent(shown, isStreaming);
+          cached = { texts: content.map((part) => part.text), stopReason, errorMessage, isStreaming, outputPad, component };
           assistants.set(child, cached);
         }
         projection.addChild(cached.component);

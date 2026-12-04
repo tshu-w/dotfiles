@@ -269,6 +269,24 @@ test("notifications without replies join the turn of the next reply", async () =
   }
 });
 
+test("compact view refreshes cached replies after in-place text and error changes", async () => {
+  const { mode, restore, AssistantMessageComponent } = await setup();
+  try {
+    const reply = message([{ type: "text", text: "First block" }, { type: "text", text: "Old block" }], "error");
+    reply.errorMessage = "Old failure";
+    mode.chatContainer.addChild(new AssistantMessageComponent(reply));
+    mode.renderInitialMessages();
+    const render = () => stripAnsi(mode.chatContainer.render(80).join("\n"));
+    assert.match(render(), /First block\s+Old block\s+Error: Old failure/);
+    reply.content[1].text = "New block";
+    assert.match(render(), /First block\s+New block\s+Error: Old failure/);
+    reply.errorMessage = "New failure";
+    assert.match(render(), /First block\s+New block\s+Error: New failure/);
+  } finally {
+    restore();
+  }
+});
+
 test("compact view stays on across a reload that rebuilds the chat before reinstalling", async () => {
   const { mode, restore, reinstall, uninstall, ToolExecutionComponent } = await setup();
   try {
