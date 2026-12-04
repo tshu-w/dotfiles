@@ -2152,7 +2152,7 @@ test("provider registration routes requests to their Pi session and isolates lif
     const handlers = new Map();
     let provider;
     registerAntigravity({ registerProvider(name, value) { assert.equal(name, "antigravity"); provider = value; }, on(name, handler) { handlers.set(name, handler); } });
-    handlers.get("session_start")({}, { cwd: CUSTOM, sessionManager: { getSessionId: () => id } });
+    handlers.get("session_start")({}, { cwd: CUSTOM, modelRegistry: { getRegisteredProviderConfig: () => provider }, sessionManager: { getSessionId: () => id } });
     const bridge = registry.get(id), calls = [], resets = [];
     const state = { handlers, provider, calls, resets, closing: undefined };
     bridge.streamSimple = (...args) => { calls.push(args); return id; };
@@ -2180,8 +2180,9 @@ test("provider registration routes requests to their Pi session and isolates lif
   assert.equal(registry.has("antigravity-test-b"), true);
   assert.equal(b.provider.streamSimple(model, { messages: [] }, { sessionId: "antigravity-test-b" }), "antigravity-test-b");
   assert.equal(b.calls.length, 2);
-  assert.equal(b.provider.streamSimple(model, { messages: [] }), "antigravity-test-b");
-  assert.equal(b.calls.length, 3);
+  const independent = await b.provider.streamSimple(model, { messages: [] }, { fetch: () => { throw new Error("No network expected"); } }).result();
+  assert.equal(independent.errorMessage, "Antigravity ACP cannot use custom fetch");
+  assert.equal(b.calls.length, 2);
 });
 
 test("reset settles only after the native process stops", async (t) => {
@@ -2245,7 +2246,7 @@ test("disabled continuation bypasses a registered bridge before touching its sta
   const handlers = new Map(), id = randomUUID();
   let provider;
   registerAntigravity({ registerProvider(name, value) { provider = value; }, on(name, handler) { handlers.set(name, handler); } });
-  handlers.get("session_start")({}, { cwd: CUSTOM, sessionManager: { getSessionId: () => id } });
+  handlers.get("session_start")({}, { cwd: CUSTOM, modelRegistry: { getRegisteredProviderConfig: () => provider }, sessionManager: { getSessionId: () => id } });
   t.after(() => handlers.get("session_shutdown")());
   const bridge = globalThis[Symbol.for("pi-custom:antigravity-bridges")].get(id);
   let calls = 0, resets = 0;
@@ -2277,7 +2278,7 @@ for (const disableContinuation of [false, true]) test(`${disableContinuation ? "
   const handlers = new Map(), owner = randomUUID();
   let provider;
   register({ registerProvider(name, value) { provider = value; }, on(name, handler) { handlers.set(name, handler); } });
-  handlers.get("session_start")({}, { cwd: CUSTOM, sessionManager: {
+  handlers.get("session_start")({}, { cwd: CUSTOM, modelRegistry: { getRegisteredProviderConfig: () => provider }, sessionManager: {
     getSessionId: () => owner, getSessionFile: () => undefined, getLeafId: () => undefined,
   } });
   t.after(() => handlers.get("session_shutdown")());
@@ -2318,11 +2319,16 @@ for (const disableContinuation of [false, true]) test(`${disableContinuation ? "
   assert.equal((await continued.result()).stopReason, "stop");
   assert.equal(main.connections.length, 1);
   assert.equal(connection.prompts.length, 1);
-  const pending = request(randomUUID(), [user("pending auxiliary")]);
+  // A one-shot request outlives the Session whose cwd it took; its own signal stops it.
+  const controller = new AbortController();
+  const pending = request(randomUUID(), [user("pending auxiliary")], { signal: controller.signal });
   const temporary = instances.at(-1);
   await until(() => temporary.connections[0]?.prompts.length);
-  handlers.get("session_shutdown")();
-  assert.equal((await pending.result()).stopReason, "error");
+  await handlers.get("session_shutdown")();
+  assert.equal(temporary.connections[0].closed, false);
+  controller.abort();
+  assert.equal((await pending.result()).stopReason, "aborted");
+  await tick();
   assert.equal(temporary.connections[0].closed, true);
 });
 
@@ -2338,8 +2344,11 @@ test("independent requests without a routing ID can import history without conti
   };
   const isolated = createPiJiti(__filename, { moduleCache: false, alias: { "./antigravity/bridge.js": stub } });
   const { registerAntigravity: register } = await isolated.import(join(CUSTOM, "antigravity.ts"));
+  const handlers = new Map(), id = randomUUID();
   let provider;
-  register({ registerProvider(name, value) { provider = value; }, on() {} });
+  register({ registerProvider(name, value) { provider = { ...provider, ...value }; }, on(name, handler) { handlers.set(name, handler); } });
+  handlers.get("session_start")({}, { cwd: directory, modelRegistry: { getRegisteredProviderConfig: () => provider }, sessionManager: { getSessionId: () => id } });
+  t.after(() => handlers.get("session_shutdown")());
   const stream = provider.streamSimple(model, ai.normalizeContext({ messages: importedHistory() }), {
     disableContinuation: true, ...instances[0].settings,
   });
@@ -2353,6 +2362,64 @@ test("independent requests without a routing ID can import history without conti
   await tick();
   assert.equal(temporary.connections[1].closed, true);
   assert.equal(instances[0].connections.length, 0);
+});
+
+test("one-shot requests and refreshes use a live Session of the serving model runtime", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pi-agy-stale-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const stub = join(root, "bridge.cjs"), catalog = join(root, "catalog.cjs");
+  writeFileSync(stub, `exports.PROVIDER_ID = 'antigravity';
+exports.createAntigravityBridge = options => ({ reset() {}, restore() {}, settle() {},
+  streamSimple() { return { result: async () => ({ cwd: options.cwd(), id: options.piSessionId() }) }; } });`);
+  writeFileSync(catalog, `exports.cwds = [];
+exports.catalogModel = id => ({ id });
+exports.isGeminiModelId = () => true;
+exports.discoverModels = async cwd => { exports.cwds.push(cwd); throw new Error("Synthetic refresh failure"); };`);
+  const isolated = createPiJiti(__filename, { moduleCache: false, alias: { "./antigravity/bridge.js": stub, "./antigravity/catalog.js": catalog } });
+  const { registerAntigravity: register } = await isolated.import(join(CUSTOM, "antigravity.ts"));
+  const { ModelRuntime } = await jiti.import(join(PI_PACKAGE, "dist/core/model-runtime.js"));
+  const { InMemoryCredentialStore } = await jiti.import(join(PI_PACKAGE, "node_modules/@earendil-works/pi-ai/dist/auth/credential-store.js"));
+  const { InMemoryModelsStore } = await jiti.import(join(PI_PACKAGE, "node_modules/@earendil-works/pi-ai/dist/models-store.js"));
+  t.after(() => { delete globalThis[Symbol.for("pi-custom:antigravity-models")]; });
+  const runtime = () => ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(), modelsPath: null, refreshOnCreate: false });
+  // Pi registers a Session's provider when it loads extensions, and emits session_start later.
+  const load = (cwd, runtime) => {
+    const handlers = new Map(), notices = [], id = randomUUID(), session = { handlers, notices, id, stale: false };
+    register({ registerProvider: (name, config) => runtime.registerProvider(name, config), on(name, handler) { handlers.set(name, handler); } });
+    // Pi's ctx getters throw once it disposes the Session.
+    const guard = (value) => () => { if (session.stale) throw new Error("stale ctx"); return value; };
+    session.start = () => {
+      handlers.get("session_start")({}, Object.defineProperties({}, {
+        cwd: { get: guard(cwd) },
+        ui: { get: guard({ notify: (...args) => notices.push(args) }) },
+        modelRegistry: { get: guard(runtime) },
+        sessionManager: { get: guard({ getSessionId: () => id, getBranch: () => [] }) },
+      }));
+      t.after(() => handlers.get("session_shutdown")());
+      return session;
+    };
+    return session;
+  };
+  const shared = await runtime(), separate = await runtime();
+  const config = () => shared.getRegisteredProviderConfig("antigravity");
+  const main = load(join(root, "main"), shared).start();
+  // A request selects the callback while a child loads; more Sessions load and start before it runs.
+  load(join(root, "loading"), shared);
+  const selected = config().streamSimple;
+  const other = load(join(root, "other"), separate).start();
+  load(join(root, "later"), shared);
+  assert.deepEqual(await selected(model, { messages: [] }, { sessionId: "summary-request" }).result(), { cwd: join(root, "main"), id: "summary-request" });
+  const child = load(join(root, "child"), shared).start();
+  const request = async (options) => config().streamSimple(model, { messages: [] }, options).result();
+  assert.notEqual((await request()).id, child.id, "a request without a routing ID stays off the Session bridge");
+  assert.equal((await request({ sessionId: main.id, disableContinuation: true })).cwd, join(root, "main"));
+  // Pi disposes the child before its session_shutdown handlers release it, as after a shutdown timeout.
+  child.stale = true;
+  assert.deepEqual(await request({ sessionId: "summary-request" }), { cwd: join(root, "main"), id: "summary-request" });
+  assert.equal((await request()).cwd, join(root, "main"));
+  await assert.rejects(config().refreshModels({ allowNetwork: true, signal: new AbortController().signal }), /Synthetic refresh failure/);
+  assert.deepEqual(require(catalog).cwds, [join(root, "main")]);
+  assert.deepEqual([main.notices, other.notices, child.notices], [[["Could not refresh Antigravity models (Synthetic refresh failure).", "warning"]], [], []]);
 });
 
 test("non-durable Pi sessions retain ownership and route import notices only to their own UI", async (t) => {
@@ -2373,7 +2440,7 @@ exports.createAntigravityBridge = options => {
     const handlers = new Map(), notices = [], id = randomUUID();
     let provider;
     register({ registerProvider(name, value) { provider = value; }, on(name, handler) { handlers.set(name, handler); } });
-    handlers.get("session_start")({}, { cwd: CUSTOM, hasUI, ui: { notify: (...args) => notices.push(args) }, sessionManager: {
+    handlers.get("session_start")({}, { cwd: CUSTOM, modelRegistry: { getRegisteredProviderConfig: () => provider }, hasUI, ui: { notify: (...args) => notices.push(args) }, sessionManager: {
       getSessionId: () => id, getSessionFile: () => undefined, getLeafId: () => "leaf",
     } });
     t.after(() => handlers.get("session_shutdown")());
@@ -2899,7 +2966,7 @@ test("native runtime refresh discovers real IDs and registers only antigravity",
   const runtime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(), modelsPath: null, refreshOnCreate: false });
   const handlers = new Map();
   registerAntigravity({ registerProvider: (id, config) => runtime.registerProvider(id, config), on: (event, handler) => handlers.set(event, handler) });
-  handlers.get("session_start")({ reason: "reload" }, { cwd: process.cwd(), sessionManager: { getSessionId: () => "catalog-reload-test" }, ui: { notify() {} } });
+  handlers.get("session_start")({ reason: "reload" }, { cwd: process.cwd(), modelRegistry: runtime, sessionManager: { getSessionId: () => "catalog-reload-test" }, ui: { notify() {} } });
   t.after(() => handlers.get("session_shutdown")());
   await runtime.refresh({ allowNetwork: false });
   assert.deepEqual(runtime.getModels("antigravity").map(model => model.id), []);
@@ -2928,8 +2995,8 @@ test("native refresh failures warn using structured authentication codes without
     fixture(t, undefined, { error: true, errorCode: code });
     const handlers = new Map(), notices = [];
     let config;
-    registerAntigravity({ registerProvider(id, value) { if (id === "antigravity") config = value; }, on(event, handler) { handlers.set(event, handler); } });
-    handlers.get("session_start")({}, { cwd: process.cwd(), sessionManager: { getSessionId: () => "catalog-error-test" }, ui: { notify: (...args) => notices.push(args) } });
+    registerAntigravity({ registerProvider(id, value) { if (id === "antigravity") config = { ...config, ...value }; }, on(event, handler) { handlers.set(event, handler); } });
+    handlers.get("session_start")({}, { cwd: process.cwd(), modelRegistry: { getRegisteredProviderConfig: () => config }, sessionManager: { getSessionId: () => "catalog-error-test" }, ui: { notify: (...args) => notices.push(args) } });
     t.after(() => handlers.get("session_shutdown")());
     const message = code === -32000 ? "Antigravity is not signed in. Run agy to sign in."
       : expectedCode === undefined ? "ACP request failed" : `ACP request failed (${expectedCode})`;

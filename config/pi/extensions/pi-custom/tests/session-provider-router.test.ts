@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { AssistantMessage, AssistantMessageEventStream, Model, SimpleStreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createSessionProviderRouter, getSessionProviderRegistry, type SessionProviderBridge } from "../session-provider-router.ts";
 
 function fakeBridge() {
@@ -24,20 +25,39 @@ function fakeBridge() {
   return { bridge, calls, finish, get resets() { return resets; } };
 }
 
+type Runtime = { config?: { streamSimple: unknown } };
+
+// A Session ctx in a model runtime whose getters throw once Pi disposes the Session, as Pi's do.
+function fakeSession(cwd: string, runtime: Runtime) {
+  const session = {
+    stale: false,
+    ctx: {
+      get cwd() {
+        if (session.stale) throw new Error("stale ctx");
+        return cwd;
+      },
+      modelRegistry: { getRegisteredProviderConfig: () => runtime.config },
+    } as unknown as ExtensionContext,
+  };
+  return session;
+}
+
 test("routes registered sessions, isolates unknown requests, and respects isolateDisableContinuation", async () => {
   const bridges = getSessionProviderRegistry<SessionProviderBridge>(Symbol("test:session-provider-router"));
+  const runtime: Runtime = {};
   const bridgeA = fakeBridge();
   const bridgeB = fakeBridge();
-  const temps: Array<ReturnType<typeof fakeBridge> & { id: string }> = [];
-  const createTemporary = (id: string) => {
-    const temp = Object.assign(fakeBridge(), { id });
+  const temps: Array<ReturnType<typeof fakeBridge> & { id: string; cwd: string }> = [];
+  const createTemporary = (id: string, cwd: string) => {
+    const temp = Object.assign(fakeBridge(), { id, cwd });
     temps.push(temp);
     return temp.bridge;
   };
-  const routerA = createSessionProviderRouter({ bridges, bridge: bridgeA.bridge, createTemporary });
-  const routerB = createSessionProviderRouter({ bridges, bridge: bridgeB.bridge, createTemporary });
-  routerA.bind("sess-a");
-  routerB.bind("sess-b");
+  const routerA = createSessionProviderRouter({ providerId: "test", bridges, bridge: bridgeA.bridge, createTemporary });
+  const routerB = createSessionProviderRouter({ providerId: "test", bridges, bridge: bridgeB.bridge, createTemporary });
+  routerA.bind("sess-a", fakeSession("/a", runtime).ctx);
+  routerB.bind("sess-b", fakeSession("/b", runtime).ctx);
+  runtime.config = { streamSimple: routerB.streamSimple };
 
   // Default mode: disableContinuation with a known sessionId still routes to that session's bridge (e.g. Claude cache warming).
   routerB.streamSimple({} as Model<any>, { messages: [] } as unknown as TranscriptContext, { sessionId: "sess-a", disableContinuation: true } as SimpleStreamOptions);
@@ -49,26 +69,101 @@ test("routes registered sessions, isolates unknown requests, and respects isolat
   assert.equal(bridgeB.resets, 1);
   bridgeA.finish();
 
-  // Unknown sessionId uses a disposable temporary bridge and resets once finished.
-  const unknownStream = routerA.streamSimple({} as Model<any>, { messages: [] } as unknown as TranscriptContext, { sessionId: "unknown" });
+  // Unknown sessionId uses a disposable temporary bridge in the newest live Session's cwd and resets once finished,
+  // even through the router of a Session that ended.
+  const unknownStream = routerB.streamSimple({} as Model<any>, { messages: [] } as unknown as TranscriptContext, { sessionId: "unknown" });
   assert.equal(temps.length, 1);
   assert.equal(temps[0].id, "unknown");
+  assert.equal(temps[0].cwd, "/a");
   assert.equal(bridges.has("unknown"), false);
   temps[0].finish();
   await unknownStream.result();
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(temps[0].resets, 1);
 
-  // isolateDisableContinuation: true bypasses the registered bridge and resets on release().
-  const isolated = createSessionProviderRouter({ bridges, bridge: bridgeA.bridge, createTemporary, isolateDisableContinuation: true });
-  isolated.streamSimple({} as Model<any>, { messages: [] } as unknown as TranscriptContext, { sessionId: "sess-a", disableContinuation: true } as SimpleStreamOptions);
+  // A request without a routing ID cannot name its Session, so it never uses a Session bridge.
+  routerB.streamSimple({} as Model<any>, { messages: [] } as unknown as TranscriptContext);
   assert.equal(temps.length, 2);
+  assert.equal(temps[1].cwd, "/a");
   assert.equal(bridgeA.calls.length, 1);
-  assert.equal(temps[1].resets, 0);
+
+  // isolateDisableContinuation: true bypasses the registered bridge in its Session's cwd.
+  const isolated = createSessionProviderRouter({ providerId: "test", bridges, bridge: fakeBridge().bridge, createTemporary, isolateDisableContinuation: true });
+  isolated.streamSimple({} as Model<any>, { messages: [] } as unknown as TranscriptContext, { sessionId: "sess-a", disableContinuation: true } as SimpleStreamOptions);
+  assert.equal(temps.length, 3);
+  assert.equal(temps[2].cwd, "/a");
+  assert.equal(bridgeA.calls.length, 1);
+  assert.equal(temps[2].resets, 0);
 
   await isolated.release();
-  assert.equal(temps[1].resets, 1);
   assert.equal(bridges.has("sess-a"), true); // isolated never bound sess-a; routerA still owns it
   await routerA.release();
+  await routerB.release();
   assert.equal(bridges.has("sess-a"), false);
+  // Only a one-shot request's end resets it, not the release of a Session whose cwd it took.
+  assert.deepEqual([temps[1].resets, temps[2].resets], [0, 0]);
+  temps[1].finish();
+  temps[2].finish();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual([temps[1].resets, temps[2].resets], [1, 1]);
+});
+
+test("one-shot requests take the cwd of the newest live Session in the serving model runtime", () => {
+  const bridges = getSessionProviderRegistry<SessionProviderBridge>(Symbol("test:session-provider-router-runtimes"));
+  const cwds: string[] = [];
+  const createTemporary = (_id: string, cwd: string) => {
+    cwds.push(cwd);
+    return fakeBridge().bridge;
+  };
+  const start = (id: string, cwd: string, runtime: Runtime) => {
+    const router = createSessionProviderRouter({ providerId: "test", bridges, bridge: fakeBridge().bridge, createTemporary });
+    const session = fakeSession(cwd, runtime);
+    runtime.config = { streamSimple: router.streamSimple };
+    router.bind(id, session.ctx);
+    return { router, session };
+  };
+  const shared: Runtime = {}, other: Runtime = {};
+  const main = start("main", "/main", shared);
+  start("other", "/other", other);
+  const child = start("child", "/child", shared);
+  // Pi disposes the child before its session_shutdown handlers release it, as after a shutdown timeout.
+  child.session.stale = true;
+  for (const options of [{ sessionId: "summary-request" }, undefined]) {
+    child.router.streamSimple({} as Model<any>, { messages: [] } as unknown as TranscriptContext, options);
+  }
+  assert.deepEqual(cwds, ["/main", "/main"]);
+  assert.equal(child.router.context(), main.session.ctx);
+  main.session.stale = true;
+  assert.equal(child.router.context(), undefined);
+  child.router.streamSimple({} as Model<any>, { messages: [] } as unknown as TranscriptContext);
+  assert.equal(cwds.at(-1), process.cwd());
+});
+
+test("a one-shot request outlives the Session whose cwd it borrowed", async () => {
+  const bridges = getSessionProviderRegistry<SessionProviderBridge>(Symbol("test:session-provider-router-lifetime"));
+  const temps: Array<ReturnType<typeof fakeBridge> & { cwd: string }> = [];
+  const createTemporary = (_id: string, cwd: string) => {
+    temps.push(Object.assign(fakeBridge(), { cwd }));
+    return temps.at(-1)!.bridge;
+  };
+  const shared: Runtime = {};
+  const start = (id: string, cwd: string) => {
+    const router = createSessionProviderRouter({ providerId: "test", bridges, bridge: fakeBridge().bridge, createTemporary });
+    const session = fakeSession(cwd, shared);
+    router.bind(id, session.ctx);
+    shared.config = { streamSimple: router.streamSimple };
+    return { router, session };
+  };
+  const main = start("main", "/main");
+  const child = start("child", "/child");
+  // Main's summary is sent while the child is live and newest, then the child ends mid-request.
+  const summary = main.router.streamSimple({} as Model<any>, { messages: [] } as unknown as TranscriptContext, { sessionId: "summary-request" });
+  assert.equal(temps[0].cwd, "/child");
+  await child.router.release();
+  child.session.stale = true;
+  assert.equal(temps[0].resets, 0);
+  temps[0].finish();
+  assert.equal((await summary.result()).stopReason, "stop");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(temps[0].resets, 1);
 });

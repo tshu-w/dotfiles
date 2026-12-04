@@ -1416,6 +1416,14 @@ test("a Session sharing the model runtime keeps its provider state after another
     { sessionId: main.session.getSessionId() }).result();
   // The invalid schema stops the request after Session state is read and before Claude Code starts.
   assert.match(reply.errorMessage, /must be an object schema/);
+  // Requests from an unregistered routing ID, as from a branch summary, or none, as from a consult,
+  // must not read the ended Session's ctx.
+  for (const options of [{ sessionId: "summary-request" }, {}]) {
+    const oneShot = await main.registry.streamSimple(registeredModel,
+      { systemPrompt: "Pi prompt", messages: [user("do not send")], tools: [{ ...tool, parameters: { type: "string" } }] },
+      options).result();
+    assert.match(oneShot.errorMessage, /must be an object schema/);
+  }
   await main.runner.emit({ type: "session_shutdown", reason: "quit" });
   main.runner.invalidate();
 });

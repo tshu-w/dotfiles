@@ -79,11 +79,11 @@ export function registerAntigravity(pi: ExtensionAPI) {
     },
   });
   const router = createSessionProviderRouter({
+    providerId: PROVIDER_ID,
     bridges,
     bridge,
     isolateDisableContinuation: true,
-    createTemporary: (temporaryId) => {
-      const cwd = context?.cwd ?? process.cwd();
+    createTemporary: (temporaryId, cwd) => {
       return createAntigravityBridge({
         cwd: () => cwd,
         piSessionId: () => temporaryId,
@@ -108,9 +108,9 @@ export function registerAntigravity(pi: ExtensionAPI) {
       }
       let models;
       try {
-        models = await discoverModels(context?.cwd ?? process.cwd(), signal);
+        models = await discoverModels(router.context()?.cwd ?? process.cwd(), signal);
       } catch (error) {
-        if (!signal.aborted) context?.ui.notify(`Could not refresh Antigravity models (${isAuthenticationRequired(error)
+        if (!signal.aborted) router.context()?.ui.notify(`Could not refresh Antigravity models (${isAuthenticationRequired(error)
           ? "agy is not signed in" : (error as Error).message}).`, "warning");
         throw error;
       }
@@ -120,13 +120,14 @@ export function registerAntigravity(pi: ExtensionAPI) {
       } })) setCachedModels(models);
       return models;
     },
-    streamSimple: router.streamSimple,
   });
   pi.on("session_start", (_event, ctx) => {
     void router.release();
     context = ctx;
     sessionId = ctx.sessionManager.getSessionId();
-    router.bind(sessionId);
+    router.bind(sessionId, ctx);
+    // Serve the model runtime only once bound; until then the runtime keeps the callback of a bound Session.
+    pi.registerProvider(PROVIDER_ID, { api: PROVIDER_ID, streamSimple: router.streamSimple });
     bridge.restore(loadState(ctx));
   });
   const navigate = () => { bridge.reset(); clear(); };

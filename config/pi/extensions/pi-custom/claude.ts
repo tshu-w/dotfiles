@@ -93,10 +93,10 @@ export function registerClaude(pi: ExtensionAPI) {
     billing,
   });
   const router = createSessionProviderRouter<Bridge>({
+    providerId: PROVIDER_ID,
     bridges,
     bridge,
-    createTemporary: (): Bridge => {
-      const cwd = context?.cwd ?? process.cwd();
+    createTemporary: (_sessionId, cwd): Bridge => {
       const temporaryId = randomUUID();
       return createClaudeBridge({
         cwd: () => cwd,
@@ -127,14 +127,15 @@ export function registerClaude(pi: ExtensionAPI) {
       promptCache: { short: 3600, long: 3600 },
       maxTokens: model.maxTokens,
     })),
-    streamSimple: router.streamSimple,
   });
 
   const restore = (event: { reason?: string; previousSessionFile?: string }, ctx: ExtensionContext) => {
     void router.release();
     context = ctx;
     const sessionId = ctx.sessionManager.getSessionId();
-    router.bind(sessionId);
+    router.bind(sessionId, ctx);
+    // Serve the model runtime only once bound; until then the runtime keeps the callback of a bound Session.
+    pi.registerProvider(PROVIDER_ID, { api: PROVIDER_ID, streamSimple: router.streamSimple });
     const parent = event.reason === "fork" && event.previousSessionFile ? parentSessionId(event.previousSessionFile) : undefined;
     bridge.restore(loadState(sessionId), parent && parent !== sessionId ? loadState(parent)?.points ?? [] : []);
   };
