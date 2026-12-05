@@ -192,6 +192,9 @@ interface RunningQuery {
   history: any[];
   configuration: string;
   ids: Set<string>;
+  // Tool uses streamed to Pi, and those Claude Code recorded without streaming them, as after its non-streaming fallback.
+  streamed: Set<string>;
+  unstreamed: { message: any; block: any }[];
   handlers: Map<string, (result: McpResult) => void>;
   results: Map<string, McpResult>;
   blocks: Map<number, { index: number; json: string } | null>;
@@ -234,6 +237,8 @@ interface RunningQuery {
 }
 
 const MAX_POINTS = 32;
+// How long an MCP call for a tool use Pi has not seen waits for its stream events before it is sent from the record.
+const UNSTREAMED_MS = 5000;
 
 function samePoint(a: ClaudeSession, b: ClaudeSession): boolean {
   return a.sessionId === b.sessionId && a.lastUuid === b.lastUuid && a.size === b.size && a.tip === b.tip;
@@ -435,6 +440,7 @@ export function createClaudeBridge(options: {
         if (!name) { q.blocks.set(event.index, null); q.skipped = true; return; }
         block = { type: "toolCall", id: b.id, name, arguments: b.input ?? {} };
         q.ids.add(b.id);
+        q.streamed.add(b.id);
         kind = "toolcall";
       } else throw new Error(`Claude Code: unsupported content block ${b.type}`);
       const index = q.output.content.push(block) - 1;
@@ -507,13 +513,17 @@ export function createClaudeBridge(options: {
         }
         if (message.type === "assistant") {
           q.lastUuid = message.uuid;
-          for (const b of message.message?.content ?? []) if (b.type === "tool_use") q.recorded.uses.add(b.id);
+          for (const b of message.message?.content ?? []) if (b.type === "tool_use") {
+            q.recorded.uses.add(b.id);
+            if (names.has(b.name) && !q.streamed.has(b.id)) q.unstreamed.push({ message: message.message, block: b });
+          }
           settle(q);
           if (message.error) {
             const detail = message.message.content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
             throw new Error(typedClaudeError(message.error, detail, q.limitRejected === true));
           }
-          // Completed assistant records echo the stream; they must never duplicate tool calls.
+          // Completed assistant records echo the stream; they must never duplicate tool calls. A tool use they alone
+          // carry goes to Pi when Claude Code calls it (sendUnstreamed).
         }
         if (message.type === "stream_event" && !message.parent_tool_use_id) streamEvent(q, message.event, names);
         if (message.type === "result") {
@@ -544,6 +554,23 @@ export function createClaudeBridge(options: {
       exited(q);
       reanchor(q);
     }
+  }
+
+  // Tool uses Claude Code recorded but never streamed, sent to Pi as one message of their own.
+  function sendUnstreamed(q: RunningQuery, names: Map<string, string>) {
+    const pending = q.unstreamed.filter(({ block }) => !q.streamed.has(block.id));
+    q.unstreamed = [];
+    if (!pending.length) return;
+    const { message } = pending[0];
+    // A streamed message cut off before its message_stop is the attempt Claude Code dropped.
+    if (q.streaming) { q.output.content = []; q.ids.clear(); q.streaming = false; }
+    streamEvent(q, { type: "message_start", message }, names);
+    pending.forEach(({ block }, index) => {
+      streamEvent(q, { type: "content_block_start", index, content_block: block }, names);
+      streamEvent(q, { type: "content_block_stop", index }, names);
+    });
+    streamEvent(q, { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: message.usage }, names);
+    streamEvent(q, { type: "message_stop" }, names);
   }
 
   // Claude Code answers the tool uses of a stopped query with an interrupted result, which resumes.
@@ -680,7 +707,7 @@ export function createClaudeBridge(options: {
     const input = makePromptStream();
     const q: RunningQuery = {
       input, output: outputFor(model), model, history: structuredClone(messages), configuration,
-      ids: new Set(), handlers: new Map(), results: new Map(), blocks: new Map(),
+      ids: new Set(), streamed: new Set(), unstreamed: [], handlers: new Map(), results: new Map(), blocks: new Map(),
       cwd, main, stopped: false, sawMessage: false, callOutput: 0, recorded: { uses: new Set(), results: new Set() }, delivered: new Map(), requester: request.sessionId, point, cut: prefixCut, replay: side, sessionId: resume,
       configDir: request.env?.CLAUDE_CONFIG_DIR, generation, mainGeneration, temp,
     };
@@ -693,6 +720,15 @@ export function createClaudeBridge(options: {
         if (q.stopped) return { content: [{ type: "text", text: "Pi request ended" }], isError: true };
         const result = q.results.get(id);
         if (result) { q.results.delete(id); return result; }
+        // A call Pi has not seen is sent from Claude Code's record, or ends the turn instead of waiting forever.
+        // While Pi still runs earlier tools, the call waits for its next request.
+        const check = () => {
+          if (q.stopped || !q.handlers.has(id) || q.ids.has(id)) return;
+          if (!q.stream) return void setTimeout(check, UNSTREAMED_MS).unref?.();
+          sendUnstreamed(q, names);
+          if (!q.ids.has(id)) stop(q, new Error(`Claude Code called tool ${id}, which it never sent to Pi`));
+        };
+        if (!q.ids.has(id)) setTimeout(check, UNSTREAMED_MS).unref?.();
         return new Promise<McpResult>((resolve) => { q.handlers.set(id, resolve); });
       },
     })));

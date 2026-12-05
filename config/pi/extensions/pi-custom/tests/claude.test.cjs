@@ -1058,6 +1058,36 @@ test("a tool gap with an unknown tool name is not a resume point until the resul
   assert.equal(h.saved.length, 0);
 });
 
+test("a tool use Claude Code only recorded, as after its non-streaming fallback, still reaches Pi", { timeout: 10000 }, async (t) => {
+  const h = harness(t), history = [user("run it")];
+  const first = h.stream(history);
+  await until(() => h.calls.length === 1);
+  const q = h.calls[0], client = await q.client();
+  // A streamed call with no arguments, which Claude Code drops when it retries without streaming.
+  q.begin();
+  q.event({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "call-empty", name: "mcp__pi__echo", input: {} } });
+  q.event({ type: "content_block_stop", index: 0 });
+  q.event({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 5 } });
+  q.event({ type: "message_stop" });
+  const empty = await first.result();
+  assert.deepEqual(empty.content.map((b) => b.arguments), [{}]);
+  const invalid = { ...result("call-empty", "Validation failed"), isError: true };
+  const second = h.stream([...history, empty, invalid]);
+  q.emit({ type: "assistant", uuid: "uuid-fallback", message: { id: "msg-fallback", model: model.id, usage: { input_tokens: 7, output_tokens: 9 },
+    content: [{ type: "tool_use", id: "call-b", name: "mcp__pi__echo", input: { value: "call-b" } }] } });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const called = callTool(client, "call-b");
+  for (let i = 0; i < 20; i++) await tick();
+  t.mock.timers.tick(5000);
+  const answer = await second.result();
+  assert.equal(answer.stopReason, "toolUse");
+  assert.deepEqual(answer.content, [{ type: "toolCall", id: "call-b", name: "echo", arguments: { value: "call-b" } }]);
+  const third = h.stream([...history, empty, invalid, answer, result("call-b", "done")]);
+  assert.equal((await called).content[0].text, "done");
+  q.text("finished"); q.finish();
+  assert.deepEqual((await third.result()).content, [{ type: "text", text: "finished" }]);
+});
+
 test("SDK errors, early abort and malformed schemas terminate rather than hang", { timeout: 10000 }, async (t) => {
   const h = harness(t), controller = new AbortController(); controller.abort();
   assert.equal((await h.stream([user("abort")], { signal: controller.signal }).result()).stopReason, "aborted");
