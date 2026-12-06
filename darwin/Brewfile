@@ -137,6 +137,8 @@ cask "claude"
 cask "claude-code"
 # OpenAI's coding agent that runs in your terminal
 cask "codex"
+# Background desktop automation driver for AI agents
+cask "cuadriver"
 # Voice and text chat software
 cask "discord"
 # Client for the Dropbox cloud storage service

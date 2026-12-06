@@ -15,7 +15,7 @@
       }
     },
     "cua-driver": {
-      "command": "/Users/wangtianshu/.local/bin/cua-driver",
+      "command": "/opt/homebrew/bin/cua-driver",
       "args": [
         "mcp"
       ],
