@@ -676,10 +676,6 @@ export default function (pi: ExtensionAPI) {
 		label: "Web Fetch",
 		description: "Fetch readable content from a URL, or only the excerpts that match a pattern.",
 		promptSnippet: "Fetch readable content from a URL with optional in-page search",
-		promptGuidelines: [
-			"Use web_fetch when the user provides a URL or after search finds a relevant page.",
-			"Use web_fetch with pattern to find specific information within a long page.",
-		],
 		parameters: webFetchParams,
 
 		async execute(_id, params, signal, onUpdate, ctx) {
