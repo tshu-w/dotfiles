@@ -3,7 +3,7 @@
   "private": true,
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "npm run typecheck && node --test \"extensions/*/tests/*.test.{cjs,js,ts}\" && npm test --workspace=chatgpt-computer-use-mcp"
+    "test": "npm run typecheck && node scripts/isolated-test.mjs --test \"extensions/*/tests/*.test.{cjs,js,ts}\" && npm test --workspace=chatgpt-computer-use-mcp"
   },
   "workspaces": [
     "extensions/pi-custom",
