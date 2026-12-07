@@ -241,7 +241,7 @@ export class Assistant {
   drain() {
     if (this.closing) return;
     for (const message of [...this.state.pending]) {
-      if (["/ping", "/status", "/stop", "/help", "/logs", "/restart"].includes(this.command(message))) {
+      if (["/ping", "/status", "/stop", "/help", "/start", "/logs", "/restart"].includes(this.command(message))) {
         const index = this.state.pending.indexOf(message);
         if (index < 0) continue;
         this.state.pending.splice(index, 1);
@@ -323,7 +323,8 @@ export class Assistant {
     const chat = String(message.chat.id);
     const command = this.command(message);
     if (command === "/ping") return this.text(chat, "🏓 Pong!");
-    if (command === "/help") return this.text(chat, "/ping — 检查状态\n/status — 运行与会话信息\n/new — 手动开启新会话（当前任务结束后按顺序执行）\n/stop — 停止当前任务，并取消本聊天排队消息\n/logs — 最近服务日志\n/restart — 重启服务，保留会话\n/help — 帮助");
+    // Telegram sends /start when a chat opens the bot: help, without a turn.
+    if (command === "/help" || command === "/start") return this.text(chat, "/ping — 检查状态\n/status — 运行与会话信息\n/new — 手动开启新会话（当前任务结束后按顺序执行）\n/stop — 停止当前任务，并取消本聊天排队消息\n/logs — 最近服务日志\n/restart — 重启服务，保留会话\n/help — 帮助");
     if (command === "/status") {
       return this.text(chat, `状态: ${this.active.has(chat) ? "运行中" : "空闲"}\n会话: ${await this.mainSession(chat) || "尚未开始"}\n排队消息: ${this.state.pending.filter((item) => String(item.chat.id) === chat).length}`);
     }

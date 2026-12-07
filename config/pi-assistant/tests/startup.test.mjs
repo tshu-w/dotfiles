@@ -434,3 +434,11 @@ test("progress finishing during message creation deletes the resulting status me
   await finishing;
   assert.deepEqual(methods, ["sendMessage", "deleteMessage"]);
 });
+
+test("/start shows the help without starting a turn", async (t) => {
+  const { assistant, prompts, calls } = fixture(t);
+  assistant.accept([update(1, "/start")]);
+  await idle(assistant);
+  assert.equal(prompts.length, 0);
+  assert.match(calls.find((call) => call.method === "sendMessage").args.text, /^\/ping — 检查状态\n[\s\S]*\/help — 帮助$/);
+});

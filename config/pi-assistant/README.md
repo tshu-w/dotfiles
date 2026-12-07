@@ -19,7 +19,7 @@ machine-specific plist into `~/Library/LaunchAgents/`. Stop other pollers for th
 
 - `/new`: start a new session for the next messages.
 - `/stop`: terminate current work and cancel queued messages, retaining the session.
-- `/ping`, `/status`, `/help`, `/logs`: service information.
+- `/ping`, `/status`, `/help` (also `/start`), `/logs`: service information.
 - `/restart`: restart the service.
 
 Open a chat's agent with `pd attach <id>` (`/status` shows the id) or `pd agents`.
