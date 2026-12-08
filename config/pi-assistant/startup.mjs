@@ -358,6 +358,9 @@ export class Assistant {
   }
 }
 
+/** The bot token left out of log lines, once main has it. */
+let redact = (text) => text;
+
 export async function main() {
   process.loadEnvFile(path.join(root, "pi-assistant.env"));
   const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
@@ -366,8 +369,8 @@ export async function main() {
   const stateDir = path.join(process.env.XDG_STATE_HOME || path.join(homedir(), ".local/state"), "pi-assistant");
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const encodedToken = encodeURIComponent(token);
-  const log = (step, error, chat) => console.error(`[${new Date().toISOString()}] ${logLine(step, error, chat)
-    .replaceAll(token, "[REDACTED]").replaceAll(encodedToken, "[REDACTED]")}`);
+  redact = (text) => text.replaceAll(token, "[REDACTED]").replaceAll(encodedToken, "[REDACTED]");
+  const log = (step, error, chat) => console.error(`[${new Date().toISOString()}] ${redact(logLine(step, error, chat))}`);
   const polling = new AbortController();
   let closing = false;
   const api = async (method, payload) => {
@@ -419,5 +422,6 @@ export async function main() {
 }
 
 if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main().catch((error) => { console.error(error.message); process.exitCode = 1; });
+  // A bot that cannot start, as pi-domo's telegram plugin logs it.
+  main().catch((error) => { console.error(`[${new Date().toISOString()}] ${redact(logLine("start", error))}`); process.exitCode = 1; });
 }
