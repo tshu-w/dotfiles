@@ -165,6 +165,9 @@ export class ProgressState {
   }
 }
 
+/** A failure's log line, as pi-domo's telegram plugin writes one: the step, and the chat when there is one. */
+export const logLine = (step, error, chat) => `telegram: ${step}${chat === undefined ? "" : ` chat ${chat}`}: ${String(error?.message || error)}`;
+
 export class ProgressReporter {
   constructor(api, chatId, log, initial = "✨ Please wait…", delay = 1000) {
     this.api = api;
@@ -196,13 +199,15 @@ export class ProgressReporter {
 }
 
 export class Assistant {
-  constructor({ stateFile, api, allowedUsers, createPi, pd, log = console.error, progressDelay = 1000 }) {
+  constructor({ stateFile, api, allowedUsers, createPi, pd, log = (step, error, chat) => console.error(logLine(step, error, chat)), progressDelay = 1000 }) {
     this.stateFile = stateFile;
     this.pd = pd;
     this.api = api;
     this.allowedUsers = new Set(allowedUsers);
     this.createPi = createPi;
     this.log = log;
+    /** A catch handler that logs a failure of `step` in `chat`. */
+    this.failed = (step, chat) => (error) => this.log(step, error, chat);
     this.progressDelay = progressDelay;
     this.state = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, "utf8"))
       : { offset: 0, pending: [], running: {} };
@@ -219,7 +224,7 @@ export class Assistant {
   async text(chat, text) { await this.api("sendMessage", { chat_id: chat, text }); }
   async recover() {
     for (const chat of Object.keys(this.state.running)) {
-      await this.text(chat, "⚠️ 上次任务已中断。需要继续时请重新发送。").catch(this.log);
+      await this.text(chat, "⚠️ 上次任务已中断。需要继续时请重新发送。").catch(this.failed("send", chat));
       delete this.state.running[chat];
       this.save();
     }
@@ -246,7 +251,7 @@ export class Assistant {
         if (index < 0) continue;
         this.state.pending.splice(index, 1);
         this.save();
-        const task = this.control(message).catch(this.log).finally(() => this.controls.delete(task));
+        const task = this.control(message).catch(this.failed("command", String(message.chat.id))).finally(() => this.controls.delete(task));
         this.controls.add(task);
       }
     }
@@ -254,7 +259,7 @@ export class Assistant {
       if (this.active.has(chat)) continue;
       const active = { stopped: false };
       this.active.set(chat, active);
-      active.promise = this.processChat(chat, active).catch(this.log).finally(() => {
+      active.promise = this.processChat(chat, active).catch(this.failed("chat", chat)).finally(() => {
         this.active.delete(chat);
         this.drain();
       });
@@ -285,16 +290,16 @@ export class Assistant {
         try { await done; } catch (error) { failure = error; }
         active.run = undefined;
         if (this.closing || active.stopped) break;
-        if (failure) this.log(failure);
-        await this.text(chat, failure ? "🔴 开启新会话失败。请重试，或用 /logs 查看错误。" : "🆕 已开启新会话。后续消息会沿用它。").catch(this.log);
+        if (failure) this.log("new", failure, chat);
+        await this.text(chat, failure ? "🔴 开启新会话失败。请重试，或用 /logs 查看错误。" : "🆕 已开启新会话。后续消息会沿用它。").catch(this.failed("send", chat));
         continue;
       }
       this.state.running[chat] = message;
       this.save();
-      const progress = new ProgressReporter(this.api, chat, this.log, "✨ Please wait…", this.progressDelay);
-      const typing = setInterval(() => this.api("sendChatAction", { chat_id: chat, action: "typing" }).catch(this.log), 4500);
+      const progress = new ProgressReporter(this.api, chat, this.failed("progress", chat), "✨ Please wait…", this.progressDelay);
+      const typing = setInterval(() => this.api("sendChatAction", { chat_id: chat, action: "typing" }).catch(this.failed("typing", chat)), 4500);
       try {
-        await this.api("sendChatAction", { chat_id: chat, action: "typing" }).catch(this.log);
+        await this.api("sendChatAction", { chat_id: chat, action: "typing" }).catch(this.failed("typing", chat));
         if (active.stopped || this.closing) break;
         const status = new ProgressState();
         const run = this.createPi(chat, promptFor(message), (event) => {
@@ -305,8 +310,8 @@ export class Assistant {
         // Assistant text is intentionally not forwarded. The agent sends replies through its skill.
         await run.done;
       } catch (error) {
-        this.log(error);
-        if (!this.closing && !active.stopped) await this.text(chat, "🔴 处理失败。请重新发送，或用 /logs 查看错误。").catch(this.log);
+        this.log("run", error, chat);
+        if (!this.closing && !active.stopped) await this.text(chat, "🔴 处理失败。请重新发送，或用 /logs 查看错误。").catch(this.failed("send", chat));
       } finally {
         await active.run?.close();
         active.run = undefined;
@@ -361,7 +366,7 @@ export async function main() {
   const stateDir = path.join(process.env.XDG_STATE_HOME || path.join(homedir(), ".local/state"), "pi-assistant");
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const encodedToken = encodeURIComponent(token);
-  const log = (error) => console.error(`[${new Date().toISOString()}] ${String(error?.message || error)
+  const log = (step, error, chat) => console.error(`[${new Date().toISOString()}] ${logLine(step, error, chat)
     .replaceAll(token, "[REDACTED]").replaceAll(encodedToken, "[REDACTED]")}`);
   const polling = new AbortController();
   let closing = false;
@@ -391,7 +396,7 @@ export async function main() {
       // pd warns on every message to a running host that it keeps the host's options.
       child.stderr.on("data", (text) => {
         const lines = text.trim().split("\n").filter((line) => !line.startsWith("The Session is already running"));
-        if (lines.length) log(lines.join("\n"));
+        if (lines.length) log("pd", lines.join("\n"), chat);
       });
       child.stdin.end(message);
       return new PiRun(child, onEvent);
@@ -407,7 +412,7 @@ export async function main() {
         const updates = await api("getUpdates", { offset: assistant.state.offset + 1, timeout: 60, limit: 50, allowed_updates: ["message"] });
         assistant.accept(updates);
       } catch (error) {
-        if (!closing) { log(error); await sleep(2000); }
+        if (!closing) { log("poll", error); await sleep(2000); }
       }
     }
   } finally { await assistant.shutdown(); }

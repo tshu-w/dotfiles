@@ -7,7 +7,7 @@ import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
-import { Assistant, commandPreview, payloadFor, piArgs, PiRun, ProgressReporter, ProgressState, promptFor, runPd } from "../startup.mjs";
+import { Assistant, commandPreview, logLine, payloadFor, piArgs, PiRun, ProgressReporter, ProgressState, promptFor, runPd } from "../startup.mjs";
 
 function mockChild(onInput = () => {}) {
   const child = new EventEmitter();
@@ -174,7 +174,7 @@ function fixture(t, run = async () => {}) {
   let sessions = 0;
   const assistant = new Assistant({
     stateFile: path.join(directory, "state.json"), allowedUsers: [1], progressDelay: 60000,
-    log: (error) => { throw error; },
+    log: (_step, error) => { throw error; },
     api: async (method, args) => { calls.push({ method, args }); return { message_id: 100 }; },
     pd: async (args) => {
       pds.push(args);
@@ -441,4 +441,15 @@ test("/start shows the help without starting a turn", async (t) => {
   await idle(assistant);
   assert.equal(prompts.length, 0);
   assert.match(calls.find((call) => call.method === "sendMessage").args.text, /^\/ping — 检查状态\n[\s\S]*\/help — 帮助$/);
+});
+
+test("a failure's log line names its step and chat, as pi-domo's telegram plugin", async (t) => {
+  assert.equal(logLine("poll", new Error("Telegram getUpdates: Bad Gateway")), "telegram: poll: Telegram getUpdates: Bad Gateway");
+  assert.equal(logLine("send", new Error("Telegram sendMessage: Forbidden"), "123"), "telegram: send chat 123: Telegram sendMessage: Forbidden");
+  const logged = [];
+  const { assistant } = fixture(t, async () => { throw new Error("pd main exited (1)"); });
+  assistant.log = (step, error, chat) => logged.push(logLine(step, error, chat));
+  assistant.accept([update(1, "work")]);
+  await idle(assistant);
+  assert.deepEqual(logged, ["telegram: run chat 123: pd main exited (1)"]);
 });
