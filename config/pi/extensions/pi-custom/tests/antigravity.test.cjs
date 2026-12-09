@@ -856,7 +856,7 @@ test("missing or stale used observations cannot publish an occupancy pair or ret
     first.connection.chunk("done"); first.connection.finish();
     const answer = await stream.result();
     assert.equal(answer.stopReason, "error", phase);
-    assert.equal(answer.errorMessage, `Antigravity usage unavailable: ${phase === "missing" ? "no ACP usage update" : "stale ACP usage"}`, phase);
+    assert.equal(answer.errorMessage, `Antigravity turn not verified: ${phase === "missing" ? "no ACP usage update" : "stale ACP usage"}`, phase);
     assert.equal(answer.usage.antigravity, undefined);
     assert.equal(ai.isRetryableAssistantError(answer), false);
     assert.equal(ai.isContextOverflow(answer, model.contextWindow), false);
@@ -865,12 +865,12 @@ test("missing or stale used observations cannot publish an occupancy pair or ret
 });
 
 test("unavailable native tool usage stops before delivering a Pi tool", async (t) => {
-  const h = harness(t, undefined, {}, { usageReader: () => ({ beginPrompt() {}, readTool() { throw new Error("Antigravity usage unavailable"); } }) });
+  const h = harness(t, undefined, {}, { usageReader: () => ({ beginPrompt() {}, readTool() { throw new Error("Antigravity turn not verified: tool call not found in native trajectory"); } }) });
   const { stream, connection } = await started(h, [user("tool")]);
-  await assert.rejects(connection.handlers.tool("echo", { value: "side effect" }), /Antigravity usage unavailable/);
+  await assert.rejects(connection.handlers.tool("echo", { value: "side effect" }), /Antigravity turn not verified/);
   const answer = await stream.result();
   assert.equal(answer.stopReason, "error");
-  assert.equal(answer.errorMessage, "Antigravity usage unavailable");
+  assert.equal(answer.errorMessage, "Antigravity turn not verified: tool call not found in native trajectory");
   assert.equal(ai.isRetryableAssistantError(answer), false);
   assert.equal(ai.isContextOverflow(answer, model.contextWindow), false);
   assert.equal(answer.content.some(block => block.type === "toolCall"), false);
@@ -1038,7 +1038,7 @@ test("overflow text without typed native truncation remains aborted", async (t) 
   await assert.rejects(connection.handlers.tool("echo", {}), /prompt is too long/);
   const answer = await stream.result();
   assert.equal(answer.stopReason, "error");
-  assert.equal(answer.errorMessage, "Antigravity usage unavailable");
+  assert.equal(answer.errorMessage, "Antigravity turn not verified: unconfirmed native error");
   assert.equal(ai.isRetryableAssistantError(answer), false);
   assert.equal(ai.isContextOverflow(answer, model.contextWindow), false);
 });

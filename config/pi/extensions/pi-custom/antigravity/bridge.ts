@@ -108,12 +108,12 @@ function checkedPromptBytes(prompt: any[]): number {
   return bytes;
 }
 
-const USAGE_UNAVAILABLE = "Antigravity usage unavailable";
+const NOT_VERIFIED = "Antigravity turn not verified";
 const CONTEXT_UNAVAILABLE = "Antigravity could not verify the conversation context.";
 const CONTEXT_WINDOW_EXCEEDED = "Antigravity context window exceeded.";
 const OVER_BUDGET_AFTER_TOOL = "Antigravity ran out of context after handing off tools. The turn was not retried.";
 const OVER_BUDGET_UNCLOSED = "Antigravity ran out of context and could not close the session cleanly.";
-const MCP_LIMIT_EXCEEDED = "Antigravity usage unavailable: tool call exceeded the 3-minute MCP limit";
+const MCP_LIMIT_EXCEEDED = "Antigravity tool call exceeded the 3-minute MCP limit";
 const TRUNCATED_AFTER_TOOL = "Antigravity context was truncated after tool delivery";
 const TRUNCATED_UNCLOSED = "Antigravity context was truncated and the session could not be closed cleanly";
 const FAILED_AFTER_TOOL = "Antigravity failed after tool delivery; not retried (see native-errors.log)";
@@ -259,7 +259,7 @@ export function createAntigravityBridge(options: {
   function reset(error = new Error("Antigravity session context changed"), rawError = error) {
     clearInterval(contextSampler);
     contextSampler = undefined;
-    if (error.message.startsWith(USAGE_UNAVAILABLE)) {
+    if (error.message.startsWith(NOT_VERIFIED) || error.message === MCP_LIMIT_EXCEEDED) {
       options.onContextFailure?.(error.message);
     }
     const userAborted = !!request.signal?.aborted;
@@ -316,7 +316,7 @@ export function createAntigravityBridge(options: {
     const raw = error instanceof Error ? error : new Error(String(error));
     if (!(error instanceof ContextIntegrityError) || error.integrity.status === "unknown") {
       const surfaced = !toolDelivered && isRecoverableErrorMessage(raw.message, model?.contextWindow ?? 0)
-        ? (options.onContextFailure?.(raw.message), new Error(USAGE_UNAVAILABLE))
+        ? (options.onContextFailure?.(raw.message), new Error(`${NOT_VERIFIED}: unconfirmed native error`))
         : raw;
       reset(surfaced, raw);
       return;
@@ -356,11 +356,11 @@ export function createAntigravityBridge(options: {
     const delta = { ...raw };
     for (const field of ["input", "output", "cacheRead", "cacheWrite"] as const) {
       delta[field] -= reportedUsage[field];
-      if (!Number.isSafeInteger(delta[field]) || delta[field] < 0) throw new Error(`${USAGE_UNAVAILABLE}: native usage decreased`);
+      if (!Number.isSafeInteger(delta[field]) || delta[field] < 0) throw new Error(`${NOT_VERIFIED}: native usage decreased`);
     }
     if (source === "acp_used" && (promptUsage!.ordinal <= publishedOrdinal
       || (publishedGeneration !== undefined && snapshot.generationIndex <= publishedGeneration))) {
-      throw new Error(`${USAGE_UNAVAILABLE}: stale ACP usage`);
+      throw new Error(`${NOT_VERIFIED}: stale ACP usage`);
     }
     const current = options.independent ? delta : snapshot.generationIndex === publishedGeneration
       ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } : snapshot;
@@ -805,7 +805,7 @@ export function createAntigravityBridge(options: {
       return;
     }
     try {
-      if (promptUsage?.used === undefined) throw new Error(`${USAGE_UNAVAILABLE}: no ACP usage update`);
+      if (promptUsage?.used === undefined) throw new Error(`${NOT_VERIFIED}: no ACP usage update`);
       const snapshot = usageReader!.readCompletion(promptUsage.used);
       const usage = response.usage;
       const raw = snapshot.generations.reduce((sum, row) => ({
