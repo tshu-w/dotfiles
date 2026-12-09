@@ -406,7 +406,7 @@ export default function questionnaire(pi: ExtensionAPI) {
 				if (a.wasCustom) {
 					return `${qLabel}: user wrote: ${a.label}`;
 				}
-				return `${qLabel}: user selected: ${a.index}. ${a.label}`;
+				return `${qLabel}: user selected: ${a.index}. ${a.label} (value: ${a.value})`;
 			});
 
 			return {
