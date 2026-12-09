@@ -74,7 +74,7 @@ export function sessionRequest(cwd: string, mcpServer: any, systemPrompt: string
     cwd, mcpServers: mcpServer ? [mcpServer] : [],
     _meta: { antigravity: {
       systemPrompt: { append: [routing(hasTools), systemPrompt].filter(Boolean).join("\n\n") },
-      eagerMcpServers: mcpServer ? ["pi"] : [], enabledTools: [],
+      enabledTools: [],
     } },
   };
 }
@@ -119,6 +119,7 @@ const TRUNCATED_UNCLOSED = "Antigravity context was truncated and the session co
 const FAILED_AFTER_TOOL = "Antigravity failed after tool delivery; not retried (see native-errors.log)";
 const MAX_WAIT_TIMEOUT_SECONDS = 150;
 const MCP_TOOL_LIMIT_MS = 175_000;
+const CONTINUE_PROMPT = "Continue from the tool result above.";
 
 type ContextFailure = Exclude<NativeContextIntegrity, { status: "intact" }>;
 export type ContextDiagnostic = { nativeSessionId: string; generationIndex: number; reason: ContextFailure["reason"]; phase: "tool" | "completion" };
@@ -186,6 +187,7 @@ export function createAntigravityBridge(options: {
   let checkpoint: BridgeState | undefined;
   let checkpointShared = false;
   let interruptedTool: { id: string; error: Error } | undefined;
+  let rebasedTool: string | undefined;
   let selection: string | undefined;
   let connection: Connection | undefined;
   let sessionId: string | undefined;
@@ -443,7 +445,7 @@ export function createAntigravityBridge(options: {
     });
   }
 
-  async function start(target: AssistantMessageEventStream, selected: Model<any>, context: TranscriptContext, settings: SimpleStreamOptions) {
+  async function start(target: AssistantMessageEventStream, selected: Model<any>, context: TranscriptContext, settings: SimpleStreamOptions, resolvedPayload?: unknown) {
     const startedGeneration = generation;
     const startedPrompt = promptUsage, startedStreamRevision = streamRevision;
     const followsTool = prompting && toolDelivered;
@@ -457,7 +459,7 @@ export function createAntigravityBridge(options: {
       tools: settings.toolChoice === "none" ? [] : getCurrentTools(context.messages),
       messages: context.messages.filter((message) => message.role !== "system"),
     };
-    const payload = await settings.onPayload?.(initial, selected) ?? initial;
+    const payload = resolvedPayload ?? await settings.onPayload?.(initial, selected) ?? initial;
     if (followsTool && (startedPrompt !== promptUsage || startedStreamRevision !== streamRevision)) {
       if (interruptedTool && context.messages.some(message => message.role === "toolResult" && message.toolCallId === interruptedTool!.id)) {
         throw interruptedTool.error;
@@ -481,7 +483,12 @@ export function createAntigravityBridge(options: {
     if (startedGeneration !== generation) throw new Error("Pi session context changed before the request started");
     let boundary = messages.length;
     while (boundary > 0 && messages[boundary - 1].role === "user") boundary--;
-    const currentPrompt = promptContent(messages.slice(boundary));
+    // A compaction inside a tool round rebuilds the native session and continues from its tool result.
+    // Retries of the same context keep the rebased continuation until the transcript moves past its tool result.
+    const tail = messages.at(-1);
+    if (tail?.role !== "toolResult" || tail.toolCallId !== rebasedTool) rebasedTool = undefined;
+    const continuing = rebasedTool !== undefined;
+    const currentPrompt = continuing ? [{ type: "text", text: CONTINUE_PROMPT }] : promptContent(messages.slice(boundary));
     const projected = [...messages.slice(0, boundary), ...(currentPrompt.length ? [{ role: "user", content: currentPrompt, timestamp: 0 }] : [])].flatMap(message => {
       if (message.role === "user") {
         const content = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
@@ -598,9 +605,9 @@ export function createAntigravityBridge(options: {
     if (fresh && !restored && (chunks || messages.some(message => message.role !== "user"))) {
       if (!chunks) checkedPromptBytes(currentPrompt);
       const projection = [...messages.slice(0, boundary), ...(chunks?.slice(0, -1).map(content => ({ role: "user" as const, content, timestamp: 0 })) ?? [])];
-      const prepared = projection.length > 0 && boundary < messages.length
+      const prepared = projection.length > 0 && (boundary < messages.length || continuing)
         ? prepareHistory(projection) : undefined;
-      if (boundary === messages.length && messages.at(-1)?.role === "toolResult") {
+      if (!continuing && boundary === messages.length && messages.at(-1)?.role === "toolResult") {
         throw new Error("Antigravity cannot resume from a tool result. Send a new message to continue.");
       }
       if (!prepared) throw new Error("Antigravity cannot import this history. Compact with another model or start a new conversation.");
@@ -673,8 +680,20 @@ export function createAntigravityBridge(options: {
         throw new Error("Antigravity history import requires CLI 1.5.15 or later.");
       }
       const params = sessionRequest(options.cwd(), active.mcpServer, systemPrompt, active.initialized, effective.tools.length > 0);
-      const session = await active.request(resumeId ? "session/resume" : "session/new",
-        resumeId ? { ...params, sessionId: resumeId } : params);
+      let session;
+      try {
+        session = await active.request(resumeId ? "session/resume" : "session/new",
+          resumeId ? { ...params, sessionId: resumeId } : params);
+      } catch (error) {
+        // -32002: the saved native session no longer exists; rebuild it from Pi's history.
+        if (!restored || Number((error as { code?: unknown }).code) !== -32002) throw error;
+        await active.close();
+        if (epoch !== generation) return;
+        connection = undefined;
+        stream = undefined;
+        output = undefined;
+        return start(target, selected, context, settings, payload);
+      }
       if (epoch !== generation) return;
       if (typeof session?.sessionId !== "string" || !session.sessionId || (resumeId && session.sessionId !== resumeId)) throw new Error("Antigravity returned an invalid session ID");
       sessionId = session.sessionId;
@@ -723,7 +742,7 @@ export function createAntigravityBridge(options: {
     }
     let response: any, sent: Promise<any> | undefined;
     try {
-      const prompt = chunks ? [{ type: "text", text: chunks.at(-1)! }] : promptContent(unseen);
+      const prompt = chunks ? [{ type: "text", text: chunks.at(-1)! }] : continuing ? currentPrompt : promptContent(unseen);
       checkedPromptBytes(prompt);
       const capabilities = connection!.initialized.agentCapabilities.promptCapabilities;
       if (prompt.some((block) => block.type === "image") && capabilities?.image !== true) {
@@ -811,7 +830,16 @@ export function createAntigravityBridge(options: {
   }
 
   return {
-    reset,
+    reset() {
+      rebasedTool = undefined;
+      return reset();
+    },
+    rebase() {
+      const stopping = reset();
+      rebasedTool = interruptedTool?.id;
+      interruptedTool = undefined;
+      return stopping;
+    },
     restore(state: BridgeState | undefined) { checkpoint = state; checkpointShared = !!state; },
     settle() {
       interruptedTool = undefined;

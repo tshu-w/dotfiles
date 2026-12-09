@@ -323,7 +323,6 @@ test("imports the whole prefix once after writer stop and sends only the new use
   assert.deepEqual(initial.calls.map(x => x.method), ["session/new", "session/close"]);
   assert.deepEqual(initial.tools, []);
   assert.deepEqual(initial.calls[0].params.mcpServers, []);
-  assert.deepEqual(initial.calls[0].params._meta.antigravity.eagerMcpServers, []);
   await assert.rejects(initial.handlers.tool("echo", { value: "must not execute" }), /history setup cannot execute tools/);
   assert.deepEqual(resumed.tools, [tool]);
   assert.equal(initial.prompts.length, 0);
@@ -680,6 +679,41 @@ test("history write failures roll back and retain the new native session without
   assert.equal(h.connections[0].prompts.length, 0);
   assert.deepEqual(readdirSync(h.root), ["antigravity-cli"]);
   assert.equal(importedRows(h.databases[0]).length, 0);
+});
+
+test("only a missing native session (-32002) on checkpoint resume falls back to importing Pi history", async (t) => {
+  for (const code of [-32002, "-32002", -32603]) {
+    let saved, stale;
+    const h = importFixture(t, { save: state => { saved = state; return true; }, claim: () => true,
+      request(method, params) {
+        if (method === "session/resume" && params.sessionId === stale) throw Object.assign(new Error(`ACP request failed (${code})`), { code });
+      } });
+    const history = [user("hello")];
+    const first = await started(h, history, 0, h.settings);
+    first.connection.chunk("hi"); first.connection.finish();
+    const answer = await first.stream.result();
+    h.bridge.settle();
+    stale = saved.sessionId;
+    h.bridge.reset(); h.bridge.restore(saved);
+    const messages = [...history, answer, user("again")];
+    if (code === -32603) {
+      const failed = await h.stream(messages, h.settings).result();
+      assert.equal(failed.errorMessage, "ACP request failed (-32603)");
+      assert.equal(h.connections.length, 2);
+      assert.equal(h.databases.length, 0);
+      continue;
+    }
+    const next = await started(h, messages, 3, h.settings);
+    assert.equal(h.connections[1].calls[0].params.sessionId, stale);
+    assert.equal(h.connections[1].closed, true);
+    assert.equal(h.connections[2].profile.historyTarget, true);
+    assert.equal(h.databases.length, 1);
+    assert.equal(next.connection.calls[0].method, "session/resume");
+    assert.notEqual(next.connection.sessionId, stale);
+    assert.deepEqual(next.connection.prompts[0].params.prompt, [{ type: "text", text: "again" }]);
+    next.connection.chunk("again"); next.connection.finish();
+    assert.equal((await next.stream.result()).stopReason, "stop");
+  }
 });
 
 test("failed worker resume retains imported resources without fallback or a parent-stop deletion", async (t) => {
@@ -1099,7 +1133,6 @@ test("text and thinking chunks have balanced events and native usage is independ
   assert.equal(session.params.cwd, CUSTOM);
   assert.deepEqual(session.params.mcpServers, [connection.mcpServer]);
   assert.deepEqual(session.params._meta.antigravity.enabledTools, []);
-  assert.deepEqual(session.params._meta.antigravity.eagerMcpServers, ["pi"]);
   assert.match(session.params._meta.antigravity.systemPrompt.append, /Use Pi tools only\./);
   connection.chunk("ignored", "agent_message_chunk", "unrelated-session");
   connection.chunk("pl", "agent_thought_chunk"); connection.chunk("an", "agent_thought_chunk");
@@ -1885,6 +1918,71 @@ test("a steer aborted or refused before handover closes the session without rele
   }
 });
 
+test("compaction inside a tool round rebuilds the native session and continues from the tool result", async (t) => {
+  let saved;
+  const h = importFixture(t, { save: state => { saved = state; return true; }, claim: () => true });
+  const history = [user("use echo")];
+  const first = await started(h, history, 0, h.settings);
+  const pending = first.connection.handlers.tool("echo", { value: "hello" }).catch(error => error);
+  const answer = await first.stream.result();
+  assert.equal(answer.stopReason, "toolUse");
+  const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "done" }], isError: false, timestamp: 0 };
+  await h.bridge.rebase();
+  assert.ok(await pending instanceof Error);
+  assert.equal(first.connection.closed, true);
+  const compacted = [user("Summary of earlier work"), answer, result], original = structuredClone(compacted);
+  const next = await started(h, compacted, 2, h.settings);
+  assert.equal(h.connections[1].profile.historyTarget, true);
+  assert.equal(next.connection.calls[0].method, "session/resume");
+  assert.equal(importedRows(h.databases[0]).length, 3);
+  assert.deepEqual(next.connection.prompts[0].params.prompt, [{ type: "text", text: "Continue from the tool result above." }]);
+  next.connection.chunk("continued"); next.connection.finish();
+  const reply = await next.stream.result();
+  assert.equal(reply.stopReason, "stop");
+  assert.deepEqual(compacted, original);
+  h.bridge.settle();
+  assert.equal(saved.historyLength, compacted.length + 1);
+  const follow = h.stream([...compacted, reply, user("follow up")], h.settings);
+  await until(() => next.connection.prompts.length === 2);
+  assert.equal(h.connections.length, 3);
+  assert.deepEqual(next.connection.prompts[1].params.prompt, [{ type: "text", text: "follow up" }]);
+  next.connection.chunk("done"); next.connection.finish();
+  assert.equal((await follow.result()).stopReason, "stop");
+});
+
+test("a retryable failure keeps the compaction continuation for a retry of the same context", async (t) => {
+  const h = importFixture(t);
+  const history = [user("use echo")];
+  const first = await started(h, history, 0, h.settings);
+  first.connection.handlers.tool("echo", { value: "hello" }).catch(() => {});
+  const answer = await first.stream.result();
+  const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "done" }], isError: false, timestamp: 0 };
+  await h.bridge.rebase();
+  const compacted = [user("Summary of earlier work"), answer, result];
+  const failing = await started(h, compacted, 2, h.settings);
+  failing.connection.prompts[0].reject(new Error("529 overloaded"));
+  assert.equal((await failing.stream.result()).errorMessage, "529 overloaded");
+  const retry = await started(h, compacted, 4, h.settings);
+  assert.equal(h.databases.length, 2);
+  assert.deepEqual(retry.connection.prompts[0].params.prompt, [{ type: "text", text: "Continue from the tool result above." }]);
+  retry.connection.chunk("continued"); retry.connection.finish();
+  assert.equal((await retry.stream.result()).stopReason, "stop");
+});
+
+test("a plain reset inside a tool round still rejects continuing from its tool result", async (t) => {
+  const h = harness(t);
+  const history = [user("use echo")];
+  const first = await started(h, history);
+  const pending = first.connection.handlers.tool("echo", { value: "hello" }).catch(error => error);
+  const answer = await first.stream.result();
+  const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "done" }], isError: false, timestamp: 0 };
+  await h.bridge.reset();
+  assert.ok(await pending instanceof Error);
+  const failed = await h.stream([...history, answer, result]).result();
+  assert.equal(failed.errorMessage, "Antigravity session context changed");
+  assert.equal(h.connections.length, 1);
+});
+
 test("changing thinking during a tool gap rejects rebuilding from its tool result", async (t) => {
   const h = harness(t, undefined, { configOptions: [{ id: "thinking_level", category: "thought_level" }] });
   const history = [user("use echo")];
@@ -2156,7 +2254,7 @@ test("provider registration routes requests to their Pi session and isolates lif
     const bridge = registry.get(id), calls = [], resets = [];
     const state = { handlers, provider, calls, resets, closing: undefined };
     bridge.streamSimple = (...args) => { calls.push(args); return id; };
-    bridge.reset = () => { resets.push(true); return state.closing; };
+    bridge.reset = bridge.rebase = () => { resets.push(true); return state.closing; };
     t.after(() => handlers.get("session_shutdown")());
     return state;
   };
