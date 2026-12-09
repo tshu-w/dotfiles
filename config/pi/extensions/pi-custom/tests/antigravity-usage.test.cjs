@@ -8,7 +8,7 @@ const source=stripTypeScriptTypes(fs.readFileSync(path.join(__dirname,'../antigr
   .replace(/import\s+\{([^}]+)\}\s+from\s+"([^"]+)";/g,'const {$1}=require("$2");').replace(/^export /gm,'');
 const ID='11111111-1111-4111-8111-111111111111';
 const profile='/fixture/antigravity-cli',file=profile+'/conversations/'+ID+'.db';
-const error=/^Antigravity usage unavailable$/;
+const error=/^Antigravity usage unavailable: /;
 const unknown=fn=>assert.throws(fn,e=>error.test(e.message));
 function varint(value){let n=BigInt(value),b=[];do{let v=Number(n&127n);n>>=7n;b.push(v|(n?128:0));}while(n);return Buffer.from(b);}
 function field(tag,value){if(typeof value==='number'||typeof value==='bigint')return Buffer.concat([varint(tag*8),varint(value)]);const b=Buffer.isBuffer(value)?value:Buffer.from(value);return Buffer.concat([varint(tag*8+2),varint(b.length),b]);}
@@ -305,6 +305,15 @@ test('typed nested parameters compare independent of object key order',()=>{
   const f=started();seed(f);f.state.steps=tools({args:{toolSummary:'native',nested:{b:[1,true,null],a:'x'}}});
   assert.equal(f.reader.readTool('fixture',{nested:{a:'x',b:[1,true,null]}},false).generationIndex,0);
   unknown(()=>f.reader.readTool('fixture',{nested:{a:'x',b:['1',true,null]}},false));
+});
+test('agy 1.5.27 call_mcp_tool records bind by server, tool name and arguments',()=>{
+  const wrapped=(ServerName,ToolName)=>({name:'call_mcp_tool',args:{Arguments:{fixtureVersion:1},ServerName,ToolName}});
+  const f=started();seed(f);f.state.steps=tools(wrapped('pi','fixture'));
+  assert.equal(f.reader.readTool('fixture',{fixtureVersion:1},false).generationIndex,0);
+  for(const [server,tool] of [['other','fixture'],['pi','other']]){
+    const g=started();seed(g);g.state.steps=tools(wrapped(server,tool));
+    assert.throws(()=>g.reader.readTool('fixture',{fixtureVersion:1},false),{message:'Antigravity usage unavailable: tool call not found in native trajectory'});
+  }
 });
 test('declared toolSummary is retained and must match',()=>{
   const f=started();seed(f);

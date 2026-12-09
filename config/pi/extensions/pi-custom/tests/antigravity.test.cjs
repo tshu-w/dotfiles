@@ -856,7 +856,7 @@ test("missing or stale used observations cannot publish an occupancy pair or ret
     first.connection.chunk("done"); first.connection.finish();
     const answer = await stream.result();
     assert.equal(answer.stopReason, "error", phase);
-    assert.equal(answer.errorMessage, "Antigravity usage unavailable", phase);
+    assert.equal(answer.errorMessage, `Antigravity usage unavailable: ${phase === "missing" ? "no ACP usage update" : "stale ACP usage"}`, phase);
     assert.equal(answer.usage.antigravity, undefined);
     assert.equal(ai.isRetryableAssistantError(answer), false);
     assert.equal(ai.isContextOverflow(answer, model.contextWindow), false);
@@ -1336,7 +1336,7 @@ test("a prompt at the text budget can continue without counting prior history ag
 test("completed history resumes with fresh MCP and explicit model/thinking selection", async (t) => {
   let saved;
   const h = harness(t, undefined, { configOptions: [
-    { id: "model", category: "model" }, { id: "thinking_level", category: "thought_level" },
+    { id: "model", category: "model" }, { id: "thinking_level", category: "thought_level", options: [{ value: "low" }, { value: "high" }] },
   ] }, { save: state => { saved = structuredClone(state); }, claim: () => { saved = undefined; return true; } });
   const history = [user("x".repeat(185_000))];
   const first = await started(h, history, 0, { reasoning: "low" });
@@ -1983,8 +1983,15 @@ test("a plain reset inside a tool round still rejects continuing from its tool r
   assert.equal(h.connections.length, 1);
 });
 
+test("unadvertised thinking level fails before it is sent to agy", { timeout: 3000 }, async (t) => {
+  const h = harness(t, undefined, { configOptions: [{ id: "thinking_level", category: "thought_level", options: [{ value: "low" }, { value: "high" }] }] });
+  const answer = await h.stream([user("hello")], { reasoning: "minimal" }).result();
+  assert.equal(answer.errorMessage, 'Antigravity does not support thinking level "minimal"');
+  assert.equal(h.connections[0].calls.some(call => call.params?.configId === "thinking_level"), false);
+});
+
 test("changing thinking during a tool gap rejects rebuilding from its tool result", async (t) => {
-  const h = harness(t, undefined, { configOptions: [{ id: "thinking_level", category: "thought_level" }] });
+  const h = harness(t, undefined, { configOptions: [{ id: "thinking_level", category: "thought_level", options: [{ value: "low" }, { value: "high" }] }] });
   const history = [user("use echo")];
   const first = await started(h, history, 0, { reasoning: "low" });
   const pending = first.connection.handlers.tool("echo", { value: "hello" }).catch(error => error);
@@ -2319,7 +2326,7 @@ test("reset waits for a late startup process even if closing it fails", async (t
 test("changing thinking resumes the native session only after the old process stops", async (t) => {
   const stopped = deferred(), history = [user("hello")];
   t.after(() => stopped.resolve());
-  const h = harness(t, undefined, { configOptions: [{ id: "thinking_level", category: "thought_level" }] }, { stopped: () => stopped.promise });
+  const h = harness(t, undefined, { configOptions: [{ id: "thinking_level", category: "thought_level", options: [{ value: "low" }, { value: "high" }] }] }, { stopped: () => stopped.promise });
   const first = await started(h, history, 0, { reasoning: "low" });
   first.connection.chunk("hi"); first.connection.finish();
   const answer = await first.stream.result();

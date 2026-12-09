@@ -15,7 +15,12 @@ export type NativeUsageSnapshot = Omit<NativeGenerationUsage, "index"> & {
 };
 type Field = { wire: number; value: bigint | Buffer };
 type Fields = Map<number, Field[]>;
-function unavailable(): never { throw new Error("Antigravity usage unavailable"); }
+const UNAVAILABLE = "Antigravity usage unavailable";
+function unavailable(reason = "malformed native record"): never { throw new Error(`${UNAVAILABLE}: ${reason}`); }
+function rethrow(error: unknown, reason: string): never {
+  if (error instanceof Error && error.message.startsWith(UNAVAILABLE)) throw error;
+  return unavailable(reason);
+}
 function parse(bytes: Uint8Array): Fields {
   if (!(bytes instanceof Uint8Array)) unavailable();
   const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), fields: Fields = new Map();
@@ -142,18 +147,18 @@ export function createNativeUsageReader(profile: string, sessionId: string) {
   let missingGeneration: number | undefined;
   const file = join(profile, "conversations", sessionId + ".db");
   const check = () => {
-    if (!isAbsolute(profile) || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(sessionId)) unavailable();
+    if (!isAbsolute(profile) || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(sessionId)) unavailable("unsafe conversation file");
     for (const directory of [profile, join(profile, "conversations")]) {
       const stat = lstatSync(directory);
-      if (!stat.isDirectory() || stat.uid !== process.getuid?.() || realpathSync(directory) !== directory) unavailable();
+      if (!stat.isDirectory() || stat.uid !== process.getuid?.() || realpathSync(directory) !== directory) unavailable("unsafe conversation file");
     }
     const ordinary = (path: string) => {
       const stat = lstatSync(path);
-      if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid?.() || realpathSync(path) !== path) unavailable();
+      if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid?.() || realpathSync(path) !== path) unavailable("unsafe conversation file");
       return stat;
     };
     const stat = ordinary(file);
-    if (identity && (stat.dev !== identity.dev || stat.ino !== identity.ino)) unavailable();
+    if (identity && (stat.dev !== identity.dev || stat.ino !== identity.ino)) unavailable("conversation file was replaced");
     identity ??= { dev: stat.dev, ino: stat.ino };
     // Live SQLite may legitimately create, replace or remove its sidecars.
     // Validate every observed sidecar, without pinning their existence/inodes.
@@ -169,16 +174,16 @@ export function createNativeUsageReader(profile: string, sessionId: string) {
       db.exec("PRAGMA busy_timeout=0"); db.exec("BEGIN");
       const rows = db.prepare("SELECT cascade_id FROM trajectory_meta").all();
       check();
-      if (rows.length !== 1 || rows[0].cascade_id !== sessionId) unavailable();
+      if (rows.length !== 1 || rows[0].cascade_id !== sessionId) unavailable("conversation ID mismatch");
       const result = read(db); check(); return result;
-    } catch { return unavailable(); }
+    } catch (error) { return rethrow(error, "cannot read conversation database"); }
     finally {
       try { if (db?.isTransaction) db.exec("ROLLBACK"); }
-      catch { unavailable(); }
-      finally { try { db?.close(); } catch { unavailable(); } }
+      catch { unavailable("cannot close conversation database"); }
+      finally { try { db?.close(); } catch { unavailable("cannot close conversation database"); } }
     }
   };
-  try { check(); } catch { unavailable(); }
+  try { check(); } catch (error) { rethrow(error, "cannot read conversation file"); }
 
   function readGeneration(index: number, data: Uint8Array, witness?: string) {
     const fields = parse(data), usage = child(child(fields, 1), 4);
@@ -188,10 +193,10 @@ export function createNativeUsageReader(profile: string, sessionId: string) {
   }
 
   function fresh(db: DatabaseSync, withSteps: boolean) {
-    if (!baseline) unavailable();
+    if (!baseline) unavailable("prompt baseline missing");
     const generationRows = db.prepare("SELECT idx FROM gen_metadata WHERE idx>? ORDER BY idx").all(baseline.generation);
     const stepRows = withSteps ? db.prepare("SELECT idx FROM steps WHERE idx>? ORDER BY idx").all(baseline.step) : [];
-    if (!generationRows.length) unavailable();
+    if (!generationRows.length) unavailable("no new generation");
     for (const [rows, lower] of [[generationRows, baseline.generation], [stepRows, baseline.step]] as const) {
       let previous = lower;
       for (const row of rows) {
@@ -276,12 +281,14 @@ export function createNativeUsageReader(profile: string, sessionId: string) {
     readTool(name: string, args: unknown, declaresToolSummary: boolean): NativeUsageSnapshot {
       const result = transaction(db => {
         if (typeof name !== "string" || !name || !args || typeof args !== "object" || Array.isArray(args)
-          || (!declaresToolSummary && Object.hasOwn(args, "toolSummary"))) unavailable();
+          || (!declaresToolSummary && Object.hasOwn(args, "toolSummary"))) unavailable("invalid Pi tool call");
         const expected = canonical(args), { generations, steps } = fresh(db, true);
         const matches = (item: ReturnType<typeof call>) => {
-          const values = { ...item.args };
+          // agy 1.5.27+ records Pi MCP calls as call_mcp_tool with the server and tool in its arguments.
+          const wrapped = item.name === "call_mcp_tool" && item.args.ServerName === "pi";
+          const values = { ...(wrapped ? item.args.Arguments as Record<string, unknown> : item.args) };
           if (!declaresToolSummary) delete values.toolSummary;
-          return item.name === "mcp_pi_" + name && canonical(values) === expected;
+          return (wrapped ? item.args.ToolName === name : item.name === "mcp_pi_" + name) && canonical(values) === expected;
         };
         const planners = steps.filter(step => step.type === 15).flatMap(step => {
           if (counter(step.payload, 1) !== 15 || step.metadata.has(29)) unavailable();
@@ -296,19 +303,19 @@ export function createNativeUsageReader(profile: string, sessionId: string) {
           return { step: step.index, call: call(child(step.metadata, 4)) };
         });
         for (const calls of [planners, generic]) {
-          if (new Set(calls.map(item => item.call.id.toString("hex"))).size !== calls.length) unavailable();
+          if (new Set(calls.map(item => item.call.id.toString("hex"))).size !== calls.length) unavailable("duplicate native tool call");
         }
         const pairs = planners.filter(item => matches(item.call)).flatMap(planner => generic.filter(tool => matches(tool.call) && planner.step < tool.step
           && planner.call.id.equals(tool.call.id) && planner.call.name === tool.call.name
           && canonical(planner.call.args) === canonical(tool.call.args)).map(tool => ({
           planner: planner.step, generic: tool.step, key: planner.call.id.toString("hex"),
         }))).filter(pair => !consumedCalls.has(pair.key));
-        if (!pairs.length) unavailable();
+        if (!pairs.length) unavailable("tool call not found in native trajectory");
         const latest = generations.at(-1);
-        if (!latest || total(latest.usage) <= 0) unavailable();
+        if (!latest || total(latest.usage) <= 0) unavailable("latest generation has no usage");
         for (const pair of pairs) {
           const candidates = generations.filter(row => row.steps.includes(pair.planner) && row.steps.includes(pair.generic));
-          if (candidates.length !== 1 || candidates[0] !== latest) unavailable();
+          if (candidates.length !== 1 || candidates[0] !== latest) unavailable("tool call is not in the latest generation");
         }
         return { key: pairs[0].key, ...snapshot(generations, latest.usage) };
       });
@@ -317,9 +324,9 @@ export function createNativeUsageReader(profile: string, sessionId: string) {
     },
     readCompletion(used: number): NativeUsageSnapshot {
       return remember(transaction(db => {
-        if (!Number.isSafeInteger(used) || used < 0) unavailable();
+        if (!Number.isSafeInteger(used) || used < 0) unavailable("invalid ACP usage");
         const { generations } = fresh(db, false), candidates = generations.filter(row => total(row.usage) === used);
-        if (candidates.length !== 1 || candidates[0] !== generations.at(-1)) unavailable();
+        if (candidates.length !== 1 || candidates[0] !== generations.at(-1)) unavailable("no generation matches ACP usage");
         return snapshot(generations, candidates[0].usage);
       }));
     },

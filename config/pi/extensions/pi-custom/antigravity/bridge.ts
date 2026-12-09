@@ -259,7 +259,7 @@ export function createAntigravityBridge(options: {
   function reset(error = new Error("Antigravity session context changed"), rawError = error) {
     clearInterval(contextSampler);
     contextSampler = undefined;
-    if (error.message === USAGE_UNAVAILABLE || error.message === MCP_LIMIT_EXCEEDED) {
+    if (error.message.startsWith(USAGE_UNAVAILABLE)) {
       options.onContextFailure?.(error.message);
     }
     const userAborted = !!request.signal?.aborted;
@@ -356,11 +356,11 @@ export function createAntigravityBridge(options: {
     const delta = { ...raw };
     for (const field of ["input", "output", "cacheRead", "cacheWrite"] as const) {
       delta[field] -= reportedUsage[field];
-      if (!Number.isSafeInteger(delta[field]) || delta[field] < 0) throw new Error(USAGE_UNAVAILABLE);
+      if (!Number.isSafeInteger(delta[field]) || delta[field] < 0) throw new Error(`${USAGE_UNAVAILABLE}: native usage decreased`);
     }
     if (source === "acp_used" && (promptUsage!.ordinal <= publishedOrdinal
       || (publishedGeneration !== undefined && snapshot.generationIndex <= publishedGeneration))) {
-      throw new Error(USAGE_UNAVAILABLE);
+      throw new Error(`${USAGE_UNAVAILABLE}: stale ACP usage`);
     }
     const current = options.independent ? delta : snapshot.generationIndex === publishedGeneration
       ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } : snapshot;
@@ -704,6 +704,9 @@ export function createAntigravityBridge(options: {
       if (settings.reasoning) {
         const selector = (selectedModel.configOptions ?? session.configOptions)?.find((option: any) => option.category === "thought_level" || option.id === "thinking_level");
         if (!selector) throw new Error("Antigravity does not advertise a thinking-level selector for this model");
+        if (!selector.options?.some((option: any) => option.value === settings.reasoning)) {
+          throw new Error(`Antigravity does not support thinking level "${settings.reasoning}"`);
+        }
         await active.request("session/set_config_option", { sessionId, configId: selector.id, value: settings.reasoning });
       }
       configuration = config;
@@ -802,7 +805,7 @@ export function createAntigravityBridge(options: {
       return;
     }
     try {
-      if (promptUsage?.used === undefined) throw new Error(USAGE_UNAVAILABLE);
+      if (promptUsage?.used === undefined) throw new Error(`${USAGE_UNAVAILABLE}: no ACP usage update`);
       const snapshot = usageReader!.readCompletion(promptUsage.used);
       const usage = response.usage;
       const raw = snapshot.generations.reduce((sum, row) => ({
