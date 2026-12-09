@@ -3,6 +3,7 @@ import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } from "
 import { Text } from "@earendil-works/pi-tui";
 import { setImmediate } from "node:timers/promises";
 import { mkdtemp, writeFile } from "node:fs/promises";
+import { BlockList, isIP } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Type } from "typebox";
@@ -12,6 +13,7 @@ const EXA_SEARCH_URL = "https://api.exa.ai/search";
 const EXA_CONTENTS_URL = "https://api.exa.ai/contents";
 const JINA_READER_BASE = "https://r.jina.ai/";
 const JINA_SEARCH_URL = "https://s.jina.ai/";
+const PARALLEL_SEARCH_URL = "https://api.parallel.ai/v1/search";
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_NUM_RESULTS = 5;
 const MAX_NUM_RESULTS = 10;
@@ -59,6 +61,7 @@ function getKey(envVar: string): string | null {
 
 const getExaKey = () => getKey("EXA_API_KEY");
 const getJinaKey = () => getKey("JINA_API_KEY");
+const getParallelKey = () => getKey("PARALLEL_API_KEY");
 const getTavilyKey = () => getKey("TAVILY_API_KEY");
 
 function requestSignal(signal?: AbortSignal): AbortSignal {
@@ -105,6 +108,23 @@ function readJsonArrayField(data: unknown, field: string): unknown[] {
 	return value;
 }
 
+// Addresses of this machine or its network, which the fetch services cannot reach.
+const PRIVATE_ADDRESSES = new BlockList();
+for (const [network, prefix] of [["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.168.0.0", 16]] as const) {
+	PRIVATE_ADDRESSES.addSubnet(network, prefix, "ipv4");
+}
+for (const [network, prefix] of [["::", 96], ["fc00::", 7], ["fe80::", 10]] as const) {
+	PRIVATE_ADDRESSES.addSubnet(network, prefix, "ipv6");
+}
+
+// By the URL's host alone: a name that resolves to a private address is left to the services.
+function isLocalHost(hostname: string): boolean {
+	const host = hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+	const family = isIP(host);
+	if (family) return PRIVATE_ADDRESSES.check(host, family === 4 ? "ipv4" : "ipv6");
+	return !host.includes(".") || /(?:^|\.)(?:localhost|local|internal|lan|home\.arpa)$/.test(host);
+}
+
 function normalizeUrl(input: string): string {
 	const trimmed = input.trim();
 	const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
@@ -116,6 +136,9 @@ function normalizeUrl(input: string): string {
 	}
 	if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
 		throw new Error("Only http and https URLs are supported");
+	}
+	if (isLocalHost(parsed.hostname)) {
+		throw new Error("The fetch services cannot reach local or private addresses");
 	}
 	return parsed.toString();
 }
@@ -209,6 +232,38 @@ async function exaSearchDirect(
 	return results;
 }
 
+async function parallelSearch(
+	parallelKey: string,
+	query: string,
+	numResults: number,
+	signal?: AbortSignal,
+): Promise<SearchResult[]> {
+	const res = await fetch(PARALLEL_SEARCH_URL, {
+		method: "POST",
+		headers: { "x-api-key": parallelKey, "Content-Type": "application/json" },
+		body: JSON.stringify({ search_queries: [query], mode: "fast", advanced_settings: { max_results: numResults } }),
+		// A redirect elsewhere would keep x-api-key, which fetch drops only as Authorization.
+		redirect: "error",
+		signal: requestSignal(signal),
+	});
+
+	if (!res.ok) throw new Error(`HTTP ${res.status}: ${sliceChars(await readBodyLimited(res, MAX_RESPONSE_BYTES), 200)}`);
+
+	const rawResults = readJsonArrayField(await readJsonLimited(res), "results");
+
+	const results: SearchResult[] = [];
+
+	for (const r of rawResults.slice(0, numResults)) {
+		if (!isRecord(r)) continue;
+		const url = asString(r.url);
+		if (!url) continue;
+		const excerpts = Array.isArray(r.excerpts) ? r.excerpts.filter((e): e is string => typeof e === "string") : [];
+		results.push({ title: sourceTitle(asString(r.title), url), url, snippet: sliceChars(excerpts.join(" … "), 500) });
+	}
+
+	return results;
+}
+
 async function jinaSearch(
 	jinaKey: string,
 	query: string,
@@ -242,7 +297,7 @@ async function jinaSearch(
 }
 
 async function tavilySearch(
-	tavilyKey: string,
+	tavilyKey: string | null,
 	query: string,
 	numResults: number,
 	signal?: AbortSignal,
@@ -257,7 +312,8 @@ async function tavilySearch(
 		method: "POST",
 		headers: {
 			"Content-Type": "application/json",
-			"Authorization": `Bearer ${tavilyKey}`,
+			// Without a key, Tavily's keyless access: the same results, at limits of its own.
+			...(tavilyKey ? { "Authorization": `Bearer ${tavilyKey}` } : { "X-Tavily-Access-Mode": "keyless" }),
 		},
 		body: JSON.stringify(body),
 		signal: requestSignal(signal),
@@ -299,15 +355,15 @@ async function searchWithFallback(
 		}
 	}
 
-	const tavilyKey = getTavilyKey();
-	if (tavilyKey) {
+	const parallelKey = getParallelKey();
+	if (parallelKey) {
 		try {
-			const results = await tavilySearch(tavilyKey, query, numResults, signal);
+			const results = await parallelSearch(parallelKey, query, numResults, signal);
 			if (results.length > 0) return results;
 			hadEmptyResult = true;
 		} catch (err) {
 			if (signal?.aborted) throw err;
-			errors.push(`- Tavily: ${formatProviderError(err)}`);
+			errors.push(`- Parallel: ${formatProviderError(err)}`);
 		}
 	}
 
@@ -323,8 +379,18 @@ async function searchWithFallback(
 		}
 	}
 
+	// Tavily answers without a key too, so it is always the last one asked.
+	try {
+		const results = await tavilySearch(getTavilyKey(), query, numResults, signal);
+		if (results.length > 0) return results;
+		hadEmptyResult = true;
+	} catch (err) {
+		if (signal?.aborted) throw err;
+		errors.push(`- Tavily: ${formatProviderError(err)}`);
+	}
+
 	if (hadEmptyResult) return [];
-	throw new Error(`\n${errors.length > 0 ? errors.join("\n") : "- No search providers configured. Set EXA_API_KEY, TAVILY_API_KEY, or JINA_API_KEY."}`);
+	throw new Error(`\n${errors.join("\n")}`);
 }
 
 async function fetchUrl(inputUrl: string, signal?: AbortSignal): Promise<FetchResult> {

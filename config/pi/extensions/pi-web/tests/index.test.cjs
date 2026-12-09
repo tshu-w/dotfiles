@@ -8,7 +8,7 @@ const PI_PREFIX = dirname(dirname(realpathSync(execFileSync("which", ["pi"], { e
 const PI_PACKAGE = join(PI_PREFIX, "libexec/lib/node_modules/@earendil-works/pi-coding-agent");
 const { createJiti } = require(join(PI_PACKAGE, "node_modules/jiti/lib/jiti.cjs"));
 
-const KEYS = ["EXA_API_KEY", "TAVILY_API_KEY", "JINA_API_KEY"];
+const KEYS = ["EXA_API_KEY", "PARALLEL_API_KEY", "JINA_API_KEY", "TAVILY_API_KEY"];
 const savedKeys = Object.fromEntries(KEYS.map((key) => [key, process.env[key]]));
 const originalFetch = global.fetch;
 let extension;
@@ -30,6 +30,8 @@ before(async () => {
 });
 beforeEach(() => {
 	for (const key of KEYS) delete process.env[key];
+	// Nothing leaves the machine: a test answers each request itself.
+	global.fetch = async (url) => { throw new Error(`unexpected fetch of ${url}`); };
 });
 afterEach(() => {
 	global.fetch = originalFetch;
@@ -74,6 +76,7 @@ test("search returns sources from each provider", async () => {
 	const { search } = load();
 	for (const [key, body, expected] of [
 		["EXA_API_KEY", { results: [{ title: "Exa", url: "https://a.example", highlights: ["one", "two"] }] }, "- Exa — https://a.example\n  Snippet: one … two"],
+		["PARALLEL_API_KEY", { results: [{ title: null, url: "https://p.example/x", excerpts: ["one\nline", 2, "two"] }] }, "- p.example — https://p.example/x\n  Snippet: one line … two"],
 		["TAVILY_API_KEY", { results: [{ title: "Tav\u001bily", url: "https://b.example", content: "first\u001b\nsecond\u0007" }] }, "- Tavily — https://b.example\n  Snippet: first second"],
 		["JINA_API_KEY", { data: [{ title: "Jina", url: "https://c.example", description: "found" }] }, "- Jina — https://c.example\n  Snippet: found"],
 	]) {
@@ -94,11 +97,12 @@ test("search falls back past failing and empty providers", async () => {
 		const host = new URL(url).hostname;
 		hosts.push(host);
 		if (host === "api.exa.ai") return new Response("down", { status: 503 });
-		if (host === "api.tavily.com") return json({ results: [] });
-		return json({ data: [{ title: "Fallback", url: "https://fallback.example", description: "found" }] });
+		if (host === "api.parallel.ai") return json({ results: [] });
+		if (host === "s.jina.ai") return new Response("down", { status: 500 });
+		return json({ results: [{ title: "Fallback", url: "https://fallback.example", content: "found" }] });
 	};
 	assert.match(textOf(await search({ query: "q" })), /^- Fallback — /);
-	assert.deepEqual(hosts, ["api.exa.ai", "api.tavily.com", "s.jina.ai"]);
+	assert.deepEqual(hosts, ["api.exa.ai", "api.parallel.ai", "s.jina.ai", "api.tavily.com"]);
 
 	global.fetch = async () => json({ results: [], data: [] });
 	const empty = await search({ query: "q" });
@@ -106,9 +110,36 @@ test("search falls back past failing and empty providers", async () => {
 	assert.deepEqual(empty.details, { count: 0 });
 });
 
-test("search reports provider failures, missing keys and cancellation", async () => {
+test("search sends Parallel its request, and Tavily its key or the keyless header", async () => {
 	const { search } = load();
-	assert.match(await failure(search({ query: "q" })), /No search providers configured\. Set EXA_API_KEY, TAVILY_API_KEY, or JINA_API_KEY\./);
+	const requests = [];
+	global.fetch = async (url, init) => {
+		requests.push({ url: String(url), headers: init.headers, body: JSON.parse(init.body), redirect: init.redirect });
+		return json({ results: [] });
+	};
+	assert.equal(textOf(await search({ query: " q ", numResults: 3 })), "No results found.");
+	process.env.PARALLEL_API_KEY = "parallel-key";
+	process.env.TAVILY_API_KEY = "tavily-key";
+	await search({ query: "q" });
+	assert.deepEqual(requests.map(({ url, headers }) => [url, headers]), [
+		["https://api.tavily.com/search", { "Content-Type": "application/json", "X-Tavily-Access-Mode": "keyless" }],
+		["https://api.parallel.ai/v1/search", { "x-api-key": "parallel-key", "Content-Type": "application/json" }],
+		["https://api.tavily.com/search", { "Content-Type": "application/json", "Authorization": "Bearer tavily-key" }],
+	]);
+	assert.deepEqual(requests[0].body, { query: "q", max_results: 3, include_answer: false, search_depth: "basic" });
+	assert.deepEqual(requests[1].body, { search_queries: ["q"], mode: "fast", advanced_settings: { max_results: 5 } });
+	assert.equal(requests[1].redirect, "error");
+});
+
+test("search reports provider failures, keyless limits and cancellation", async () => {
+	const { search } = load();
+	global.fetch = async () => new Response("Keyless limit reached.\nSign up for a free API key to continue.", { status: 429 });
+	assert.equal(await failure(search({ query: "q" })), "Web search failed:\n- Tavily: HTTP 429: Keyless limit reached. Sign up for a free API key to continue.");
+
+	for (const key of KEYS) process.env[key] = "key";
+	global.fetch = async (url) => new Response(`${new URL(url).hostname} down`, { status: 503 });
+	assert.equal(await failure(search({ query: "q" })), "Web search failed:\n- Exa: HTTP 503: api.exa.ai down\n- Parallel: HTTP 503: api.parallel.ai down\n- Jina: HTTP 503: s.jina.ai down\n- Tavily: HTTP 503: api.tavily.com down");
+	for (const key of KEYS) delete process.env[key];
 
 	process.env.TAVILY_API_KEY = "key";
 	global.fetch = async () => new Response("provider\u001b\n  unavailable", { status: 503 });
@@ -343,6 +374,15 @@ test("fetch rejects unsupported input and reports provider failures", async () =
 
 	global.fetch = async () => new Response("down", { status: 503 });
 	assert.equal(await failure(fetch({ url: "https://example.com" })), "Web fetch failed:\n- Jina: HTTP 503");
+
+	const asked = [];
+	global.fetch = async (url) => { asked.push(String(url)); return new Response("down", { status: 503 }); };
+	for (const url of ["localhost:3000", "http://LOCALHOST./x", "http://app.localhost", "http://127.0.0.1:8080", "http://2130706433/", "http://0.0.0.0", "http://[::1]/", "http://[::]/", "http://[::ffff:127.0.0.1]/", "http://[fd00::1]/", "http://[fe80::1]/", "http://10.1.2.3", "http://100.100.1.1", "http://169.254.169.254/latest", "http://172.31.0.1", "http://192.168.1.1", "http://printer.local", "http://db.internal", "http://nas.lan", "http://router.home.arpa", "http://home.arpa", "http://printer.local./", "http://[::127.0.0.1]/", "http://intranet/wiki"]) {
+		assert.equal(await failure(fetch({ url })), "Web fetch failed: The fetch services cannot reach local or private addresses", url);
+	}
+	assert.deepEqual(asked, []);
+	for (const url of ["http://172.32.0.1", "http://100.128.0.1", "http://[2001:db8::1]/", "http://local.example"]) await failure(fetch({ url }));
+	assert.equal(asked.length, 4);
 
 	let cancelled = false;
 	global.fetch = async () => new Response(new ReadableStream({
