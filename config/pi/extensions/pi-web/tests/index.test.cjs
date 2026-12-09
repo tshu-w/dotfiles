@@ -153,6 +153,22 @@ test("search reports provider failures, keyless limits and cancellation", async 
 	assert.equal(await failure(search({ query: "q" }, aborted.signal)), "Search cancelled.");
 });
 
+test("requests with x-api-key refuse redirects; those with Authorization, which fetch drops across origins, follow them", async () => {
+	const { search, fetch } = load();
+	for (const key of KEYS) process.env[key] = "key";
+	const redirects = [];
+	global.fetch = async (url, init) => {
+		redirects.push([new URL(url).hostname, init.redirect]);
+		return new Response("down", { status: 503 });
+	};
+	await failure(search({ query: "q" }));
+	await failure(fetch({ url: "https://example.com" }));
+	assert.deepEqual(redirects, [
+		["api.exa.ai", "error"], ["api.parallel.ai", "error"], ["s.jina.ai", undefined], ["api.tavily.com", undefined],
+		["api.exa.ai", "error"], ["r.jina.ai", undefined],
+	]);
+});
+
 test("fetch returns readable content from Exa and falls back to Jina", async () => {
 	const { fetch } = load();
 	process.env.EXA_API_KEY = "key";

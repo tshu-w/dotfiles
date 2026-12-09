@@ -207,6 +207,8 @@ async function exaSearchDirect(
 		headers: { "x-api-key": exaKey, "Content-Type": "application/json" },
 		body: JSON.stringify(body),
 		signal: requestSignal(signal),
+		// A redirect elsewhere would keep x-api-key, which fetch drops only as Authorization.
+		redirect: "error",
 	});
 
 	if (!res.ok) {
@@ -432,6 +434,8 @@ async function exaGetContents(url: string, exaKey: string, signal?: AbortSignal)
 		headers: { "x-api-key": exaKey, "Content-Type": "application/json" },
 		body: JSON.stringify({ urls: [url], text: true }),
 		signal: requestSignal(signal),
+		// A redirect elsewhere would keep x-api-key, which fetch drops only as Authorization.
+		redirect: "error",
 	});
 	if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
