@@ -250,9 +250,12 @@ export async function createAcpConnection(cwd: string, callbacks: AcpCallbacks, 
             const activePrompt = typeof params?.sessionId === "string" && [...pending.values()].some(
               (entry) => entry.method === "session/prompt" && entry.sessionId === params.sessionId,
             );
-            // agy supplies the canonical name alongside the ACP display title.
+            const rawInput = params?.toolCall?.rawInput;
+            // agy supplies the canonical name alongside the ACP display title;
+            // agy 1.5.27+ sends call_mcp_tool with the server and tool in rawInput.
             // Pi's tool pipeline still owns execution, guards and user approval.
-            const ownedTool = typeof name === "string" && name.startsWith("mcp_pi_") && byName.has(name.slice("mcp_pi_".length));
+            const ownedTool = typeof name === "string" && name.startsWith("mcp_pi_") && byName.has(name.slice("mcp_pi_".length))
+              || name === "call_mcp_tool" && rawInput?.ServerName === "pi" && typeof rawInput.ToolName === "string" && byName.has(rawInput.ToolName);
             const allow = activePrompt && ownedTool && params.options?.find((option: any) => option.kind === "allow_once" && typeof option.optionId === "string");
             send({ jsonrpc: "2.0", id: message.id, result: { outcome: allow
               ? { outcome: "selected", optionId: allow.optionId } : { outcome: "cancelled" } } });

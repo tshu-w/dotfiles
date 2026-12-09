@@ -2587,7 +2587,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
   if (!m.method) {
     if (String(m.id).startsWith('permission-')) {
       permissionReplies.push(m.result.outcome);
-      if (permissionReplies.length === 6) send({id:permissionPrompt,result:permissionReplies});
+      if (permissionReplies.length === 10) send({id:permissionPrompt,result:permissionReplies});
     } else send({method:'session/update',params:{reply:m}});
     return;
   }
@@ -2612,6 +2612,10 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       {name:'mcp_pi-bridge_pi_echo'},
       {name:'mcp_pi_echo',sessionId:'unrelated'},
       {title:'Run mcp_pi_echo'},
+      {name:'call_mcp_tool',rawInput:{ServerName:'pi',ToolName:'echo'}},
+      {name:'call_mcp_tool',rawInput:{ServerName:'other',ToolName:'echo'}},
+      {name:'call_mcp_tool',rawInput:{ServerName:'pi',ToolName:'missing'}},
+      {name:'call_mcp_tool',rawInput:{ServerName:'pi',ToolName:'echo'},sessionId:'unrelated'},
     ];
     cases.forEach(({sessionId = m.params.sessionId, ...toolCall}, i) => send({id:'permission-'+i,method:'session/request_permission',params:{sessionId,toolCall,options:[{optionId:'always',kind:'allow_always'},{optionId:'once',kind:'allow_once'},{optionId:'no',kind:'reject_once'}]}}));
   } else if (m.method === 'session/cancel') {
@@ -2756,6 +2760,8 @@ test("only registered Pi MCP tools in the active prompt receive one-time permiss
   assert.deepEqual(outcomes, [
     { outcome: "selected", optionId: "once" },
     ...Array.from({ length: 5 }, () => ({ outcome: "cancelled" })),
+    { outcome: "selected", optionId: "once" },
+    ...Array.from({ length: 3 }, () => ({ outcome: "cancelled" })),
   ]);
 });
 
