@@ -38,11 +38,14 @@ export function payloadFor(message) {
 const attributes = (fields) => Object.entries(fields).map(([key, value]) =>
   ` ${key}="${String(value).replace(/[&"<\n]/g, (char) => ({ "&": "&amp;", '"': "&quot;", "<": "&lt;", "\n": "&#10;" })[char])}"`).join("");
 
+// The `<` of Milo's own tags in a text, opening or closing, as `&lt;`, so that no text forges a message or its parts.
+export const escapeTags = (text) => text.replace(/<(?=\/?(?:telegram-message|reply-to|sender|attachment)(?![\w-]))/gi, "&lt;");
+
 // The message as the model reads it: sender, text, attachments, then the quoted message.
 function elementFor(name, { sender, text, attachments = [], reply_to, ...fields }) {
   const lines = [`<${name}${attributes(fields)}>`];
   if (sender) lines.push(`<sender${attributes(sender)}/>`);
-  if (text !== undefined) lines.push(text.replace(/\n+$/, ""));
+  if (text !== undefined) lines.push(escapeTags(text.replace(/\n+$/, "")));
   lines.push(...attachments.map((attachment) => `<attachment${attributes(attachment)}/>`));
   if (reply_to) lines.push(elementFor("reply-to", reply_to));
   lines.push(`</${name}>`);
