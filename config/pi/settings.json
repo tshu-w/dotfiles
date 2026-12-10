@@ -80,9 +80,10 @@
     "openai/gpt-6.2-sol",
     "claude-code/claude-fable-5-2",
     "claude-code/claude-opus-5-5",
-    "antigravity/gemini-4-neon",
-    "antigravity/gemini-4-carbon",
-    "antigravity/gemini-4-hydrogen"
+    "google-ai-ultra/gemini-4-neon",
+    "google-ai-ultra/gemini-4-carbon",
+    "google-ai-ultra/gemini-4-hydrogen",
+    "antigravity/gemini-4-neon"
   ],
   "defaultProjectTrust": "always",
   "tuiMode": "fullscreen",
