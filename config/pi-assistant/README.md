@@ -35,3 +35,12 @@ with the next scoped model (`enabledModels` or `--models`), then restores the mo
 ## Tests
 
 `node --test`
+
+Each test file imports `tests/setup.mjs` first. It drops credential variables (provider keys, `*_API_KEY`, `*_TOKEN`,
+`*_SECRET`, `TELEGRAM_*`, …) and fails a test that would pass their values on; gives the tests a temporary home and XDG
+directories and a `PATH` without the user's home; and loads two gates, here and through `NODE_OPTIONS` in every Node
+process the tests start. `net-gate.mjs` allows only loopback addresses and Unix sockets. `home-gate.mjs` refuses, through
+`fs` and `process.loadEnvFile`, writes in the user's home, reads there except of this directory and the old `pd`, and any
+access to `pi-assistant.env`. A refusal is logged and fails the test. The end-to-end test runs real `pd` on copies of
+Milo's resources beside a fake env file. `tests/gates.test.mjs` fails when a gate is missing. The gates do not cover
+non-Node programs.

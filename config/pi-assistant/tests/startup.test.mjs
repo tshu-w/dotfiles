@@ -1,8 +1,9 @@
+import { isolatedEnv, pdRoot, repo } from "./setup.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough, Writable } from "node:stream";
@@ -77,7 +78,8 @@ test("stopping a run terminates Pi, escalates to SIGKILL and is not an error", a
   assert.deepEqual(signals, ["SIGTERM", "SIGKILL"]);
 });
 
-// The bridge with real `pd` and isolated Pi and pi-agents state; /tmp keeps socket paths short.
+// The bridge with real `pd` and isolated Pi and pi-agents state; /tmp keeps socket paths short. Milo's resources are
+// copies beside a fake env file, so env.ts loads that one, and its loads are logged.
 function offlinePd(t) {
   const directory = mkdtempSync("/tmp/pi-assistant-");
   const agentDir = path.join(directory, "agent");
@@ -94,19 +96,23 @@ function offlinePd(t) {
   execFileSync("mkdir", ["-m", "700", agentDir, agentsDir]);
   // A provider that cannot be reached: Pi records the user message, then settles with an error.
   writeFileSync(path.join(agentDir, "models.json"), JSON.stringify({ providers: { offline: { baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions", apiKey: "none", models: [{ id: "unreachable" }] } } }));
-  const piAgents = path.resolve(realpathSync(execFileSync("which", ["pd"], { encoding: "utf8" }).trim()), "../..");
-  writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ retry: { enabled: false }, packages: [piAgents] }));
-  const env = { ...process.env, PI_OFFLINE: "1", PI_CODING_AGENT_DIR: agentDir, PI_AGENTS_STATE_DIR: agentsDir };
-  for (const key of Object.keys(env)) if (/_API_KEY$|_TOKEN$|^PI_SESSION_|^PI_AGENTS_HOST|^PI_CODING_AGENT_SESSION_DIR$/.test(key)) delete env[key];
+  writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ retry: { enabled: false }, packages: [pdRoot] }));
+  const resources = path.join(directory, "milo");
+  const local = (args) => args.map((arg) => arg.startsWith(`${repo}/`) ? path.join(resources, path.relative(repo, arg)) : arg);
+  for (const [index, arg] of piArgs("0").entries()) if (arg.startsWith(`${repo}/`)) cpSync(arg, local(piArgs("0"))[index], { recursive: true });
+  const envFile = path.join(resources, "pi-assistant.env");
+  writeFileSync(envFile, "TELEGRAM_BOT_TOKEN=fake-milo-test-token\n", { mode: 0o600 });
+  const envLog = path.join(directory, "env-loads.log");
+  const env = isolatedEnv({ PI_CODING_AGENT_DIR: agentDir, PI_AGENTS_STATE_DIR: agentsDir, MILO_TEST_ENV_LOG: envLog });
   const calls = [];
   const systemPrompts = [];
   const offline = ["--offline", "--model", "offline/unreachable"];
   const assistant = new Assistant({
     stateFile: path.join(directory, "state.json"), allowedUsers: [1], progressDelay: 60000, log: () => {},
     api: async (method, args) => { calls.push({ method, args }); return { message_id: 100 }; },
-    pd: (args, signal) => runPd(args.includes("--new") ? [...args, ...offline] : args, env, signal),
+    pd: (args, signal) => runPd(local(args.includes("--new") ? [...args, ...offline] : args), env, signal),
     createPi: (chat, message, onEvent) => {
-      const child = spawn("pd", [...piArgs(chat), ...offline], { cwd: homedir(), env, stdio: ["pipe", "pipe", "pipe"] });
+      const child = spawn("pd", local([...piArgs(chat), ...offline]), { cwd: homedir(), env, stdio: ["pipe", "pipe", "pipe"] });
       child.stderr.resume();
       child.stdin.end(message);
       return new PiRun(child, (event) => {
@@ -117,11 +123,12 @@ function offlinePd(t) {
   });
   const sessions = path.join(agentDir, "sessions");
   const sessionFile = (id) => path.join(sessions, readdirSync(sessions, { recursive: true }).find((file) => file.endsWith(`_${id}.jsonl`)));
-  return { assistant, calls, systemPrompts, sessionFile };
+  const envLoads = () => existsSync(envLog) ? readFileSync(envLog, "utf8").trim().split("\n") : [];
+  return { assistant, calls, systemPrompts, sessionFile, envLoads, envFile: realpathSync(envFile) };
 }
 
 test("real pd keeps a chat in its home-directory main Agent named after its entry with Milo's resources, also after /new", { timeout: 120000 }, async (t) => {
-  const { assistant, calls, systemPrompts, sessionFile } = offlinePd(t);
+  const { assistant, calls, systemPrompts, sessionFile, envLoads, envFile } = offlinePd(t);
   const entries = (file) => readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line));
   const name = (file) => entries(file).findLast((entry) => entry.type === "session_info")?.name;
   const texts = (file) => entries(file).filter((entry) => entry.type === "message" && entry.message.role === "user")
@@ -150,6 +157,9 @@ test("real pd keeps a chat in its home-directory main Agent named after its entr
   assistant.accept([update(5, "/status")]);
   await idle(assistant);
   assert.ok(calls.at(-1).args.text.includes(`会话: ${secondId}`));
+  // The env extension ran, on the fake file only.
+  assert.ok(envLoads().length > 0);
+  assert.deepEqual(new Set(envLoads()), new Set([envFile]));
 });
 
 test("progress preserves phases and steps and redacts bash command previews", () => {
