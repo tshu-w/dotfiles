@@ -839,7 +839,7 @@ export function createAntigravityBridge(options: {
     },
     rebase() {
       const stopping = reset();
-      rebasedTool = interruptedTool?.id;
+      rebasedTool = interruptedTool?.id ?? rebasedTool;
       interruptedTool = undefined;
       return stopping;
     },

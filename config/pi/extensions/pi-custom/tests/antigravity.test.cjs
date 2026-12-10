@@ -1969,6 +1969,52 @@ test("a retryable failure keeps the compaction continuation for a retry of the s
   assert.equal((await retry.stream.result()).stopReason, "stop");
 });
 
+test("a second compaction before the rebased continuation succeeds keeps continuing from the tool result", async (t) => {
+  for (const message of ["529 overloaded", "prompt is too long"]) {
+    const h = importFixture(t);
+    const history = [user("use echo")];
+    const first = await started(h, history, 0, h.settings);
+    first.connection.handlers.tool("echo", { value: "hello" }).catch(() => {});
+    const answer = await first.stream.result();
+    const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "done" }], isError: false, timestamp: 0 };
+    await h.bridge.rebase();
+    const failing = await started(h, [user("Summary of earlier work"), answer, result], 2, h.settings);
+    failing.connection.prompts[0].reject(new Error(message));
+    assert.equal((await failing.stream.result()).errorMessage, message);
+    await h.bridge.rebase();
+    const retry = await started(h, [user("Shorter summary"), answer, result], 4, h.settings);
+    assert.deepEqual(retry.connection.prompts[0].params.prompt, [{ type: "text", text: "Continue from the tool result above." }], message);
+    retry.connection.chunk("continued"); retry.connection.finish();
+    assert.equal((await retry.stream.result()).stopReason, "stop", message);
+  }
+});
+
+test("tree navigation drops the rebased continuation that compaction keeps", async (t) => {
+  const handlers = new Map(), id = randomUUID();
+  let provider;
+  registerAntigravity({ registerProvider(name, value) { provider = value; }, on(name, handler) { handlers.set(name, handler); } });
+  handlers.get("session_start")({}, { cwd: CUSTOM, modelRegistry: { getRegisteredProviderConfig: () => provider }, sessionManager: { getSessionId: () => id } });
+  t.after(() => handlers.get("session_shutdown")());
+  const registered = globalThis[Symbol.for("pi-custom:antigravity-bridges")].get(id), calls = [];
+  registered.reset = () => { calls.push("reset"); };
+  registered.rebase = () => { calls.push("rebase"); };
+  handlers.get("session_tree")();
+  handlers.get("session_compact")();
+  assert.deepEqual(calls, ["reset", "rebase"]);
+
+  const h = importFixture(t);
+  const history = [user("use echo")];
+  const first = await started(h, history, 0, h.settings);
+  first.connection.handlers.tool("echo", { value: "hello" }).catch(() => {});
+  const answer = await first.stream.result();
+  const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "done" }], isError: false, timestamp: 0 };
+  await h.bridge.rebase();
+  await h.bridge.reset();
+  const failed = await h.stream([user("Summary of earlier work"), answer, result], h.settings).result();
+  assert.equal(failed.errorMessage, "Antigravity cannot resume from a tool result. Send a new message to continue.");
+  assert.equal(h.connections.length, 1);
+});
+
 test("a plain reset inside a tool round still rejects continuing from its tool result", async (t) => {
   const h = harness(t);
   const history = [user("use echo")];

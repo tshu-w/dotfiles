@@ -130,9 +130,8 @@ export function registerAntigravity(pi: ExtensionAPI) {
     pi.registerProvider(PROVIDER_ID, { api: PROVIDER_ID, streamSimple: router.streamSimple });
     bridge.restore(loadState(ctx));
   });
-  const navigate = () => { bridge.rebase(); clear(); };
-  pi.on("session_tree", navigate);
-  pi.on("session_compact", navigate);
+  pi.on("session_tree", () => { bridge.reset(); clear(); });
+  pi.on("session_compact", () => { bridge.rebase(); clear(); });
   pi.on("agent_settled", () => bridge.settle());
   pi.on("session_shutdown", () => router.release());
 }
