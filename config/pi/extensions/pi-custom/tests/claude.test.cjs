@@ -1247,6 +1247,19 @@ test("context errors enable compaction instead of retrying unchanged history", a
   assert.equal(ai.isRetryableAssistantError(answer), false);
 });
 
+test("an API error result with HTTP status 413 is a context overflow, whatever its text", async (t) => {
+  for (const status of [413, 500]) {
+    const h = harness(t), stream = h.stream([user("large")]);
+    await until(() => h.calls.length === 1);
+    const text = "Request failed";
+    h.calls[0].emit({ type: "result", subtype: "success", is_error: true, result: text, api_error_status: status });
+    const answer = await stream.result();
+    assert.equal(answer.stopReason, "error");
+    assert.equal(ai.isContextOverflow(answer), status === 413, String(status));
+    assert.equal(answer.errorMessage, status === 413 ? `context_length_exceeded: ${text}` : `Claude Code: server_error\n${text}`);
+  }
+});
+
 test("usage-credit rejections never retry or launch subsequent requests", async (t) => {
   const h = harness(t), stream = h.stream([user("billing")]);
   await until(() => h.calls.length === 1);

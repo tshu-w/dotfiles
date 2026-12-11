@@ -12,7 +12,7 @@ import { createToolServer } from "./mcp-server.js";
 import { makePromptStream, userMessage, type PromptStream } from "./prompt-stream.js";
 import { toolResultToMcpContent, type McpResult } from "./extract-tool-results.js";
 import { buildClaudeSystemPrompt } from "./system-prompt.js";
-import { ClaudeStop, normalizeClaudeError, queryError, subscriptionEnvironment, typedClaudeError, USAGE_CREDITS_ERROR } from "./subscription.js";
+import { ClaudeStop, normalizeClaudeError, queryError, subscriptionEnvironment, typedClaudeError, USAGE_CREDITS_ERROR, withApiStatus } from "./subscription.js";
 
 export interface ClaudeSession {
   piSessionId: string;
@@ -529,7 +529,7 @@ export function createClaudeBridge(options: {
         if (message.type === "result") {
           if (message.subtype !== "success" || message.is_error) {
             q.failedToLoad = !q.initialized;
-            throw new Error(message.subtype === "success" ? message.result : message.errors.join("\n"));
+            throw new Error(message.subtype === "success" ? withApiStatus(message.result, message.api_error_status) : message.errors.join("\n"));
           }
           if (q.stopError) throw new ClaudeStop(q.stopError);
           if (!q.stream || !q.sawMessage) throw new Error("Claude Code finished without a complete streamed response");

@@ -29,6 +29,11 @@ export function typedClaudeError(type: string, detail: string, limitRejected: bo
   return type === "rate_limit" && limitRejected ? `Claude Code quota exceeded: ${message}` : message;
 }
 
+/** An API error whose HTTP status was 413 is a context overflow, whatever its text says. */
+export function withApiStatus(message: string, status: number | null | undefined): string {
+  return status === 413 && !message.startsWith("context_length_exceeded:") ? `context_length_exceeded: ${message}` : message;
+}
+
 /** A running query's failure that is neither named (a typed error or a stream the bridge cannot convert)
  *  nor a quota, billing or context error is transient: a dropped connection, a process exit or an incomplete stream. */
 export function queryError(error: unknown): string {

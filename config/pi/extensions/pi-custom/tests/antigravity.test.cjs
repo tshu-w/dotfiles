@@ -1590,21 +1590,34 @@ test("summary admission counts bounded tool results, image placeholders and nati
   assert.equal(h.connections[1].prompts.length, 1);
 });
 
-test("admission overflow after tool delivery stops without releasing its result or retrying", async (t) => {
-  const h = harness(t), messages = [user("tool")];
-  const { stream, connection } = await started(h, messages);
-  const reply = connection.handlers.tool("echo", { value: "done" });
-  const answer = await stream.result();
-  const rejected = assert.rejects(reply, /prompt is too long/);
-  const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", isError: false, content: [{ type: "text", text: "r".repeat(100000) }] };
-  const failed = await h.bridge.streamSimple({ ...model, contextWindow: 1000 }, ai.normalizeContext({ systemPrompt: "Use Pi tools only.", tools: [tool], messages: [...messages, answer, result] })).result();
-  await rejected;
-  assert.equal(failed.stopReason, "error");
-  assert.equal(failed.errorMessage, "Antigravity failed after tool delivery; not retried (see native-errors.log)");
-  assert.equal(ai.isContextOverflow(failed), false);
-  assert.equal(ai.isRetryableAssistantError(failed), false);
-  assert.equal(connection.prompts.length, 1);
-  assert.equal(connection.closed, true);
+// Formerly reported as a failure after tool delivery, not retried: an overflow is one, which Pi compacts, then the bridge
+// continues from the tool result without running a tool again.
+test("an overflow after tool delivery, in the bridge's own check or the prompt request, is compacted and continued", async (t) => {
+  for (const where of ["own check", "prompt request"]) {
+    const h = importFixture(t), messages = [user("tool")];
+    const { stream, connection } = await started(h, messages, 0, h.settings);
+    const reply = connection.handlers.tool("echo", { value: "done" });
+    const answer = await stream.result();
+    const rejected = assert.rejects(reply, /prompt is too long/);
+    const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", isError: false, content: [{ type: "text", text: "done" }], timestamp: 0 };
+    if (where === "prompt request") connection.prompts[0].reject(new Error("Antigravity prompt is too long. Shorten the input or use another model."));
+    const failed = await h.bridge.streamSimple(where === "own check" ? { ...model, contextWindow: 10 } : model,
+      ai.normalizeContext({ systemPrompt: "Use Pi tools only.", tools: [tool], messages: [...messages, answer, result] }), h.settings).result();
+    await rejected;
+    assert.equal(failed.stopReason, "error", where);
+    assert.equal(failed.errorMessage, "Antigravity prompt is too long. Shorten the input or use another model.", where);
+    assert.equal(ai.isContextOverflow(failed), true, where);
+    assert.equal(connection.prompts.length, 1, where);
+    assert.equal(connection.closed, true, where);
+    // Pi's overflow recovery: compact, then continue from the context that ends at the tool result.
+    await h.bridge.rebase();
+    const continued = await started(h, [user("Summary of earlier work"), answer, result], 2, h.settings);
+    assert.deepEqual(continued.connection.prompts[0].params.prompt, [{ type: "text", text: "Continue from the tool result above." }], where);
+    continued.connection.chunk("finished"); continued.connection.finish();
+    const final = await continued.stream.result();
+    assert.equal(final.stopReason, "stop", where);
+    assert.equal(final.content.some(block => block.type === "toolCall"), false, where);
+  }
 });
 
 test("oversized mixed images and full-history overflow fail before opening a target", async (t) => {
@@ -2137,7 +2150,9 @@ test("an interrupted prompt aborts the tool-result continuation without retrying
   }
 });
 
-test("failures after tool delivery cannot trigger retry or overflow recovery", { timeout: 3000 }, async (t) => {
+// Other failures after tool delivery are not retried, as a retry would rebuild a turn some tools of which ran; an overflow
+// stays one, which Pi compacts before it continues (see the test of that above).
+test("failures after tool delivery are not retried, and an overflow stays an overflow", { timeout: 3000 }, async (t) => {
   for (const phase of ["tool-gap", "continuation", "length", "steer-length", "payload"]) {
     const h = harness(t), history = [user("use echo")];
     const { stream, connection } = await started(h, history);
@@ -2162,12 +2177,14 @@ test("failures after tool delivery cannot trigger retry or overflow recovery", {
     }
     const failure = await next.result();
     assert.equal(failure.stopReason, "error", phase);
+    const overflow = phase === "tool-gap" || phase === "payload";
     assert.equal(failure.errorMessage, phase.endsWith("length")
       ? "Antigravity stopped after tool delivery: max_tokens"
+      : phase === "tool-gap" ? "prompt is too long" : phase === "payload" ? "503 overloaded: prompt is too long"
       : "Antigravity failed after tool delivery; not retried (see native-errors.log)", phase);
     if (phase === "payload") assert.ok(await pending instanceof Error);
-    assert.equal(ai.isRetryableAssistantError(failure), false);
-    assert.equal(ai.isContextOverflow(failure, model.contextWindow), false);
+    assert.equal(ai.isRetryableAssistantError(failure), phase === "payload", phase);
+    assert.equal(ai.isContextOverflow(failure, model.contextWindow), overflow, phase);
     assert.equal(ai.isRecoverableLength(failure, model.maxTokens), false);
     assert.equal(connection.closed, true);
     assert.equal(h.connections.length, 1);

@@ -136,8 +136,8 @@ function clampWaitTimeout<T>(name: string, args: T): T {
   return { ...record, timeout: MAX_WAIT_TIMEOUT_SECONDS } as T;
 }
 
-function isRecoverableErrorMessage(message: string, contextWindow = 0): boolean {
-  const probe = {
+function errorProbe(message: string): AssistantMessage {
+  return {
     role: "assistant",
     content: [],
     api: PROVIDER_ID,
@@ -148,8 +148,15 @@ function isRecoverableErrorMessage(message: string, contextWindow = 0): boolean 
     errorMessage: message,
     timestamp: 0,
   } as AssistantMessage;
+}
+
+function isRecoverableErrorMessage(message: string, contextWindow = 0): boolean {
+  const probe = errorProbe(message);
   return isRetryableAssistantError(probe) || isContextOverflow(probe, contextWindow);
 }
+
+// An overflow stays one after tool delivery: Pi compacts and continues, and nothing is retried as it was.
+const isOverflowMessage = (message: string, contextWindow = 0) => isContextOverflow(errorProbe(message), contextWindow);
 
 const DEFAULT_PROFILE = "antigravity-cli";
 const validSessionId = (id: unknown): id is string => typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
@@ -262,11 +269,15 @@ export function createAntigravityBridge(options: {
     }
     const userAborted = !!request.signal?.aborted;
     let surfaced = error;
-    if (!userAborted && toolDelivered && isRecoverableErrorMessage(error.message, model?.contextWindow ?? 0)) {
+    const overflow = !userAborted && toolDelivered && isOverflowMessage(error.message, model?.contextWindow ?? 0);
+    if (!userAborted && toolDelivered && !overflow && isRecoverableErrorMessage(error.message, model?.contextWindow ?? 0)) {
       options.onContextFailure?.(error.message);
       surfaced = new Error(FAILED_AFTER_TOOL);
     }
     const pending = !stream && toolDelivered ? tools.find((tool) => tool.emitted) : undefined;
+    // After Pi compacts, the request that ends at the last tool result continues from it.
+    const last = history.at(-1);
+    if (overflow && (pending || last?.role === "toolResult")) rebasedTool = pending?.id ?? last.toolCallId;
     interruptedTool = pending ? { id: pending.id, error: surfaced } : undefined;
     generation++;
     terminal(userAborted ? "aborted" : "error", surfaced);
@@ -862,6 +873,7 @@ export function createAntigravityBridge(options: {
         const userAborted = !!settings.signal?.aborted;
         const unsafe = followsTool || (stream === target && prompting && toolDelivered);
         const surfaced = !userAborted && unsafe && isRecoverableErrorMessage(raw.message, selected.contextWindow)
+          && !isOverflowMessage(raw.message, selected.contextWindow)
           ? (options.onContextFailure?.(raw.message), new Error(FAILED_AFTER_TOOL))
           : raw;
         if (stream === target) reset(surfaced, raw);
