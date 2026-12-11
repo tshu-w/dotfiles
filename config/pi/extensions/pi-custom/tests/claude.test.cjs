@@ -1107,6 +1107,8 @@ test("errors name their retry class from Claude Code's structured signals", asyn
   const typed = (error, text, status) => (call) => {
     if (status) call.emit({ type: "rate_limit_event", rate_limit_info: { status } });
     call.emit({ type: "assistant", error, message: { content: [{ type: "text", text }] } });
+    // A rejected request's result follows with its status.
+    if (error === "invalid_request") call.emit({ type: "result", subtype: "success", is_error: true, result: text, api_error_status: 400 });
   };
   for (const [label, fail, retryable] of [
     ["dropped connection", typed("server_error", "API Error: Connection dropped (ECONNRESET)"), true],
@@ -1248,15 +1250,18 @@ test("context errors enable compaction instead of retrying unchanged history", a
 });
 
 test("an API error result with HTTP status 413 is a context overflow, whatever its text", async (t) => {
-  for (const status of [413, 500]) {
+  // Claude Code reports a rejected request as an invalid_request assistant message, then a result with its status.
+  for (const [status, rejected] of [[413, true], [413, false], [400, true]]) {
     const h = harness(t), stream = h.stream([user("large")]);
     await until(() => h.calls.length === 1);
     const text = "Request failed";
+    if (rejected) h.calls[0].emit({ type: "assistant", uuid: "uuid-error", error: "invalid_request", message: { content: [{ type: "text", text }] } });
     h.calls[0].emit({ type: "result", subtype: "success", is_error: true, result: text, api_error_status: status });
     const answer = await stream.result();
     assert.equal(answer.stopReason, "error");
-    assert.equal(ai.isContextOverflow(answer), status === 413, String(status));
-    assert.equal(answer.errorMessage, status === 413 ? `context_length_exceeded: ${text}` : `Claude Code: server_error\n${text}`);
+    assert.equal(ai.isContextOverflow(answer), status === 413, `${status} ${rejected}`);
+    const base = rejected ? `Claude Code: invalid_request\n${text}` : text;
+    assert.equal(answer.errorMessage, status === 413 ? `context_length_exceeded: ${base}` : base);
   }
 });
 

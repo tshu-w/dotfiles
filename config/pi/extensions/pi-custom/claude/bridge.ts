@@ -207,6 +207,8 @@ interface RunningQuery {
   failedToLoad?: boolean;
   cut?: ClaudeSession;
   limitRejected?: boolean;
+  // A rejected request, whose result follows with the HTTP status it tells.
+  rejected?: string;
   stopError?: string;
   // Inside an API message, whose silence Claude Code's own stream timeout covers.
   streaming?: boolean;
@@ -493,6 +495,7 @@ export function createClaudeBridge(options: {
     try {
       for await (const message of q.query!) {
         if (q.stopped) return;
+        if (q.rejected !== undefined) throw new Error(message.type === "result" && "api_error_status" in message ? withApiStatus(q.rejected, message.api_error_status) : q.rejected);
         if (message.type === "stream_event" && !message.parent_tool_use_id) {
           if (message.event.type === "message_start") q.streaming = true;
           else if (message.event.type === "message_stop") q.streaming = false;
@@ -520,7 +523,10 @@ export function createClaudeBridge(options: {
           settle(q);
           if (message.error) {
             const detail = message.message.content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
-            throw new Error(typedClaudeError(message.error, detail, q.limitRejected === true));
+            const error = typedClaudeError(message.error, detail, q.limitRejected === true);
+            if (message.error !== "invalid_request") throw new Error(error);
+            q.rejected = error;
+            continue;
           }
           // Completed assistant records echo the stream; they must never duplicate tool calls. A tool use they alone
           // carry goes to Pi when Claude Code calls it (sendUnstreamed).
@@ -542,6 +548,7 @@ export function createClaudeBridge(options: {
           return;
         }
       }
+      if (q.rejected !== undefined) throw new Error(q.rejected);
       if (!q.stopped) throw new Error("Claude Code stream ended without a result");
     } catch (error) {
       const message = queryError(error);
