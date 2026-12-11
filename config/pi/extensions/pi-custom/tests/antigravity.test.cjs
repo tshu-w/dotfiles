@@ -1241,8 +1241,8 @@ test("structured tool references are mapped without changing custom sections, us
   for (const override of [false, true]) {
     const h = harness(t);
     const input = "echo({ value: 'user text' })";
-    const messages = [{ role: "system", content: "", timestamp: 0, toolsAdded: [tool, { ...tool, name: "mcp_pi_echo" }], sections: {
-      tools: "- echo: Echo input\n- mcp_pi_echo: Another tool", rules: "Use echo to repeat text.", skills: "Call `echo`.", custom: "Use echo here.",
+    const messages = [{ role: "system", content: "", timestamp: 0, toolsAdded: [tool, { ...tool, name: "mcp_pi_echo" }, { ...tool, name: "tool" }], sections: {
+      tools: "- echo: Echo input\n- mcp_pi_echo: Another tool", rules: "Use echo to repeat text. Use echo tool to inspect. Prefer the echo tool over mcp_pi_echo tool. echo tool tool(input)", skills: "Call `echo`.", custom: "Use echo here.",
     } }, user(input)];
     const stream = h.bridge.streamSimple(model, { messages }, override
       ? { onPayload: payload => ({ ...payload, systemPrompt: "Use echo exactly." }) } : {});
@@ -1255,7 +1255,7 @@ test("structured tool references are mapped without changing custom sections, us
     } else {
       assert.match(prompt, /- mcp_pi_echo: Echo input/);
       assert.match(prompt, /- mcp_pi_mcp_pi_echo: Another tool/);
-      assert.match(prompt, /Use mcp_pi_echo to repeat text\./);
+      assert.match(prompt, /Use mcp_pi_echo to repeat text\. Use mcp_pi_echo tool to inspect\. Prefer the mcp_pi_echo tool over mcp_pi_mcp_pi_echo tool\. mcp_pi_echo tool mcp_pi_tool\(input\)/);
       assert.match(prompt, /Call `mcp_pi_echo`\./);
       assert.match(prompt, /Use echo here\./);
     }
@@ -1263,6 +1263,18 @@ test("structured tool references are mapped without changing custom sections, us
     connection.chunk("done"); connection.finish();
     assert.equal((await stream.result()).stopReason, "stop");
   }
+  const { rewriteToolReferences } = await jiti.import(join(CUSTOM, "system-prompt.ts"));
+  assert.equal(rewriteToolReferences("Call the read tool(path)", new Map([["mcp_pi_read", "read"]])), "Call the mcp_pi_read tool(path)");
+  assert.equal(rewriteToolReferences("Call the read tool(path)", new Map([["mcp__pi__read", "read"]])), "Call the mcp__pi__read tool(path)");
+  assert.equal(rewriteToolReferences("Call the read tool(path)", new Map([["mcp_pi_read", "read"], ["mcp_pi_tool", "tool"]])), "Call the mcp_pi_read mcp_pi_tool(path)");
+  assert.equal(rewriteToolReferences("Call the `read` tool tool(path).", new Map([["mcp_pi_read", "read"], ["mcp_pi_tool", "tool"]])), "Call the `mcp_pi_read` tool mcp_pi_tool(path).");
+  assert.equal(rewriteToolReferences("Call the tool tool(path).", new Map([["mcp_pi_read", "read"], ["mcp_pi_tool", "tool"]])), "Call the tool mcp_pi_tool(path).");
+  assert.equal(rewriteToolReferences("Use read tool-run(path).", new Map([["mcp_pi_read", "read"], ["mcp_pi_tool-run", "tool-run"]])), "Use mcp_pi_read mcp_pi_tool-run(path).");
+  assert.equal(rewriteToolReferences("the read tool-run(path)", new Map([["mcp_pi_read", "read"], ["mcp_pi_tool-run", "tool-run"]])), "the read mcp_pi_tool-run(path)");
+  assert.equal(rewriteToolReferences("Use read tool.run(path).", new Map([["mcp_pi_read", "read"], ["mcp_pi_tool.run", "tool.run"]])), "Use mcp_pi_read mcp_pi_tool.run(path).");
+  assert.equal(rewriteToolReferences("Prefer the read tool/grep tool for inspection.", new Map([["mcp__pi__read", "read"], ["mcp__pi__grep", "grep"]])), "Prefer the mcp__pi__read tool/grep tool for inspection.");
+  assert.equal(rewriteToolReferences("Use read tool/run(path).", new Map([["mcp_pi_read", "read"], ["mcp_pi_tool/run", "tool/run"]])), "Use mcp_pi_read mcp_pi_tool/run(path).");
+  assert.equal(rewriteToolReferences("Prefer the read tool-based flow.", new Map([["mcp__pi__read", "read"]])), "Prefer the mcp__pi__read tool-based flow.");
 });
 
 test("Pi default sections are omitted while custom sections and opaque prompts remain exact", async (t) => {

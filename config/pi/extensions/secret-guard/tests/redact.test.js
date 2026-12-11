@@ -85,6 +85,16 @@ const fixtures = [
     expected: '{"client_secret":"[REDACTED]","safe":"ok"}',
   },
   {
+    name: "embedded JSON secret inside a quoted line field is still redacted",
+    actual: scrubOutput('password = "prefix{"token": "abcdef123456"}"', configOptions),
+    expected: 'password = "[REDACTED]"token": "[REDACTED]"}"',
+  },
+  {
+    name: "quoted line secret after U+2028 line separator is redacted before bare ${...} scanning",
+    actual: scrubOutput('password: ${foo\u2028token: "abc}secretvalue"', configOptions),
+    expected: 'password: ${foo\u2028token: "[REDACTED]"',
+  },
+  {
     name: "YAML secret field is redacted for config reads",
     actual: scrubOutput("password: example-value", configOptions),
     expected: "password: [REDACTED]",

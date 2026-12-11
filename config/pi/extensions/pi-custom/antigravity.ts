@@ -1,134 +1,79 @@
-import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { randomUUID } from "node:crypto";
+import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createAntigravityBridge, PROVIDER_ID, type BridgeState, type ContextDiagnostic } from "./antigravity/bridge.js";
 import { catalogModel, isGeminiModelId, discoverModels } from "./antigravity/catalog.js";
 import { isAuthenticationRequired } from "./antigravity/transport.js";
 import { createSessionProviderRouter, getSessionProviderRegistry } from "./session-provider-router.js";
+import { atomicWriteJson, bridgeStateDir, readJson, stateFilePath } from "./system-prompt.js";
 
-const STATE_DIR = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "pi", "antigravity-bridge");
-const statePath = (id: string) => join(STATE_DIR, `${createHash("sha256").update(id).digest("hex")}.json`);
-
-function loadState(ctx: ExtensionContext): BridgeState | undefined {
-  try {
-    const { leafId, ...state } = JSON.parse(readFileSync(statePath(ctx.sessionManager.getSessionId()), "utf8"));
-    return ctx.sessionManager.getBranch().some((entry) => entry.id === leafId) ? state : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
+const STATE_DIR = bridgeStateDir("antigravity-bridge");
+const statePath = (id: string) => stateFilePath(STATE_DIR, id);
 const bridges = getSessionProviderRegistry<ReturnType<typeof createAntigravityBridge>>(Symbol.for("pi-custom:antigravity-bridges"));
 const MODELS_KEY = Symbol.for("pi-custom:antigravity-models");
 type CachedModel = ReturnType<typeof catalogModel>;
-const cachedModels = () => (globalThis as Record<symbol, CachedModel[] | undefined>)[MODELS_KEY] ?? [];
-const setCachedModels = (models: CachedModel[]) => { (globalThis as Record<symbol, CachedModel[] | undefined>)[MODELS_KEY] = models; };
 
 function logContextFailure(message: string, diagnostic?: ContextDiagnostic) {
-  try {
-    mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
-    const fields = diagnostic ? ` ${JSON.stringify(diagnostic)}` : "";
-    appendFileSync(join(STATE_DIR, "native-errors.log"), `${new Date().toISOString()} ${message}${fields}\n`, { mode: 0o600 });
-  } catch {}
+  try { mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 }); appendFileSync(join(STATE_DIR, "native-errors.log"), `${new Date().toISOString()} ${message}${diagnostic ? ` ${JSON.stringify(diagnostic)}` : ""}\n`, { mode: 0o600 }); } catch {}
 }
 
 export function registerAntigravity(pi: ExtensionAPI) {
-  let context: ExtensionContext | undefined;
-  let sessionId: string | undefined;
+  let context: ExtensionContext | undefined, sessionId: string | undefined;
   const clear = () => { if (sessionId) rmSync(statePath(sessionId), { force: true }); };
   const bridge = createAntigravityBridge({
-    cwd: () => context!.cwd,
-    piSessionId: () => sessionId,
-    onContextFailure: logContextFailure,
+    cwd: () => context!.cwd, piSessionId: () => sessionId, onContextFailure: logContextFailure,
     onImport(losses) {
       if (!context?.hasUI) return;
-      const fields = [
-        [losses.toolResultsTruncated, "tool result", "shortened"],
-        [losses.toolImagesOmitted, "image", "omitted"],
-      ] as const;
-      const items = fields.filter(([count]) => count > 0)
-        .map(([count, noun, verb]) => `${count} ${noun}${count === 1 ? "" : "s"} ${verb}`);
+      const items = ([[losses.toolResultsTruncated, "tool result", "shortened"], [losses.toolImagesOmitted, "image", "omitted"]] as const)
+        .filter(([n]) => n > 0).map(([n, noun, verb]) => `${n} ${noun}${n === 1 ? "" : "s"} ${verb}`);
       if (items.length) context.ui.notify(`Antigravity imported this history with ${items.join(", ")}.`, "warning");
     },
     claim(state) {
       const path = statePath(sessionId!), claimed = `${path}.${randomUUID()}.claimed`;
+      try { renameSync(path, claimed); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return false; throw e; }
       try {
-        renameSync(path, claimed);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-        throw error;
-      }
-      try {
-        const saved = JSON.parse(readFileSync(claimed, "utf8"));
-        return saved.sessionId === state.sessionId && saved.configuration === state.configuration
-          && saved.appDataDir === state.appDataDir && saved.imported === state.imported && saved.historyLength === state.historyLength && saved.historyKey === state.historyKey;
-      } finally {
-        rmSync(claimed, { force: true });
-      }
+        const s = JSON.parse(readFileSync(claimed, "utf8"));
+        return s.sessionId === state.sessionId && s.configuration === state.configuration && s.appDataDir === state.appDataDir
+          && s.imported === state.imported && s.historyLength === state.historyLength && s.historyKey === state.historyKey;
+      } finally { rmSync(claimed, { force: true }); }
     },
     save(state) {
       const leafId = context!.sessionManager.getLeafId();
       if (!leafId || !context!.sessionManager.getSessionFile()) return;
-      mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
-      const path = statePath(sessionId!), temp = `${path}.${process.pid}.tmp`;
-      writeFileSync(temp, JSON.stringify({ ...state, leafId }), { mode: 0o600 });
-      renameSync(temp, path);
+      atomicWriteJson(statePath(sessionId!), { ...state, leafId });
       return true;
     },
   });
   const router = createSessionProviderRouter({
-    providerId: PROVIDER_ID,
-    bridges,
-    bridge,
-    isolateDisableContinuation: true,
-    createTemporary: (temporaryId, cwd) => {
-      return createAntigravityBridge({
-        cwd: () => cwd,
-        piSessionId: () => temporaryId,
-        independent: true,
-        onContextFailure: logContextFailure,
-      });
-    },
+    providerId: PROVIDER_ID, bridges, bridge, isolateDisableContinuation: true,
+    createTemporary: (id, cwd) => createAntigravityBridge({ cwd: () => cwd, piSessionId: () => id, independent: true, onContextFailure: logContextFailure }),
   });
+  const g = globalThis as Record<symbol, CachedModel[] | undefined>;
   pi.registerProvider(PROVIDER_ID, {
-    name: "Antigravity",
-    api: PROVIDER_ID,
-    baseUrl: "https://cloudcode-pa.googleapis.com",
-    // Authentication belongs to agy; Pi never reads or stores its credentials.
-    apiKey: "antigravity-cli-managed",
-    models: cachedModels(),
+    name: "Antigravity", api: PROVIDER_ID, baseUrl: "https://cloudcode-pa.googleapis.com", apiKey: "antigravity-cli-managed", models: g[MODELS_KEY] ?? [],
     async refreshModels({ allowNetwork, stored, publish, signal }) {
       if (!allowNetwork) {
-        const cached = stored?.models.filter((model) => model.provider === PROVIDER_ID && isGeminiModelId(model.id)) ?? [];
-        const models = cached.map((model) => catalogModel(model.id));
-        if (!signal.aborted) setCachedModels(models);
+        const models = (stored?.models.filter((m) => m.provider === PROVIDER_ID && isGeminiModelId(m.id)) ?? []).map((m) => catalogModel(m.id));
+        if (!signal.aborted) g[MODELS_KEY] = models;
         return models;
       }
       let models;
-      try {
-        models = await discoverModels(router.context()?.cwd ?? process.cwd(), signal);
-      } catch (error) {
-        if (!signal.aborted) router.context()?.ui.notify(`Could not refresh Antigravity models (${isAuthenticationRequired(error)
-          ? "agy is not signed in" : (error as Error).message}).`, "warning");
+      try { models = await discoverModels(router.context()?.cwd ?? process.cwd(), signal); }
+      catch (error) {
+        if (!signal.aborted) router.context()?.ui.notify(`Could not refresh Antigravity models (${isAuthenticationRequired(error) ? "agy is not signed in" : (error as Error).message}).`, "warning");
         throw error;
       }
-      if (await publish({ persist: {
-        models: models.map((model) => ({ ...model, api: PROVIDER_ID, provider: PROVIDER_ID, baseUrl: "https://cloudcode-pa.googleapis.com" })),
-        checkedAt: Date.now(),
-      } })) setCachedModels(models);
+      if (await publish({ persist: { models: models.map((m) => ({ ...m, api: PROVIDER_ID, provider: PROVIDER_ID, baseUrl: "https://cloudcode-pa.googleapis.com" })), checkedAt: Date.now() } })) g[MODELS_KEY] = models;
       return models;
     },
   });
   pi.on("session_start", (_event, ctx) => {
-    void router.release();
-    context = ctx;
-    sessionId = ctx.sessionManager.getSessionId();
-    router.bind(sessionId, ctx);
-    // Serve the model runtime only once bound; until then the runtime keeps the callback of a bound Session.
-    pi.registerProvider(PROVIDER_ID, { api: PROVIDER_ID, streamSimple: router.streamSimple });
-    bridge.restore(loadState(ctx));
+    void router.release(); context = ctx; sessionId = ctx.sessionManager.getSessionId();
+    router.bind(sessionId, ctx); pi.registerProvider(PROVIDER_ID, { api: PROVIDER_ID, streamSimple: router.streamSimple });
+    const data = readJson<BridgeState & { leafId?: string }>(statePath(sessionId));
+    const state = data && ctx.sessionManager.getBranch().some((e) => e.id === data.leafId) ? (({ leafId: _, ...s }) => s)(data) : undefined;
+    bridge.restore(state);
   });
   pi.on("session_tree", () => { bridge.reset(); clear(); });
   pi.on("session_compact", () => { bridge.rebase(); clear(); });

@@ -3,52 +3,34 @@ import type { ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 import { createAcpConnection } from "./transport.js";
 
 type CatalogModel = Extract<ProviderModelConfig, { type?: "chat" }>;
-const CONTEXT_WINDOWS: Record<string, number> = {
-  "gemini-4-hydrogen": 256_000,
-  "gemini-4-neon": 512_000,
-  "gemini-4-carbon": 512_000,
-};
+const CONTEXT_WINDOWS: Record<string, number> = { "gemini-4-hydrogen": 256_000, "gemini-4-neon": 512_000, "gemini-4-carbon": 512_000 };
+let googleModels: Map<string, ReturnType<typeof getModels>[number]> | undefined;
+const getGoogleModel = (id: string) => (googleModels ??= new Map(getModels("google").map((m) => [m.id, m]))).get(id);
 
 export function catalogModel(id: string): CatalogModel {
-  const model = getModels("google").find((model) => model.id === id)!;
-  const reasoning = ["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon"].includes(id);
+  const m = getGoogleModel(id)!, reasoning = id in CONTEXT_WINDOWS;
   return {
-    id, name: model.name, reasoning, input: ["text", "image"],
-    ...(reasoning ? { thinkingLevelMap: model.thinkingLevelMap } : {}),
-    compat: { supportsMidConvoSystemMessages: false },
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: CONTEXT_WINDOWS[id] ?? model.contextWindow, maxTokens: model.maxTokens,
+    id, name: m.name, reasoning, input: ["text", "image"], ...(reasoning ? { thinkingLevelMap: m.thinkingLevelMap } : {}),
+    compat: { supportsMidConvoSystemMessages: false }, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: CONTEXT_WINDOWS[id] ?? m.contextWindow, maxTokens: m.maxTokens,
   };
 }
 
-export function isGeminiModelId(id: unknown): id is string {
-  return typeof id === "string" && id.startsWith("gemini-") && getModels("google").some((model) => model.id === id);
-}
+export const isGeminiModelId = (id: unknown): id is string => typeof id === "string" && id.startsWith("gemini-") && getGoogleModel(id) !== undefined;
 
 export async function discoverModels(cwd: string, signal: AbortSignal): Promise<CatalogModel[]> {
-  const connection = await createAcpConnection(cwd, {
-    update() {},
-    tool: async () => { throw new Error("Model discovery cannot execute tools"); },
-  }, [], undefined, signal);
-  const abort = () => connection.close();
+  const conn = await createAcpConnection(cwd, { update() {}, tool: async () => { throw new Error("Model discovery cannot execute tools"); } }, [], undefined, signal);
+  const abort = () => conn.close();
   signal.addEventListener("abort", abort, { once: true });
   try {
     signal.throwIfAborted();
-    // The catalog is session-scoped. Do not authenticate or send a prompt.
-    const session = await connection.request("session/new", { cwd, mcpServers: [] });
-    const selector = session.configOptions?.find((option: any) => option.type === "select" && (option.category === "model" || option.id === "model"));
-    const choices = (selector?.options ?? []).flatMap((entry: any) => Array.isArray(entry.options) ? entry.options : [entry]);
-    const ids = choices.length ? choices.map((entry: any) => entry.value)
-      : (session.models?.availableModels ?? []).map((entry: any) => entry.modelId);
+    const session = await conn.request("session/new", { cwd, mcpServers: [] });
+    const sel = session.configOptions?.find((o: any) => o.type === "select" && (o.category === "model" || o.id === "model"));
+    const choices = (sel?.options ?? []).flatMap((e: any) => Array.isArray(e.options) ? e.options : [e]);
+    const ids = choices.length ? choices.map((e: any) => e.value) : (session.models?.availableModels ?? []).map((e: any) => e.modelId);
     const models = new Map<string, CatalogModel>();
-    for (const id of ids) {
-      if (!isGeminiModelId(id) || models.has(id)) continue;
-      models.set(id, catalogModel(id));
-    }
+    for (const id of ids) if (isGeminiModelId(id) && !models.has(id)) models.set(id, catalogModel(id));
     if (!models.size) throw new Error("Antigravity did not advertise any models");
     return [...models.values()];
-  } finally {
-    signal.removeEventListener("abort", abort);
-    connection.close();
-  }
+  } finally { signal.removeEventListener("abort", abort); conn.close(); }
 }

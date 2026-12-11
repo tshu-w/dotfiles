@@ -118,7 +118,11 @@ async function main() {
     assert.equal(notificationOutput, "", "agent_end may still be followed by automatic work");
     await emit(first, "agent_settled", {}, firstCtx);
     assert.equal(notificationOutput, "", "print/RPC mode must not write terminal escape sequences");
-    await emit(first, "agent_settled", {}, { ...firstCtx, mode: "tui" });
+    const settledHandlers = first.handlers.get("agent_settled") ?? [];
+    assert.equal(settledHandlers.length, 2);
+    await settledHandlers[0]({}, { ...firstCtx, mode: "tui" });
+    assert.equal(notificationOutput, "", "Antigravity settle must run before ready notification");
+    await settledHandlers[1]({}, { ...firstCtx, mode: "tui" });
     assert.match(notificationOutput, /Ready for input/);
   } finally {
     process.stdout.write = originalWrite;

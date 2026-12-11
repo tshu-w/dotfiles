@@ -431,6 +431,16 @@ test("compact view keeps errors, supports rebuilt history, and restores on shutd
   mode.chatContainer.addChild(new UserMessageComponent("Next question", getMarkdownTheme()));
   mode.chatContainer.addChild(new AssistantMessageComponent(failed));
   assert.match(mode.chatContainer.render(80).join("\n"), /Request failed/);
+  mode.chatContainer.clear();
+  for (const [label, firstTool, secondTool] of [["one", "a\x01b", "c"], ["two", "a", "b\x01c"]]) {
+    mode.chatContainer.addChild(new UserMessageComponent(label, getMarkdownTheme(), 1, [], undefined, new Date(0).toISOString()));
+    mode.chatContainer.addChild(new ToolExecutionComponent(firstTool, `${label}-1`, {}, {}, undefined, mode.ui, "/tmp"));
+    mode.chatContainer.addChild(new ToolExecutionComponent(secondTool, `${label}-2`, {}, {}, undefined, mode.ui, "/tmp"));
+    mode.chatContainer.addChild(new AssistantMessageComponent({ ...message([{ type: "text", text: `done-${label}` }], "stop"), timestamp: 1000 }));
+  }
+  const distinct = stripAnsi(mode.chatContainer.render(80).join("\n"));
+  assert.match(distinct, /2 steps: a\x01b, c/);
+  assert.match(distinct, /2 steps: a, b\x01c/);
   restore();
   assert.equal(mode.chatContainer.render, originalRender);
   assert.equal(mode.chatContainer.handleMouse, originalMouse);

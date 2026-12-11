@@ -1,76 +1,35 @@
-import { basename, extname } from "node:path";
+import { basename } from "node:path";
 
-// Match shell-style assignments at line starts, not declarations embedded in source output.
-const ENV_ASSIGNMENT_RE = /(^[ \t]*(?:export[ \t]+)?[A-Z][A-Z0-9_]*(?:_KEY|_TOKEN|_SECRET|_PASSWORD|_CREDENTIALS?)[ \t]*=[ \t]*)("[^"\r\n]*"|'[^'\r\n]*'|[^\s#"']+)/gm;
-const TOKEN_PREFIX_RE = /\b(sk-ant-api\d{2}-[\w-]{80,}|sk-ant-[\w-]{20,}|sk-(?:proj|svcacct)-[a-zA-Z0-9_-]{20,}|sk-[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{22,}|ghp_[a-zA-Z0-9]{36,}|gho_[a-zA-Z0-9]{36,}|ghu_[a-zA-Z0-9]{36,}|ghs_[a-zA-Z0-9]{36,}|glpat-[\w-]{20,}|xox[bp]-[\w-]{10,}|npm_[a-zA-Z0-9]{36,}|AIza[0-9A-Za-z_-]{35})(?![\w-])/g;
-const BEARER_TOKEN_RE = /\b(Bearer\s+)([A-Za-z0-9._~+/=-]{20,})\b/gi;
-const PRIVATE_KEY_BLOCK_RE = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g;
-const URL_CREDENTIALS_RE = /\b([a-z][a-z0-9+.-]*:\/\/)([^:\s/@]*):([^@\s/]+)@/gi;
+const ENV_REF_RE = /^\$\{[A-Za-z_][A-Za-z0-9_]*\}$/;
+const CONFIG_RE = /^(?:\.env(?:\.[\s\S]*)?|\.(?:npm|pypi)rc|[\s\S]+\.(?:cfg|conf|config|ini|json[cl]?|properties|toml|xml|ya?ml))$/;
+const ALWAYS_RULES = [
+  [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, "[REDACTED:private-key]"],
+  [/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{20,}\b/gi, "$1[REDACTED]"],
+  [/\b([a-z][a-z0-9+.-]*:\/\/[^:\s/@]*):[^@\s/]+@/gi, "$1:[REDACTED]@"],
+  [/\b(?:sk-(?:ant|proj|svcacct)-[\w-]{20,}|sk-[a-zA-Z0-9]{20,}|github_pat_\w{22,}|(?:gh[pous]|npm)_[a-zA-Z0-9]{36,}|glpat-[\w-]{20,}|xox[bp]-[\w-]{10,}|AIza[\w-]{35})(?![\w-])/g, "[REDACTED]"],
+];
+const ENV_RE = /(^[ \t]*(?:export[ \t]+)?[A-Z][A-Z0-9_]*(?:_KEY|_TOKEN|_SECRET|_PASSWORD|_CREDENTIALS?)[ \t]*=[ \t]*)("[^"\r\n]*"|'[^'\r\n]*'|[^\s#"']+)/gm;
+// Match config keys with vendor prefixes/suffixes; exclude words extended by a letter (e.g. tokenizer, max_tokens).
+const KEY = String.raw`[\w.-]*(?:password|passwd|pwd|secret|token|api[_-]?key)(?![a-z])[\w.-]*`;
+const LINE_PREFIX = String.raw`^[ \t-]*${KEY}[ \t]*[:=][ \t]*`;
+const QUOTED_VAL = String.raw`(["'\x60])[^"'\x60\n]{6,}\3`;
+const GENERIC_RULES = [
+  new RegExp(String.raw`(["']${KEY}["']\s*:\s*)(${QUOTED_VAL})`, "gi"),
+  new RegExp(String.raw`(${LINE_PREFIX})(${QUOTED_VAL})`, "gim"),
+  new RegExp(String.raw`(${LINE_PREFIX})(\$\{[^}\r\n]+\}[^\s,#}\]\["'\x60]*|[^\s,#}\]\["'\x60]{6,})`, "gim"),
+];
 
-const ENV_REFERENCE_RE = /^\$\{[A-Za-z_][A-Za-z0-9_]*\}$/;
+const scrubField = (_, prefix, value) => {
+  const q = "'\x60\"".includes(value[0]) && value.at(-1) === value[0] ? value[0] : "";
+  return ENV_REF_RE.test(q ? value.slice(1, -1) : value) ? prefix + value : `${prefix}${q}[REDACTED]${q}`;
+};
 
-const GENERIC_SECRET_WORD = String.raw`(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|client[_-]?secret|access[_-]?token|refresh[_-]?token)`;
-// Vendor prefixes and suffixes are common in config keys (exaApiKey, ANTHROPIC_API_KEY,
-// aws_secret_access_key). A lowercase letter right after the word continues a different
-// word (tokenizer, max_tokens), so it does not count as a match.
-const GENERIC_SECRET_KEY = String.raw`(?:[\w.-]*${GENERIC_SECRET_WORD}(?![a-z])[\w.-]*)`;
-const JSON_QUOTED_SECRET_FIELD_RE = new RegExp(String.raw`((?:["'])${GENERIC_SECRET_KEY}(?:["'])\s*:\s*)(["'\x60])([^"'\x60\n]{6,})(\2)`, "gi");
-const LINE_QUOTED_SECRET_FIELD_RE = new RegExp(String.raw`(^[ \t-]*(?:${GENERIC_SECRET_KEY})[ \t]*[:=][ \t]*)(["'\x60])([^"'\x60\n]{6,})(\2)`, "gim");
-const LINE_BARE_SECRET_FIELD_RE = new RegExp(
-  String.raw`(^[ \t-]*(?:${GENERIC_SECRET_KEY})[ \t]*[:=][ \t]*)(\$\{[^}\r\n]+\}[^\s,#}\]\["'\x60]*|[^\s,#}\]\["'\x60]{6,})`,
-  "gim",
-);
-
-const CONFIG_EXTENSIONS = new Set([
-  ".cfg",
-  ".conf",
-  ".config",
-  ".ini",
-  ".json",
-  ".jsonc",
-  ".jsonl",
-  ".properties",
-  ".toml",
-  ".xml",
-  ".yaml",
-  ".yml",
-]);
-const CONFIG_FILENAMES = new Set([".npmrc", ".pypirc"]);
-
-function redactPreservingQuotes(prefix, value) {
-  const quote = value[0];
-  const quoted = (quote === '"' || quote === "'" || quote === "\x60") && value.at(-1) === quote;
-  const rawValue = quoted ? value.slice(1, -1) : value;
-  if (ENV_REFERENCE_RE.test(rawValue)) return `${prefix}${value}`;
-  if (quoted) return `${prefix}${quote}[REDACTED]${quote}`;
-  return `${prefix}[REDACTED]`;
-}
-
-export function isConfigLikePath(filePath) {
-  if (typeof filePath !== "string" || !filePath.trim()) return false;
-  const name = basename(filePath).toLowerCase();
-  if (name === ".env" || name.startsWith(".env.") || CONFIG_FILENAMES.has(name)) return true;
-  return CONFIG_EXTENSIONS.has(extname(name));
-}
+export const isConfigLikePath = (filePath) =>
+  typeof filePath === "string" && CONFIG_RE.test(basename(filePath).toLowerCase());
 
 export function scrubOutput(text, { envAssignments = false, genericFields = false } = {}) {
-  let out = text;
-  out = out.replace(PRIVATE_KEY_BLOCK_RE, "[REDACTED:private-key]");
-  out = out.replace(BEARER_TOKEN_RE, "$1[REDACTED]");
-  out = out.replace(URL_CREDENTIALS_RE, "$1$2:[REDACTED]@");
-  out = out.replace(TOKEN_PREFIX_RE, "[REDACTED]");
-
-  if (envAssignments) {
-    out = out.replace(ENV_ASSIGNMENT_RE, (_match, prefix, value) => redactPreservingQuotes(prefix, value));
-  }
-  if (genericFields) {
-    out = out.replace(JSON_QUOTED_SECRET_FIELD_RE, (_match, prefix, quote, value) =>
-      redactPreservingQuotes(prefix, `${quote}${value}${quote}`),
-    );
-    out = out.replace(LINE_QUOTED_SECRET_FIELD_RE, (_match, prefix, quote, value) =>
-      redactPreservingQuotes(prefix, `${quote}${value}${quote}`),
-    );
-    out = out.replace(LINE_BARE_SECRET_FIELD_RE, (_match, prefix, value) => redactPreservingQuotes(prefix, value));
-  }
+  let out = ALWAYS_RULES.reduce((s, [re, rep]) => s.replace(re, rep), text);
+  if (envAssignments) out = out.replace(ENV_RE, scrubField);
+  if (genericFields) out = GENERIC_RULES.reduce((s, re) => s.replace(re, scrubField), out);
   return out;
 }
