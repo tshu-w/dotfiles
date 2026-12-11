@@ -238,6 +238,47 @@ test("finished turns keep only their last text while the running turn folds step
   }
 });
 
+test("once the agent speaks to the user through message_user, turns keep only what it said that way", async () => {
+  const { mode, editor, restore, AssistantMessageComponent, ToolExecutionComponent, UserMessageComponent, getMarkdownTheme } = await setup();
+  try {
+    const chat = mode.chatContainer;
+    const tool = (name, id, details, text = "ok") => {
+      const component = new ToolExecutionComponent(name, id, {}, {}, undefined, mode.ui, "/tmp");
+      component.updateResult({ content: [{ type: "text", text }], details });
+      return component;
+    };
+    const render = () => stripAnsi(chat.render(80).join("\n"));
+    chat.addChild(new UserMessageComponent("First question", getMarkdownTheme(), 1, [], undefined, new Date(0).toISOString()));
+    chat.addChild(new AssistantMessageComponent(message([{ type: "text", text: "Looking first" }])));
+    chat.addChild(tool("read", "1"));
+    chat.addChild(new AssistantMessageComponent({ ...message([{ type: "text", text: "First answer" }], "stop"), timestamp: 5000 }));
+    mode.renderInitialMessages();
+    // Without the marker, as before, also for a message_user result without it.
+    chat.addChild(tool("message_user", "2", {}, "Not marked"));
+    chat.addChild(new AssistantMessageComponent({ ...message([{ type: "text", text: "Still the last text" }], "stop"), timestamp: 6000 }));
+    let text = render();
+    assert.match(text, /─── Worked for 6s, 2 steps: read, message_user, ctrl\+o to expand ───\s+Still the last text/);
+    assert.doesNotMatch(text, /Looking first|First answer|Not marked/);
+    chat.children.splice(-2);
+    chat.addChild(new AssistantMessageComponent(message([{ type: "text", text: "About to say" }])));
+    chat.addChild(tool("message_user", "3", { toUser: { text: "Here is what I found" } }, "Here is what I found"));
+    chat.addChild(tool("bash", "4"));
+    chat.addChild(new AssistantMessageComponent({ ...message([{ type: "text", text: "Closing text" }], "stop"), timestamp: 9000 }));
+    chat.addChild(new UserMessageComponent("Second question", getMarkdownTheme(), 1, [], undefined, new Date(10000).toISOString()));
+    chat.addChild(new AssistantMessageComponent(message([{ type: "text", text: "Checking" }])));
+    chat.addChild(tool("grep", "5"));
+    chat.addChild(new AssistantMessageComponent({ ...message([{ type: "text", text: "Second answer" }], "stop"), timestamp: 13000 }));
+    text = render();
+    // The turn that spoke keeps that alone, after its one line; the turn that did not folds whole.
+    assert.match(text, /First question\s+─── Worked for 9s, 2 steps: read, bash, ctrl\+o to expand ───\s+[^─]*Here is what I found[^─]*Second question\s+─── Worked for 3s, 1 step: grep, ctrl\+o to expand ─── *$/);
+    assert.doesNotMatch(text, /Looking first|First answer|About to say|Closing text|Checking|Second answer/);
+    editor.handleInput("\x0f");
+    assert.match(render(), /Closing text[\s\S]*Second answer/);
+  } finally {
+    restore();
+  }
+});
+
 test("notifications without replies join the turn of the next reply", async () => {
   const { mode, restore, AssistantMessageComponent, CustomMessageComponent, UserMessageComponent, getMarkdownTheme } = await setup();
   try {

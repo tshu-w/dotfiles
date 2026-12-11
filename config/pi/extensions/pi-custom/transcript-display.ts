@@ -58,6 +58,14 @@ function isUserInput(child: Component): boolean {
     && (child as unknown as CustomView).message.details?.user === true;
 }
 
+// What pi-agents' main Agent said to the user through its `message_user` tool, which it shows as a reply: the one place
+// that knows the shape, `details.toUser = { text }` on the tool's result.
+function spokenToUser(child: Component): boolean {
+  if (!(child instanceof ToolExecutionComponent)) return false;
+  const { toolName, result } = child as unknown as { toolName: string; result?: { details?: { toUser?: { text?: unknown } } } };
+  return toolName === "message_user" && typeof result?.details?.toUser?.text === "string";
+}
+
 // A failure is recovered when its turn goes on before the next user input.
 function recovered(children: Component[], index: number): boolean {
   for (let i = index + 1; i < children.length; i++) {
@@ -92,13 +100,15 @@ function compactTranscript(mode: DisplayMode, getTheme: () => Theme): () => void
     projection.clear();
     const children = chat.children;
     const streaming = mode.session.isStreaming;
-    // A finished turn keeps only its last assistant text; earlier ones fold with its steps.
+    // A finished turn keeps only its last assistant text; earlier ones fold with its steps. Once the agent has spoken to
+    // the user through a tool, a turn keeps what it said that way, and all its assistant text folds.
+    const spoken = children.some(spokenToUser);
     const folded = new Set<Component>();
     const starts = new Map<number, Turn>();
     const first: Turn = {};
     let last = first;
     let turn: Component[] = [], ended = true;
-    const finish = () => { for (const child of turn.slice(0, -1)) folded.add(child); turn = []; };
+    const finish = () => { for (const child of spoken ? turn : turn.slice(0, -1)) folded.add(child); turn = []; };
     for (const [index, child] of children.entries()) {
       // A custom message after the agent replied and stopped, such as a notification, starts a turn of its own;
       // notifications before a reply share its turn.
@@ -145,9 +155,12 @@ function compactTranscript(mode: DisplayMode, getTheme: () => Theme): () => void
       const line = theme.fg("borderMuted", "─── ") + text + theme.fg("borderMuted", " ───");
       projection.addChild(new Text(`${gap}${truncateToWidth(line, inner)}`, mode.outputPad, 0));
     };
+    // What a finished turn said through a tool shows after its one line, which folds all the rest of the turn.
+    let kept: Component[] = [];
+    const show = () => { for (const child of kept) projection.addChild(child); kept = []; };
     const fold = (force = false) => {
       // Steps of a turn without replies fold into the next turn's rule.
-      if ((!steps && !retries && !notes) || (!force && current.end === undefined)) return;
+      if ((!steps && !retries && !notes) || (!force && current.end === undefined)) return show();
       let head = steps ? `${steps} step${steps > 1 ? "s" : ""}` : "";
       // The first line of a finished turn tells how long it took; Pi shows a running turn's activity itself.
       if (!timed && current !== running && current.start !== undefined && current.end !== undefined) {
@@ -160,6 +173,7 @@ function compactTranscript(mode: DisplayMode, getTheme: () => Theme): () => void
       steps = retries = 0;
       notes = messages = false;
       tools = [];
+      show();
     };
     for (const [index, child] of children.entries()) {
       const next = starts.get(index);
@@ -167,6 +181,13 @@ function compactTranscript(mode: DisplayMode, getTheme: () => Theme): () => void
         fold();
         current = next;
         timed = false;
+      }
+      if (spokenToUser(child)) {
+        if (current === running) {
+          fold();
+          projection.addChild(child);
+        } else kept.push(child);
+        continue;
       }
       if (child instanceof ToolExecutionComponent) {
         steps++;
