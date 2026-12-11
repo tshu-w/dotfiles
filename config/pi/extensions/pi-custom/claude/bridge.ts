@@ -767,6 +767,9 @@ export function createClaudeBridge(options: {
         ENABLE_TOOL_SEARCH: "false", DISABLE_AUTO_COMPACT: "1", CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(outputTokens),
         // No reminders Pi's history lacks, no request-replay records, and Pi's full tool descriptions.
         CLAUDE_CODE_SILENT_TURN_REMINDER: "0", CLAUDE_CODE_TOTAL_TOKENS_REMINDER: "off", CLAUDE_CODE_ELEGANT_MEADOW: "0", CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH: "16384",
+        // Claude Code asks for a visible answer after a turn that ends without text, unless its last successful tool results
+        // are of a "terminal" tool; a message_user result is that answer. The setting does not end the turn (SDK 0.3.322).
+        ...(names.has("mcp__pi__message_user") ? { CLAUDE_CODE_TERMINAL_MCP_TOOLS: "mcp__pi__message_user" } : {}),
         ...(request.cacheRetention === "none" ? { DISABLE_PROMPT_CACHING: "1" } : {}),
       },
       extraArgs: { "strict-mcp-config": null },

@@ -1475,3 +1475,64 @@ test("a Session sharing the model runtime keeps its provider state after another
   await main.runner.emit({ type: "session_shutdown", reason: "quit" });
   main.runner.invalidate();
 });
+
+test("a turn that spoke through message_user tells Claude Code it gave a visible answer", async (t) => {
+  for (const tools of [[tool, { ...tool, name: "message_user" }], [tool]]) {
+    const h = harness(t), stream = h.stream([user("hello")], {}, tools);
+    await until(() => h.calls.length === 1);
+    assert.equal(h.calls[0].options.env.CLAUDE_CODE_TERMINAL_MCP_TOOLS, tools.length > 1 ? "mcp__pi__message_user" : undefined);
+    h.calls[0].text("hello"); h.calls[0].finish();
+    await stream.result();
+  }
+});
+
+// The real Claude Code CLI against a fake Messages API on loopback: after message_user, a silent end of the turn gets no
+// request for a visible answer with the bridge's setting, and the turn still goes on after the tool.
+test("Claude Code asks for no visible answer after message_user, and goes on after it", { timeout: 60000 }, async (t) => {
+  const { createServer } = require("node:http");
+  const sdk = await import(pathToFileURL(require.resolve("@anthropic-ai/claude-agent-sdk")).href);
+  const { z } = await import("zod");
+  const sse = (res, events) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    for (const event of events) res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+    res.end();
+  };
+  const start = { type: "message_start", message: { id: "m", type: "message", role: "assistant", model: "claude-sonnet-4-5", content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } } };
+  const end = (reason) => [{ type: "message_delta", delta: { stop_reason: reason }, usage: { output_tokens: 1 } }, { type: "message_stop" }];
+  const call = (id, text) => [{ type: "content_block_start", index: 0, content_block: { type: "tool_use", id, name: "mcp__pi__message_user", input: {} } },
+    { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify({ text }) } }, { type: "content_block_stop", index: 0 }];
+  const text = [{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "more" } }, { type: "content_block_stop", index: 0 }];
+  // Each main request answers with the next of `replies`; others, as the title request, with text.
+  const run = async (env, replies) => {
+    const requests = [];
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => {
+        if (!req.url.startsWith("/v1/messages") || req.url.includes("count_tokens")) { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ input_tokens: 1 })); return; }
+        const request = JSON.parse(body);
+        if (!(request.tools ?? []).some((each) => each.name === "mcp__pi__message_user")) return sse(res, [start, ...text, ...end("end_turn")]);
+        requests.push(request);
+        sse(res, [start, ...(replies[requests.length - 1] ?? text), ...end(replies[requests.length - 1]?.[0]?.content_block?.type === "tool_use" ? "tool_use" : "end_turn")]);
+      });
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => server.close());
+    const home = mkdtempSync(join(tmpdir(), "cc-terminal-"));
+    const pi = sdk.createSdkMcpServer({ name: "pi", tools: [sdk.tool("message_user", "Send the user a message", { text: z.string() }, async () => ({ content: [{ type: "text", text: "Message sent." }] }))] });
+    const q = sdk.query({ prompt: "hello", options: { cwd: home, model: "claude-sonnet-4-5", tools: [], mcpServers: { pi }, allowedTools: ["mcp__pi__message_user"], permissionMode: "dontAsk", settingSources: [], persistSession: false,
+      env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: home, ANTHROPIC_API_KEY: "sk-ant-fake", ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.address().port}`,
+        CLAUDE_CODE_MAX_RETRIES: "0", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", CLAUDE_CODE_SILENT_TURN_REMINDER: "0", ...env },
+      extraArgs: { "strict-mcp-config": null } } });
+    for await (const message of q) if (message.type === "result") break;
+    return requests;
+  };
+  const nudged = (requests) => JSON.stringify(requests.at(-1).messages.at(-1)).includes("no visible output");
+  const silent = [];
+  assert.equal(nudged(await run({}, [call("toolu_1", "hi"), silent])), true, "Claude Code's request for a visible answer");
+  const told = await run({ CLAUDE_CODE_TERMINAL_MCP_TOOLS: "mcp__pi__message_user" }, [call("toolu_1", "hi"), silent]);
+  assert.equal(told.length, 2);
+  assert.equal(nudged(told), false);
+  assert.equal((await run({ CLAUDE_CODE_TERMINAL_MCP_TOOLS: "mcp__pi__message_user" }, [call("toolu_1", "hi"), call("toolu_2", "again"), text])).length, 3, "the turn goes on after message_user");
+});
