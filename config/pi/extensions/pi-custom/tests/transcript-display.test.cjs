@@ -279,6 +279,64 @@ test("once the agent speaks to the user through message_user, turns keep only wh
   }
 });
 
+test("what message_user said keeps its own spacing after the line, and a compaction does not undo the session's rule", async () => {
+  {
+  const { mode, restore, AssistantMessageComponent, ToolExecutionComponent, UserMessageComponent, Container, getMarkdownTheme } = await setup();
+  try {
+    const chat = mode.chatContainer;
+    // As pi-agents renders it: the text as a reply, in the tool's own frame.
+    const definition = { name: "message_user", renderShell: "self", renderCall: () => new Container(), renderResult: (result, _options, _theme, context) => {
+      const component = new AssistantMessageComponent(undefined, true, getMarkdownTheme(), undefined, context.outputPad);
+      component.updateContent({ role: "assistant", content: [{ type: "text", text: result.details.toUser.text }], stopReason: "stop", timestamp: 1 });
+      return component;
+    } };
+    const said = (id, text) => {
+      const component = new ToolExecutionComponent("message_user", id, {}, {}, definition, mode.ui, "/tmp");
+      component.updateResult({ content: [{ type: "text", text: "Message sent." }], details: { toUser: { text } } });
+      return component;
+    };
+    const lines = (component) => stripAnsi(component.render(60).join("\n")).split("\n");
+    const first = said("1", "First said"), second = said("2", "Second said");
+    chat.addChild(new UserMessageComponent("Question", getMarkdownTheme(), 1, [], undefined, new Date(0).toISOString()));
+    chat.addChild(new ToolExecutionComponent("read", "0", {}, {}, undefined, mode.ui, "/tmp"));
+    chat.addChild(first);
+    chat.addChild(second);
+    chat.addChild(new AssistantMessageComponent({ role: "assistant", content: [], stopReason: "stop", timestamp: 5000 }));
+    mode.renderInitialMessages();
+    const shown = stripAnsi(chat.render(60).join("\n")).split("\n");
+    const rule = shown.findIndex((line) => line.includes("─── Worked for"));
+    // The projection adds no line of its own between the line and what was said, nor between two of them.
+    assert.deepEqual(shown.slice(rule + 1), [...lines(first), ...lines(second)]);
+  } finally {
+    restore();
+  }
+  }
+  // A compaction took the result out of the chat that a resume shows; the session still spoke through message_user, so a
+  // turn without it folds.
+  const { mode, restore, AssistantMessageComponent, UserMessageComponent, getMarkdownTheme } = await setup();
+  try {
+    const chat = mode.chatContainer;
+    // First a branch that never spoke that way, then, as after /tree, a shorter one whose result was compacted away.
+    const plain = Array.from({ length: 3 }, () => ({ type: "message", message: { role: "user" } }));
+    let branch = plain, reads = 0;
+    mode.session.sessionManager = { getLeafId: () => (branch === plain ? "plain" : "spoke"), getBranch: () => (reads++, branch) };
+    chat.addChild(new UserMessageComponent("Later question", getMarkdownTheme(), 1, [], undefined, new Date(0).toISOString()));
+    chat.addChild(new AssistantMessageComponent({ role: "assistant", content: [{ type: "text", text: "Plain text" }], stopReason: "stop", timestamp: 3000 }));
+    mode.renderInitialMessages();
+    assert.match(stripAnsi(chat.render(60).join("\n")), /Plain text/);
+    // A frame of the same branch does not walk it again.
+    chat.render(60);
+    assert.equal(reads, 1);
+    branch = [{ type: "message", message: { role: "toolResult", toolName: "message_user", details: { toUser: { text: "Earlier" } } } }];
+    assert.doesNotMatch(stripAnsi(chat.render(60).join("\n")), /Plain text/);
+    // The rule follows the branch shown, the same after the view is turned off and on again.
+    branch = plain;
+    assert.match(stripAnsi(chat.render(60).join("\n")), /Plain text/);
+  } finally {
+    restore();
+  }
+});
+
 test("notifications without replies join the turn of the next reply", async () => {
   const { mode, restore, AssistantMessageComponent, CustomMessageComponent, UserMessageComponent, getMarkdownTheme } = await setup();
   try {

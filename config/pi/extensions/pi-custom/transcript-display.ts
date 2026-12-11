@@ -16,7 +16,7 @@ interface DisplayMode {
   chatContainer: Container;
   toolOutputExpanded: boolean;
   outputPad: number;
-  session: { isStreaming: boolean };
+  session: { isStreaming: boolean; sessionManager?: { getLeafId(): string | null; getBranch(): { type: string; message?: unknown }[] } };
   ui: { requestRender(force?: boolean): void };
   setToolsExpanded(expanded: boolean): void;
   showStatus(message: string): void;
@@ -66,6 +66,12 @@ function spokenToUser(child: Component): boolean {
   return toolName === "message_user" && typeof result?.details?.toUser?.text === "string";
 }
 
+// The same of a session entry, for a result a compaction took out of the chat.
+function spokeInEntry(entry: { type: string; message?: unknown }): boolean {
+  const message = entry.message as { role?: string; toolName?: string; details?: { toUser?: { text?: unknown } } } | undefined;
+  return entry.type === "message" && message?.role === "toolResult" && message.toolName === "message_user" && typeof message.details?.toUser?.text === "string";
+}
+
 // A failure is recovered when its turn goes on before the next user input.
 function recovered(children: Component[], index: number): boolean {
   for (let i = index + 1; i < children.length; i++) {
@@ -95,6 +101,8 @@ function compactTranscript(mode: DisplayMode, getTheme: () => Theme): () => void
   // When live replies were first seen finished; rebuilt ones carry their entry's time.
   const streamed = new WeakSet<Component>();
   const finished = new WeakMap<Component, number>();
+  // Whether the current branch spoke to the user through message_user, and the last entry of it read for that.
+  let spokeInBranch = false, read = 0, lastRead: unknown, leaf: string | null | undefined;
 
   chat.render = (width) => {
     projection.clear();
@@ -102,7 +110,18 @@ function compactTranscript(mode: DisplayMode, getTheme: () => Theme): () => void
     const streaming = mode.session.isStreaming;
     // A finished turn keeps only its last assistant text; earlier ones fold with its steps. Once the agent has spoken to
     // the user through a tool, a turn keeps what it said that way, and all its assistant text folds.
-    const spoken = children.some(spokenToUser);
+    // Read from the branch too, for a result a compaction took out of the chat; another branch, as after /tree, from its start.
+    // Only when the branch moved: reading it walks the whole history.
+    const sessions = mode.session.sessionManager;
+    if (sessions && sessions.getLeafId() !== leaf) {
+      leaf = sessions.getLeafId();
+      const branch = sessions.getBranch();
+      if (branch[read - 1] !== lastRead) { read = 0; spokeInBranch = false; }
+      spokeInBranch ||= branch.slice(read).some(spokeInEntry);
+      read = branch.length;
+      lastRead = branch.at(-1);
+    }
+    const spoken = spokeInBranch || children.some(spokenToUser);
     const folded = new Set<Component>();
     const starts = new Map<number, Turn>();
     const first: Turn = {};
