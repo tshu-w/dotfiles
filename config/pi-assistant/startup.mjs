@@ -56,7 +56,7 @@ export const promptFor = (message) => elementFor("telegram-message", payloadFor(
 
 // Each chat is the main Agent of pi-agents entry `telegram:<chat_id>`, in a host that keeps the options
 // of the client that started it. Milo runs in the home directory and loads its resources from here.
-export const piArgs = (chat) => ["main", "--name", `telegram:${chat}`, "--mode", "json", "--approve", "--exclude-tools", "questionnaire",
+export const piArgs = (chat) => ["main", "--name", `telegram:${chat}`, "--mode", "json", "--approve", "--exclude-tools", "questionnaire,message_user",
   "--append-system-prompt", path.join(root, "milo.md"), "--skill", path.join(root, "skills/telegram"),
   ...["env.ts", "model-fallback.ts"].flatMap((file) => ["--extension", path.join(root, "extensions", file)])];
 
