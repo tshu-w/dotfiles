@@ -90,7 +90,8 @@ export function prepareHistory(messages: readonly Message[]): { steps: PreparedH
     } else if (message.role === "assistant") {
       if (message.deferred !== undefined || message.errorMessage !== undefined) return undefined;
       const visible = message.content.filter(block => block.type !== "thinking");
-      if (!visible.length && message.content.length && message.stopReason === "stop") continue;
+      // A clean stop without visible text, such as one after the turn spoke through message_user, adds nothing.
+      if (!visible.length && message.stopReason === "stop") continue;
       if (!visible.length) return undefined;
       const first = visible[0];
       if (visible.length === 1 && first.type === "text") {

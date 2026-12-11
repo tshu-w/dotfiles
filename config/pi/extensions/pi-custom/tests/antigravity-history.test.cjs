@@ -574,3 +574,10 @@ test("rolls back steps and removes only new image files if any insertion fails",
   assert.deepEqual(readdirSync(fixture.imageDirectory), ["keep.txt"]);
   assert.equal(readFileSync(join(fixture.imageDirectory, "keep.txt"), "utf8"), "preexisting");
 });
+
+test("a turn that ended without text after it spoke through message_user imports as its tool pair", () => {
+  const prepared = prepareSteps([user("tell me"), ...pair("message_user", "Message sent."), assistant([])]);
+  assert.ok(prepared);
+  assert.deepEqual(prepared.map((step) => step.role), ["user", "call", "result"]);
+  assert.equal(prepareSteps([user("tell me"), assistant([], "toolUse")]), undefined);
+});

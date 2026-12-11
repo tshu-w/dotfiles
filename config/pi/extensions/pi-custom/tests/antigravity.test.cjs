@@ -3245,3 +3245,24 @@ test("native refresh failures warn using structured authentication codes without
   }
 });
 
+
+test("a turn that spoke through message_user and failed does not answer the next input", async (t) => {
+  const h = importFixture(t), history = [user("tell me")];
+  const first = await started(h, history, 0, h.settings);
+  const connection = first.connection;
+  const telling = connection.handlers.tool("message_user", { text: "Working on it." });
+  const said = await first.stream.result();
+  const told = { role: "toolResult", toolCallId: said.content[0].id, toolName: "message_user", content: [{ type: "text", text: "Message sent." }], details: { toUser: { text: "Working on it." } }, isError: false, timestamp: 0 };
+  const next = h.stream([...history, said, told], h.settings);
+  await telling;
+  const pending = connection.handlers.tool("echo", { value: "slow" }).catch(error => error);
+  const slow = await next.result();
+  connection.prompts[0].reject(new Error("ACP output closed"));
+  await pending;
+  const aborted = { role: "toolResult", toolCallId: slow.content[0].id, toolName: "echo", content: [{ type: "text", text: "Tool echo was aborted" }], isError: true, timestamp: 0 };
+  const failed = await h.stream([...history, said, told, slow, aborted], h.settings).result();
+  assert.equal(failed.stopReason, "error");
+  const asked = await started(h, [...history, said, told, slow, aborted, failed, user("and now?")], 2, h.settings);
+  asked.connection.finish();
+  assert.match((await asked.stream.result()).errorMessage, /without a text response/);
+});

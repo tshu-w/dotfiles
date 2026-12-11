@@ -495,7 +495,11 @@ export function createClaudeBridge(options: {
     try {
       for await (const message of q.query!) {
         if (q.stopped) return;
-        if (q.rejected !== undefined) throw new Error(message.type === "result" && "api_error_status" in message ? withApiStatus(q.rejected, message.api_error_status) : q.rejected);
+        if (q.rejected !== undefined) {
+          const rejected = q.rejected;
+          q.rejected = undefined;
+          throw new Error(message.type === "result" && "api_error_status" in message ? withApiStatus(rejected, message.api_error_status) : rejected);
+        }
         if (message.type === "stream_event" && !message.parent_tool_use_id) {
           if (message.event.type === "message_start") q.streaming = true;
           else if (message.event.type === "message_stop") q.streaming = false;
@@ -548,10 +552,10 @@ export function createClaudeBridge(options: {
           return;
         }
       }
-      if (q.rejected !== undefined) throw new Error(q.rejected);
       if (!q.stopped) throw new Error("Claude Code stream ended without a result");
     } catch (error) {
-      const message = queryError(error);
+      // A rejection the CLI did not get to give a result for, before it exited or the stream ended, stands.
+      const message = queryError(q.rejected !== undefined ? new Error(q.rejected) : error);
       if (message.startsWith(USAGE_CREDITS_ERROR)) {
         billing.error = message;
         for (const active of [...running]) stop(active, new Error(message));

@@ -1536,3 +1536,16 @@ test("Claude Code asks for no visible answer after message_user, and goes on aft
   assert.equal(nudged(told), false);
   assert.equal((await run({ CLAUDE_CODE_TERMINAL_MCP_TOOLS: "mcp__pi__message_user" }, [call("toolu_1", "hi"), call("toolu_2", "again"), text])).length, 3, "the turn goes on after message_user");
 });
+
+test("a rejection whose result never comes stands as it was", async (t) => {
+  const h = harness(t);
+  const stream = h.stream([user("hello")]);
+  await until(() => h.calls.length === 1);
+  h.calls[0].emit({ type: "assistant", uuid: "uuid-error", error: "invalid_request", message: { content: [{ type: "text", text: "Request failed" }] } });
+  // The CLI exits before its result.
+  await tick();
+  h.calls[0].fail(new Error("Claude Code process exited with code 1"));
+  const answer = await stream.result();
+  assert.equal(answer.errorMessage, "Claude Code: invalid_request\nRequest failed");
+  assert.equal(ai.isRetryableAssistantError(answer), false);
+});
