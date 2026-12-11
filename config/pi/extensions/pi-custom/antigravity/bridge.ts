@@ -111,10 +111,8 @@ function checkedPromptBytes(prompt: any[]): number {
 const NOT_VERIFIED = "Antigravity turn not verified";
 const CONTEXT_UNAVAILABLE = "Antigravity could not verify the conversation context.";
 const CONTEXT_WINDOW_EXCEEDED = "Antigravity context window exceeded.";
-const OVER_BUDGET_AFTER_TOOL = "Antigravity ran out of context after handing off tools. The turn was not retried.";
 const OVER_BUDGET_UNCLOSED = "Antigravity ran out of context and could not close the session cleanly.";
 const MCP_LIMIT_EXCEEDED = "Antigravity tool call exceeded the 3-minute MCP limit";
-const TRUNCATED_AFTER_TOOL = "Antigravity context was truncated after tool delivery";
 const TRUNCATED_UNCLOSED = "Antigravity context was truncated and the session could not be closed cleanly";
 const FAILED_AFTER_TOOL = "Antigravity failed after tool delivery; not retried (see native-errors.log)";
 const MAX_WAIT_TIMEOUT_SECONDS = 150;
@@ -322,10 +320,10 @@ export function createAntigravityBridge(options: {
       return;
     }
     const overBudget = error.integrity.status === "over_budget";
-    if (toolDelivered) {
-      reset(new Error(overBudget ? OVER_BUDGET_AFTER_TOOL : TRUNCATED_AFTER_TOOL), raw);
-      return;
-    }
+    // Tools that reached Pi have their results in its history: once the session is closed, Pi compacts and continues
+    // from the last of them, which rebuilds the native session from the compacted history.
+    const last = history.at(-1);
+    const resumeFrom = toolDelivered && last?.role === "toolResult" ? last.toolCallId : undefined;
     clearInterval(contextSampler);
     contextSampler = undefined;
     const epoch = ++generation, active = connection!, id = sessionId!, response = promptResponse, pending = tools;
@@ -349,7 +347,12 @@ export function createAntigravityBridge(options: {
       tools = [];
     }
     try { await closing; } catch { confirmed = false; }
-    if (epoch === generation) reset(confirmed ? raw : new Error(overBudget ? OVER_BUDGET_UNCLOSED : TRUNCATED_UNCLOSED));
+    if (epoch !== generation) return;
+    if (confirmed) {
+      toolDelivered = false;
+      if (resumeFrom) rebasedTool = resumeFrom;
+    }
+    reset(confirmed ? raw : new Error(overBudget ? OVER_BUDGET_UNCLOSED : TRUNCATED_UNCLOSED));
   }
 
   function publishUsage(snapshot: NativeUsageSnapshot, raw: typeof reportedUsage, source: "native_generation" | "acp_used", acp?: Record<string, unknown>) {

@@ -89,7 +89,7 @@ function harness(t, initialized = { agentCapabilities }, session = {}, options =
         const row = (typeof options.lastUsage === "function" ? options.lastUsage(used) : options.lastUsage)
           ?? { index: toolUsage ? 1 : 0, input: used, output: 0, cacheRead: 0, cacheWrite: 0 };
         return { ...row, generationIndex: row.index, totalTokens: used, generations: (typeof options.generations === "function" ? options.generations(used) : options.generations) ?? [...(toolUsage ? [toolUsage] : []), row],
-          contextIntegrity: options.lastIntegrity ?? { status: "intact" } };
+          contextIntegrity: (typeof options.lastIntegrity === "function" ? options.lastIntegrity() : options.lastIntegrity) ?? { status: "intact" } };
       },
     };
   };
@@ -1043,24 +1043,74 @@ test("overflow text without typed native truncation remains aborted", async (t) 
   assert.equal(ai.isContextOverflow(answer, model.contextWindow), false);
 });
 
-test("truncation at another tool cannot recover after any prior tool delivery", async (t) => {
-  const options = {};
-  const h = harness(t, undefined, {}, options);
-  const messages = [user("tool")], { stream, connection } = await started(h, messages);
-  const firstResult = connection.handlers.tool("echo", { value: "first" });
-  const first = await stream.result();
-  const next = h.stream([...messages, first, { role: "toolResult", toolCallId: first.content[0].id,
-    toolName: "echo", content: [{ type: "text", text: "executed once" }] }]);
-  await firstResult;
-  options.toolIntegrity = { status: "truncated" };
-  await assert.rejects(connection.handlers.tool("echo", { value: "second" }), /prompt is too long/);
-  const answer = await next.result();
-  assert.equal(answer.stopReason, "error");
-  assert.equal(answer.errorMessage, "Antigravity context was truncated after tool delivery");
-  assert.equal(ai.isRetryableAssistantError(answer), false);
-  assert.equal(ai.isContextOverflow(answer, model.contextWindow), false);
-  assert.equal(answer.content.some(block => block.type === "toolCall"), false);
-  assert.equal(connection.prompts.length, 1);
+test("context loss at a later tool closes the session and reports a recoverable overflow", async (t) => {
+  for (const status of ["truncated", "over_budget"]) {
+    const options = {};
+    const h = harness(t, undefined, {}, options);
+    const messages = [user("tool")], { stream, connection } = await started(h, messages);
+    const firstResult = connection.handlers.tool("echo", { value: "first" });
+    const first = await stream.result();
+    const next = h.stream([...messages, first, { role: "toolResult", toolCallId: first.content[0].id,
+      toolName: "echo", content: [{ type: "text", text: "executed once" }] }]);
+    await firstResult;
+    options.toolIntegrity = { status, generationIndex: 3, reason: status === "truncated" ? "max_token_limit" : "estimated_over_max" };
+    await assert.rejects(connection.handlers.tool("echo", { value: "second" }), status === "truncated" ? /prompt is too long/ : /context window exceeded/);
+    const answer = await next.result();
+    assert.equal(answer.stopReason, "error");
+    assert.equal(answer.errorMessage, status === "truncated"
+      ? "Antigravity prompt is too long. Shorten the input or use another model." : "Antigravity context window exceeded.");
+    assert.equal(ai.isRetryableAssistantError(answer), false);
+    assert.equal(ai.isContextOverflow(answer, model.contextWindow), true);
+    assert.equal(answer.content.some(block => block.type === "toolCall"), false);
+    assert.deepEqual(connection.calls.slice(-2).map(call => call.method), ["session/cancel", "session/close"]);
+    assert.equal(connection.closed, true);
+    assert.equal(connection.prompts.length, 1);
+  }
+});
+
+test("an overflow after tool delivery compacts once and continues from the last tool result without running a tool again", async (t) => {
+  let integrity = { status: "over_budget", generationIndex: 4, reason: "estimated_over_max" };
+  const h = importFixture(t, { lastIntegrity: () => integrity });
+  const history = [user("use echo")], executed = [];
+  const first = await started(h, history, 0, h.settings);
+  const reply = first.connection.handlers.tool("echo", { value: "once" });
+  const answer = await first.stream.result();
+  executed.push(...answer.content.filter(block => block.type === "toolCall"));
+  const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "done" }], isError: false, timestamp: 0 };
+  const next = h.stream([...history, answer, result], h.settings);
+  await reply;
+  first.connection.chunk("partial"); first.connection.finish();
+  const failure = await next.result();
+  assert.equal(failure.errorMessage, "Antigravity context window exceeded.");
+  assert.equal(ai.isContextOverflow(failure, model.contextWindow), true);
+  assert.equal(first.connection.closed, true);
+  // Pi's overflow recovery: compact, then continue from the context that ends at the tool result.
+  integrity = undefined;
+  await h.bridge.rebase();
+  const compacted = [user("Summary of earlier work"), answer, result];
+  const continued = await started(h, compacted, 2, h.settings);
+  assert.equal(h.connections[1].profile.historyTarget, true);
+  assert.equal(importedRows(h.databases[0]).length, 3);
+  assert.deepEqual(continued.connection.prompts[0].params.prompt, [{ type: "text", text: "Continue from the tool result above." }]);
+  continued.connection.chunk("finished"); continued.connection.finish();
+  const reply2 = await continued.stream.result();
+  assert.equal(reply2.stopReason, "stop");
+  executed.push(...reply2.content.filter(block => block.type === "toolCall"));
+  assert.equal(executed.length, 1);
+  // Pi retries an overflow once: another one after the recovery stands.
+  const { AgentSession } = await jiti.import(join(PI_PACKAGE, "dist/core/agent-session.js"));
+  const calls = [];
+  const session = {
+    model, _overflowRecoveryAttempted: false,
+    settingsManager: { getCompactionSettings: () => ({ enabled: true, reserveTokens: 0 }) },
+    _modelForMessage: () => model, _findPersistedMessageEntryId: () => undefined,
+    sessionManager: { getBranch: () => [], buildSessionProjection: () => ({ entries: [] }) },
+    _omitRecoveryAttempt() {}, _emit() {}, async _emitSessionCompactFailed() {},
+    _runAutoCompaction: async (reason, willRetry) => { calls.push({ reason, willRetry }); return true; },
+  };
+  assert.equal(await AgentSession.prototype._checkCompaction.call(session, failure), true);
+  assert.equal(await AgentSession.prototype._checkCompaction.call(session, { ...failure, timestamp: failure.timestamp + 1 }), false);
+  assert.deepEqual(calls, [{ reason: "overflow", willRetry: true }]);
 });
 
 test("unknown or truncated native context stops before a Pi tool can execute", async (t) => {
@@ -1079,7 +1129,7 @@ test("unknown or truncated native context stops before a Pi tool can execute", a
   }
 });
 
-test("late integrity failure closes cleanly on overflow and never retries after tool delivery", async (t) => {
+test("late integrity failure closes cleanly on overflow, also after tool delivery", async (t) => {
   for (const status of ["unknown", "truncated", "over_budget"]) for (const mode of ["ordinary", "independent", "after-tool"]) {
     const h = harness(t, undefined, {}, { independent: mode === "independent", lastIntegrity: { status },
       cancel() { throw new Error("Antigravity has no active prompt to cancel"); } });
@@ -1093,10 +1143,9 @@ test("late integrity failure closes cleanly on overflow and never retries after 
     }
     first.connection.chunk("Visible answer"); first.connection.finish();
     const answer = await stream.result();
-    const recoverable = status !== "unknown" && mode !== "after-tool";
+    const recoverable = status !== "unknown";
     assert.equal(answer.stopReason, "error", `${status}/${mode}`);
-    if (status === "over_budget") assert.equal(answer.errorMessage, mode === "after-tool"
-      ? "Antigravity ran out of context after handing off tools. The turn was not retried." : "Antigravity context window exceeded.");
+    if (status === "over_budget") assert.equal(answer.errorMessage, "Antigravity context window exceeded.");
     assert.equal(answer.content[0].text, "Visible answer");
     assert.ok(answer.usage.antigravity);
     assert.equal(ai.isRetryableAssistantError(answer), false);
