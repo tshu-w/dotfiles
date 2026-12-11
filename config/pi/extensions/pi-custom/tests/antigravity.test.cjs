@@ -1365,6 +1365,22 @@ test("a thinking-only or empty ACP completion is an explicit error, not a silent
   }
 });
 
+test("an empty completion after a message_user result that spoke to the user ends the turn normally", async (t) => {
+  for (const [details, isError, ok] of [[{ toUser: { text: "Done." } }, false, true], [undefined, false, false], [{ toUser: { text: "Done." } }, true, false]]) {
+    const h = harness(t), history = [user("tell me")];
+    const { stream, connection } = await started(h, history);
+    const reply = connection.handlers.tool("message_user", { text: "Done." });
+    const answer = await stream.result();
+    const told = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "message_user", content: [{ type: "text", text: "Message sent." }], details, isError, timestamp: 0 };
+    const next = h.stream([...history, answer, told]);
+    await reply;
+    connection.finish();
+    const final = await next.result();
+    assert.equal(final.stopReason, ok ? "stop" : "error", JSON.stringify({ details, isError }));
+    if (!ok) assert.match(final.errorMessage, /without a text response/);
+  }
+});
+
 test("a prompt at the text budget can continue without counting prior history again", { timeout: 3000 }, async (t) => {
   const h = harness(t), history = [user("x".repeat(185_000))];
   const { stream, connection } = await started(h, history);

@@ -158,6 +158,15 @@ function isRecoverableErrorMessage(message: string, contextWindow = 0): boolean 
 // An overflow stays one after tool delivery: Pi compacts and continues, and nothing is retried as it was.
 const isOverflowMessage = (message: string, contextWindow = 0) => isContextOverflow(errorProbe(message), contextWindow);
 
+// Since the last user input, the agent spoke to the user through message_user, which is its answer.
+function spokeToUser(messages: any[]): boolean {
+  for (let index = messages.length - 1; index >= 0 && messages[index].role !== "user"; index--) {
+    const message = messages[index];
+    if (message.role === "toolResult" && message.toolName === "message_user" && !message.isError && typeof message.details?.toUser?.text === "string") return true;
+  }
+  return false;
+}
+
 const DEFAULT_PROFILE = "antigravity-cli";
 const validSessionId = (id: unknown): id is string => typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
 
@@ -839,7 +848,7 @@ export function createAntigravityBridge(options: {
     prompting = false;
     promptUsage = undefined;
     if (["refusal", "max_turn_requests"].includes(response.stopReason)) reset(new Error(`Antigravity stopped: ${response.stopReason}`));
-    else if (!output.content.some((block) => block.type === "text" && block.text.trim())) {
+    else if (!output.content.some((block) => block.type === "text" && block.text.trim()) && !spokeToUser(history)) {
       reset(new Error("Antigravity finished without a text response; check tool permissions and ACP events"));
     } else {
       terminal(response.stopReason === "max_tokens" ? "length" : "stop");
