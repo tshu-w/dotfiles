@@ -1,10 +1,9 @@
 const assert = require("node:assert/strict");
 const { test, before } = require("node:test");
-const { execFileSync } = require("node:child_process");
 const { createHash } = require("node:crypto");
-const { appendFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, statSync, utimesSync, writeFileSync } = require("node:fs");
+const { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, utimesSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
-const { dirname, join, relative } = require("node:path");
+const { join, relative } = require("node:path");
 const { pathToFileURL } = require("node:url");
 // Keep the once-per-process orphan cleanup away from the real state directory.
 globalThis[Symbol.for("pi-custom:claude-orphans-removed")] = true;
@@ -15,7 +14,7 @@ const directory = mkdtempSync(join(tmpdir(), "pi-claude-test-"));
 process.env.CLAUDE_CONFIG_DIR = join(directory, "claude");
 process.env.XDG_STATE_HOME = join(directory, "state");
 const jiti = createPiJiti(__filename);
-let createClaudeBridge, ai, sessions, Client, InMemoryTransport, model;
+let createClaudeBridge, ai, sessions, Client, InMemoryTransport, model, buildSystemPromptState, loader, core;
 const user = (content) => ({ role: "user", content, timestamp: Date.now() });
 const tool = { name: "echo", description: "Echo input", parameters: {
   type: "object", properties: { value: { anyOf: [{ type: "string" }, { type: "object", additionalProperties: { type: "number" } }] } }, required: ["value"],
@@ -27,6 +26,15 @@ async function until(predicate) {
   for (let i = 0; i < 100; i++) { if (predicate()) return; await tick(); }
   throw new Error("Expected asynchronous state was not reached");
 }
+const streamOn = (bridge, messages, options = {}, tools = [tool], selectedModel = model) => bridge.streamSimple(
+  selectedModel, ai.normalizeContext({ systemPrompt: "Use Pi tools only.", tools, messages }), { sessionId: "pi-main", ...options });
+const appendToolResults = (sessionId, uuid, items) => appendFileSync(sessions.getSessionPath(sessionId, directory),
+  JSON.stringify({ type: "user", uuid, message: { role: "user", content: items.map(([tool_use_id, content]) => ({ type: "tool_result", tool_use_id, content })) } }) + "\n");
+function createSecondaryBridge(t, query, overrides = {}) {
+  const bridge = createClaudeBridge({ cwd: () => directory, sessionId: () => "pi-main", save() {}, clear() {}, forkSources: () => [], query, ...overrides });
+  t.after(() => bridge.reset());
+  return bridge;
+}
 
 before(async () => {
   ({ createClaudeBridge } = await jiti.import(join(CUSTOM, "claude/bridge.ts")));
@@ -34,6 +42,9 @@ before(async () => {
   sessions = await import("cc-session-io");
   ({ Client } = await import("@modelcontextprotocol/sdk/client/index.js"));
   ({ InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js"));
+  ({ buildSystemPromptState } = await import(pathToFileURL(join(PI_PACKAGE, "dist/core/system-prompt.js"))));
+  loader = await import(pathToFileURL(join(PI_PACKAGE, "dist/core/extensions/loader.js")));
+  core = await import(pathToFileURL(join(PI_PACKAGE, "dist/index.js")));
   model = { ...ai.getModel("anthropic", "claude-haiku-4-5"), provider: "claude-code", api: "claude-code" };
 });
 
@@ -74,14 +85,15 @@ function harness(t, accountInfo = async () => ({ apiProvider: "firstParty", subs
       },
       // Claude Code's record of the tool uses, which makes the tool gap a resume point.
       record(ids, uuid = "uuid-tools") { this.emit({ type: "assistant", uuid, message: { content: ids.map((id) => ({ type: "tool_use", id })) } }); },
-      tools(ids = ["call-a", "call-b"]) {
+      tools(specs = ["call-a", "call-b"], outputTokens = 20) {
         this.begin();
-        for (const [index, id] of ids.entries()) {
-          this.event({ type: "content_block_start", index, content_block: { type: "tool_use", id, name: "mcp__pi__echo", input: {} } });
-          this.event({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: JSON.stringify({ value: id }) } });
+        for (const [index, spec] of specs.entries()) {
+          const { id, name = "mcp__pi__echo", input = {}, partialJson = JSON.stringify({ value: id }) } = typeof spec === "string" ? { id: spec } : spec;
+          this.event({ type: "content_block_start", index, content_block: { type: "tool_use", id, name, input } });
+          if (partialJson !== null) this.event({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: partialJson } });
           this.event({ type: "content_block_stop", index });
         }
-        this.event({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 20 } });
+        this.event({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: outputTokens } });
         this.event({ type: "message_stop" });
       },
       finish() {
@@ -104,9 +116,18 @@ function harness(t, accountInfo = async () => ({ apiProvider: "firstParty", subs
   };
   const bridge = createClaudeBridge({ cwd: () => directory, sessionId: () => "pi-main", save: (state) => saved.push(state), clear() { saved.cleared = saved.length; }, forkSources: () => [], query, trace: (message) => traces.push(message) });
   t.after(() => bridge.reset());
-  const stream = (messages, options = {}, tools = [tool]) => bridge.streamSimple(model,
-    ai.normalizeContext({ systemPrompt: "Use Pi tools only.", tools, messages }), { sessionId: "pi-main", ...options });
-  return { bridge, calls, saved, traces, stream, query, initless: (value = true) => { initless = value; } };
+  const stream = (messages, options = {}, tools = [tool]) => streamOn(bridge, messages, options, tools);
+  const start = async (messages, options = {}, tools = [tool]) => {
+    const index = calls.length, active = stream(messages, options, tools);
+    await until(() => calls.length === index + 1);
+    return { stream: active, call: calls[index] };
+  };
+  const turn = async (messages, text = "done", options = {}, tools = [tool]) => {
+    const { stream: active, call } = await start(messages, options, tools);
+    call.text(text); call.finish();
+    return active.result();
+  };
+  return { bridge, calls, saved, traces, stream, start, turn, query, initless: (value = true) => { initless = value; } };
 }
 
 const callTool = (client, id) => client.callTool({ name: "echo", arguments: { value: id }, _meta: { "claudecode/toolUseId": id } });
@@ -215,8 +236,7 @@ test("streams text, usage and payload edits; resumes and restores unchanged hist
 test("mid-conversation system patches resume as user text without changing the prompt", { timeout: 10000 }, async (t) => {
   const h = harness(t), history = [user("hello")];
   const patched = { ...model, compat: { ...model.compat, supportsMidConvoSystemMessages: true } };
-  const stream = (messages) => h.bridge.streamSimple(patched,
-    ai.normalizeContext({ systemPrompt: "Use Pi tools only.", tools: [tool], messages }), { sessionId: "pi-main" });
+  const stream = (messages) => streamOn(h.bridge, messages, {}, [tool], patched);
   const first = stream(history);
   await until(() => h.calls.length === 1);
   h.calls[0].text("hello back"); h.calls[0].finish();
@@ -235,7 +255,6 @@ test("mid-conversation system patches resume as user text without changing the p
 });
 
 test("Claude preset retains current Pi constraints and routes their tool references through MCP", { timeout: 10000 }, async (t) => {
-  const { buildSystemPromptState } = await import(pathToFileURL(join(PI_PACKAGE, "dist/core/system-prompt.js")));
   const state = buildSystemPromptState({
     cwd: directory, selectedTools: ["read", "echo"],
     toolSnippets: { read: "Read files", echo: "Echo input" },
@@ -281,7 +300,6 @@ test("Claude preset retains current Pi constraints and routes their tool referen
 });
 
 test("old Pi install paths do not leak the default docs into Claude", { timeout: 10000 }, async (t) => {
-  const { buildSystemPromptState } = await import(pathToFileURL(join(PI_PACKAGE, "dist/core/system-prompt.js")));
   const native = buildSystemPromptState({ cwd: directory });
   const staleDocs = native.sections.docs.replace(
     /^(- (?:Main documentation|Additional docs|Examples): )\S+?(?=\/@earendil-works\/pi-coding-agent\/)/gm,
@@ -307,7 +325,6 @@ const OLD_PREAMBLE = "You are an expert coding assistant operating inside pi, a 
 const OLD_DOCS = "<docs>\nPi documentation (read only when the user asks about pi itself, its SDK, extensions, themes, skills, or TUI):\n- Main documentation: /previous-pi-install/@earendil-works/pi-coding-agent/README.md\n- Additional docs: /previous-pi-install/@earendil-works/pi-coding-agent/docs\n- Examples: /previous-pi-install/@earendil-works/pi-coding-agent/examples (extensions, custom tools, SDK)\n- When reading pi docs or examples, resolve docs/... under Additional docs and examples/... under Examples, not the current working directory\n- When asked about: extensions (docs/extensions.md, examples/extensions/), themes (docs/themes.md), skills (docs/skills.md), prompt templates (docs/prompt-templates.md), TUI components (docs/tui.md), keybindings (docs/keybindings.md), SDK integrations (docs/sdk.md), custom providers (docs/custom-provider.md), adding models (docs/models.md), pi packages (docs/packages.md), environment variables (docs/environment-variables.md), MCP servers (docs/mcp.md), codemode scripts and non-LLM models such as classifiers and image models (docs/codemode.md)\n- When working on pi topics, read the docs and examples, and follow .md cross-references before implementing\n- Always read pi .md files completely and follow links to related docs (e.g., tui.md for TUI API details)\n</docs>";
 
 test("default Pi docs and identity from older Pi versions never reach Claude", { timeout: 10000 }, async (t) => {
-  const { buildSystemPromptState } = await import(pathToFileURL(join(PI_PACKAGE, "dist/core/system-prompt.js")));
   const native = buildSystemPromptState({ cwd: directory });
   const h = harness(t), history = [
     { role: "system", ...native, sections: { ...native.sections, preamble: OLD_PREAMBLE, docs: OLD_DOCS }, toolsAdded: [tool], timestamp: 0 },
@@ -332,7 +349,6 @@ test("default Pi docs and identity from older Pi versions never reach Claude", {
 });
 
 test("custom sections survive projection and full prompt overrides remain exact", { timeout: 10000 }, async (t) => {
-  const { buildSystemPromptState } = await import(pathToFileURL(join(PI_PACKAGE, "dist/core/system-prompt.js")));
   const native = buildSystemPromptState({ cwd: directory });
   const state = buildSystemPromptState({
     cwd: directory, customPrompt: "User-defined identity. Use echo for approvals.",
@@ -426,10 +442,7 @@ test("Pi executes parallel tools; MCP pairs out of order and steering is written
 
 test("an aborted response keeps the resume point and the next turn resumes without it", { timeout: 10000 }, async (t) => {
   const h = harness(t), history = [user("hello")];
-  const first = h.stream(history);
-  await until(() => h.calls.length === 1);
-  h.calls[0].text("hello back"); h.calls[0].finish();
-  const answer = await first.result(), state = h.saved[0], controller = new AbortController();
+  const answer = await h.turn(history, "hello back"), state = h.saved[0], controller = new AbortController();
   const second = h.stream([...history, answer, user("long task")], { signal: controller.signal });
   await until(() => h.calls.length === 2 && h.calls[1].prompts.length === 1);
   h.calls[1].begin();
@@ -447,15 +460,13 @@ test("an aborted response keeps the resume point and the next turn resumes witho
 
 test("abort during the tool gap releases MCP and resumes at Claude Code's interrupted result", { timeout: 10000 }, async (t) => {
   const h = harness(t), history = [user("tool")], controller = new AbortController();
-  const first = h.stream(history, { signal: controller.signal });
-  await until(() => h.calls.length === 1);
-  const q = h.calls[0], client = await q.client();
+  const { stream: first, call: q } = await h.start(history, { signal: controller.signal });
+  const client = await q.client();
   q.tools(["call-a"]); q.record(["call-a"]); const answer = await first.result();
   const pending = callTool(client, "call-a");
   // Claude Code answers the tool use itself when its query is closed.
   await until(() => h.saved.length === 1);
-  appendFileSync(sessions.getSessionPath(q.sessionId, directory), JSON.stringify({ type: "user", uuid: "uuid-interrupted",
-    message: { role: "user", content: [{ type: "tool_result", tool_use_id: "call-a", content: "The tool call was interrupted." }] } }) + "\n");
+  appendToolResults(q.sessionId, "uuid-interrupted", [["call-a", "The tool call was interrupted."]]);
   await tick(); controller.abort();
   assert.equal((await pending).isError, true);
   await until(() => q.closed);
@@ -472,9 +483,8 @@ test("abort during the tool gap releases MCP and resumes at Claude Code's interr
 
 test("a finished tool's result reaches Claude Code before an abort ends the batch", { timeout: 10000 }, async (t) => {
   const h = harness(t), history = [user("tools")], controller = new AbortController();
-  const first = h.stream(history, { signal: controller.signal });
-  await until(() => h.calls.length === 1);
-  const q = h.calls[0], client = await q.client();
+  const { stream: first, call: q } = await h.start(history, { signal: controller.signal });
+  const client = await q.client();
   q.tools(["call-a", "call-b"]); q.record(["call-a", "call-b"]);
   const answer = await first.result();
   await until(() => h.saved.length === 1);
@@ -482,9 +492,7 @@ test("a finished tool's result reaches Claude Code before an abort ends the batc
   // call-a finishes in Pi while call-b still runs; then the user aborts.
   h.bridge.deliver("call-a", [{ type: "text", text: "real output" }], false);
   assert.deepEqual((await a).content, [{ type: "text", text: "real output" }]);
-  appendFileSync(sessions.getSessionPath(q.sessionId, directory), JSON.stringify({ type: "user", uuid: "uuid-interrupted",
-    message: { role: "user", content: [{ type: "tool_result", tool_use_id: "call-a", content: "real output" },
-      { type: "tool_result", tool_use_id: "call-b", content: "The tool call was interrupted." }] } }) + "\n");
+  appendToolResults(q.sessionId, "uuid-interrupted", [["call-a", "real output"], ["call-b", "The tool call was interrupted."]]);
   controller.abort();
   assert.equal((await b).isError, true);
   await until(() => h.saved.at(-1).answered);
@@ -499,9 +507,8 @@ test("a finished tool's result reaches Claude Code before an abort ends the batc
 
 test("the batch's last result waits for Pi's continuation", { timeout: 10000 }, async (t) => {
   const h = harness(t), history = [user("tools")];
-  const first = h.stream(history);
-  await until(() => h.calls.length === 1);
-  const q = h.calls[0], client = await q.client();
+  const { stream: first, call: q } = await h.start(history);
+  const client = await q.client();
   q.tools(["call-a", "call-b"]);
   const answer = await first.result();
   const [a, b] = [callTool(client, "call-a"), callTool(client, "call-b")];
@@ -523,36 +530,30 @@ test("the batch's last result waits for Pi's continuation", { timeout: 10000 }, 
 
 test("a result that differs from what was handed over early rebuilds", { timeout: 10000 }, async (t) => {
   const h = harness(t), history = [user("tools")];
-  const first = h.stream(history);
-  await until(() => h.calls.length === 1);
-  const q = h.calls[0], client = await q.client();
+  const { stream: first, call: q } = await h.start(history);
+  const client = await q.client();
   q.tools(["call-a", "call-b"]);
   const answer = await first.result();
   void callTool(client, "call-a"); void callTool(client, "call-b");
   h.bridge.deliver("call-a", [{ type: "text", text: "early" }], false);
-  const next = h.stream([...history, answer, result("call-a", "changed later"), result("call-b", "B")]);
-  await until(() => h.calls.length === 2);
+  const { stream: next, call: rebuilt } = await h.start([...history, answer, result("call-a", "changed later"), result("call-b", "B")]);
   await until(() => q.closed);
-  assert.notEqual(h.calls[1].options.resume, q.sessionId);
-  h.calls[1].text("rebuilt"); h.calls[1].finish();
+  assert.notEqual(rebuilt.options.resume, q.sessionId);
+  rebuilt.text("rebuilt"); rebuilt.finish();
   await next.result();
 });
 
 test("history rewrites use a new imported session and leave the old session untouched", { timeout: 10000 }, async (t) => {
   const h = harness(t);
-  const first = h.stream([user("old secret")]);
-  await until(() => h.calls.length === 1);
-  h.calls[0].text("old answer"); h.calls[0].finish();
-  const answer = await first.result(), old = h.saved[0];
+  const answer = await h.turn([user("old secret")], "old answer"), old = h.saved[0];
   const path = sessions.getSessionPath(old.sessionId, directory), before = readFileSync(path, "utf8");
-  const next = h.stream([user("summary only"), answer, user("next")]);
-  await until(() => h.calls.length === 2);
-  const resume = h.calls[1].options.resume;
+  const { stream: next, call: rebuilt } = await h.start([user("summary only"), answer, user("next")]);
+  const resume = rebuilt.options.resume;
   assert.notEqual(resume, old.sessionId);
   const imported = readFileSync(sessions.getSessionPath(resume, directory), "utf8");
   assert.match(imported, /summary only/); assert.doesNotMatch(imported, /old secret/);
   assert.equal(readFileSync(path, "utf8"), before);
-  h.calls[1].text("new answer"); h.calls[1].finish();
+  rebuilt.text("new answer"); rebuilt.finish();
   assert.equal((await next.result()).stopReason, "stop");
 });
 
@@ -571,10 +572,7 @@ test("concurrent independent requests do not overwrite main-session state", { ti
 
 test("other requests extending the main history fork its CC session and remove the fork", { timeout: 10000 }, async (t) => {
   const h = harness(t), history = [user("hello")];
-  const first = h.stream(history);
-  await until(() => h.calls.length === 1);
-  h.calls[0].text("hello back"); h.calls[0].finish();
-  const answer = await first.result(), state = structuredClone(h.saved[0]);
+  const answer = await h.turn(history, "hello back"), state = structuredClone(h.saved[0]);
   const compaction = h.stream([...history, answer, user("summarize")], { sessionId: "compaction" });
   await until(() => h.calls.length === 2 && h.calls[1].prompts.length === 1);
   assert.equal(h.calls[1].options.resume, state.sessionId);
@@ -584,44 +582,29 @@ test("other requests extending the main history fork its CC session and remove t
   assert.equal(h.saved.length, 1);
   await until(() => !existsSync(sessions.getSessionPath(h.calls[1].sessionId, directory)));
   assert.equal(existsSync(sessions.getSessionPath(state.sessionId, directory)), true);
-  const warm = h.stream([...history, answer, user("again")], { disableContinuation: true });
-  await until(() => h.calls.length === 3);
+  await h.turn([...history, answer, user("again")], "warm", { disableContinuation: true });
   assert.equal(h.calls[2].options.forkSession, true);
-  h.calls[2].text("warm"); h.calls[2].finish();
-  await warm.result();
   assert.equal(h.saved.length, 1);
-  const next = h.stream([...history, answer, user("again")]);
-  await until(() => h.calls.length === 4);
+  await h.turn([...history, answer, user("again")], "again back");
   assert.equal(h.calls[3].options.resume, state.sessionId);
   assert.equal(h.calls[3].options.forkSession, undefined);
-  h.calls[3].text("again back"); h.calls[3].finish();
-  await next.result();
 });
 
 test("a side request that imports history removes its private session once Claude Code exits", { timeout: 10000 }, async (t) => {
   const h = harness(t);
-  const first = h.stream([user("hello")]);
-  await until(() => h.calls.length === 1);
-  h.calls[0].text("hello back"); h.calls[0].finish();
-  const answer = await first.result();
-  const side = h.stream([user("rewritten"), answer, user("summarize")], { disableContinuation: true });
-  await until(() => h.calls.length === 2);
-  const path = sessions.getSessionPath(h.calls[1].options.resume, directory);
+  const answer = await h.turn([user("hello")], "hello back");
+  const { stream: side, call } = await h.start([user("rewritten"), answer, user("summarize")], { disableContinuation: true });
+  const path = sessions.getSessionPath(call.options.resume, directory);
   assert.equal(statSync(path).mode & 0o777, 0o600);
-  h.calls[1].text("summary"); h.calls[1].finish();
+  call.text("summary"); call.finish();
   await side.result();
   await until(() => !existsSync(path));
 });
 
 test("a replay that stops at a tool call is closed with its fork", { timeout: 10000 }, async (t) => {
   const h = harness(t), history = [user("hello")];
-  const first = h.stream(history);
-  await until(() => h.calls.length === 1);
-  h.calls[0].text("hello back"); h.calls[0].finish();
-  const answer = await first.result();
-  const warm = h.stream([...history, answer, user("again")], { disableContinuation: true });
-  await until(() => h.calls.length === 2);
-  const q = h.calls[1];
+  const answer = await h.turn(history, "hello back");
+  const { stream: warm, call: q } = await h.start([...history, answer, user("again")], { disableContinuation: true });
   q.tools(["call-a"]);
   assert.equal((await warm.result()).stopReason, "toolUse");
   await until(() => q.closed);
@@ -634,10 +617,7 @@ test("a side fork whose account check fails removes its fork file", { timeout: 1
     if (checks++) throw new Error("account lookup failed");
     return { apiProvider: "firstParty", subscriptionType: "max" };
   });
-  const first = h.stream([user("hello")]);
-  await until(() => h.calls.length === 1);
-  h.calls[0].text("hello back"); h.calls[0].finish();
-  const answer = await first.result();
+  const answer = await h.turn([user("hello")], "hello back");
   const side = await h.stream([user("hello"), answer, user("side")], { sessionId: "side" }).result();
   assert.equal(side.stopReason, "error");
   const fork = h.calls[1].options.sessionId;
@@ -647,9 +627,7 @@ test("a side fork whose account check fails removes its fork file", { timeout: 1
 
 test("requests extending the running main query at its tool gap fork there with the tool results", { timeout: 10000 }, async (t) => {
   const h = harness(t), history = [user("tool")];
-  const first = h.stream(history);
-  await until(() => h.calls.length === 1);
-  const q = h.calls[0];
+  const { stream: first, call: q } = await h.start(history);
   q.tools(["call-a"]); q.record(["call-a"], "uuid-gap");
   const answer = await first.result();
   await until(() => h.saved.length === 1);
@@ -669,29 +647,24 @@ test("requests extending the running main query at its tool gap fork there with 
 
 test("diverging history at a tool gap stops the old main query so later turns resume", { timeout: 10000 }, async (t) => {
   const h = harness(t), history = [user("compact me")];
-  const first = h.stream(history);
-  await until(() => h.calls.length === 1);
-  const oldQuery = h.calls[0];
+  const { stream: first, call: oldQuery } = await h.start(history);
   oldQuery.tools(["call-compact"]); oldQuery.record(["call-compact"], "uuid-gap");
   await first.result();
 
   // Compaction replaces history so it no longer extends the paused tool-gap query.
   const compacted = [user("compacted summary")];
-  const second = h.stream(compacted);
-  await until(() => h.calls.length === 2);
+  const { stream: second, call: secondCall } = await h.start(compacted);
   assert.equal(oldQuery.closed, true);
-  assert.equal(h.calls[1].options.persistSession, true);
-  h.calls[1].text("after compact"); h.calls[1].finish();
+  assert.equal(secondCall.options.persistSession, true);
+  secondCall.text("after compact"); secondCall.finish();
   const secondAnswer = await second.result();
   assert.equal(secondAnswer.stopReason, "stop");
 
   // The next turn resumes the new main session instead of rebuilding every turn.
-  const third = h.stream([...compacted, secondAnswer, user("follow up")]);
-  await until(() => h.calls.length === 3);
-  assert.equal(h.calls[2].options.resume, h.calls[1].sessionId);
+  const thirdAnswer = await h.turn([...compacted, secondAnswer, user("follow up")], "resumed");
+  assert.equal(h.calls[2].options.resume, secondCall.sessionId);
   assert.equal(h.calls[2].options.forkSession, undefined);
-  h.calls[2].text("resumed"); h.calls[2].finish();
-  assert.equal((await third.result()).stopReason, "stop");
+  assert.equal(thirdAnswer.stopReason, "stop");
 });
 
 test("continuing a concurrent same-session tool gap leaves the paused main query intact", { timeout: 10000 }, async (t) => {
@@ -731,16 +704,11 @@ test("continuing a concurrent same-session tool gap leaves the paused main query
 
 test("a paused main query whose CLI is still exiting is forked instead of resumed in place", { timeout: 10000 }, async (t) => {
   const h = harness(t), u1 = user("turn 1");
-  const first = h.stream([u1]);
-  await until(() => h.calls.length === 1);
-  h.calls[0].text("answer 1"); h.calls[0].finish();
-  const a1 = await first.result();
+  const a1 = await h.turn([u1], "answer 1");
   await until(() => h.calls[0].closed);
 
   // Second turn resumes the same CC session and pauses at a tool gap with a slow exit.
-  const second = h.stream([u1, a1, user("turn 2")]);
-  await until(() => h.calls.length === 2);
-  const paused = h.calls[1];
+  const { stream: second, call: paused } = await h.start([u1, a1, user("turn 2")]);
   assert.equal(paused.options.resume, h.calls[0].sessionId);
   let releaseInterrupt;
   paused.interrupt = () => new Promise((resolve) => { releaseInterrupt = resolve; });
@@ -748,29 +716,23 @@ test("a paused main query whose CLI is still exiting is forked instead of resume
   await second.result();
 
   // A diverging history that still matches the earlier checkpoint must fork while the old CLI is exiting.
-  const third = h.stream([u1, a1, user("branch 2")]);
-  await until(() => h.calls.length === 3);
+  const { stream: third, call: branched } = await h.start([u1, a1, user("branch 2")]);
   assert.equal(paused.closed, false);
-  assert.equal(h.calls[2].options.resume, h.calls[0].sessionId);
-  assert.equal(h.calls[2].options.forkSession, true);
+  assert.equal(branched.options.resume, h.calls[0].sessionId);
+  assert.equal(branched.options.forkSession, true);
   releaseInterrupt();
   await until(() => paused.closed);
-  h.calls[2].text("branched"); h.calls[2].finish();
+  branched.text("branched"); branched.finish();
   assert.equal((await third.result()).stopReason, "stop");
 });
 
 test("compact stops only the main query and leaves independent side/fork requests running", { timeout: 10000 }, async (t) => {
   const h = harness(t);
-  const mainTurn = h.stream([user("main")]);
-  await until(() => h.calls.length === 1);
-  const mainQuery = h.calls[0];
+  const { stream: mainTurn, call: mainQuery } = await h.start([user("main")]);
   mainQuery.tools(["call-main"]);
   await mainTurn.result();
 
-  const sideTurn = h.stream([user("side")], { sessionId: "side" });
-  await until(() => h.calls.length === 2);
-  const sideQuery = h.calls[1];
-
+  const { stream: sideTurn, call: sideQuery } = await h.start([user("side")], { sessionId: "side" });
   h.bridge.compact();
   await until(() => mainQuery.closed);
   assert.equal(sideQuery.closed, false);
@@ -824,21 +786,16 @@ test("compact invalidates a pre-compaction main request awaiting onPayload witho
 
 test("a tool-gap point restored after a hard exit resumes at Claude Code's interrupted result", { timeout: 10000 }, async (t) => {
   const h = harness(t), history = [user("tool")];
-  const first = h.stream(history);
-  await until(() => h.calls.length === 1);
-  const q = h.calls[0];
+  const { stream: first, call: q } = await h.start(history);
   q.tools(["call-a"]); q.record(["call-a"]);
   const answer = await first.result();
   await until(() => h.saved.length === 1);
   assert.deepEqual(h.saved[0].pending, ["call-a"]);
   // Pi was killed: the next process restores the persisted gap point without a reset.
-  appendFileSync(sessions.getSessionPath(q.sessionId, directory), JSON.stringify({ type: "user", uuid: "uuid-interrupted",
-    message: { role: "user", content: [{ type: "tool_result", tool_use_id: "call-a", content: "The tool call was interrupted." }] } }) + "\n");
-  const restarted = createClaudeBridge({ cwd: () => directory, sessionId: () => "pi-main", save() {}, clear() {}, forkSources: () => [], query: h.query });
-  t.after(() => restarted.reset());
+  appendToolResults(q.sessionId, "uuid-interrupted", [["call-a", "The tool call was interrupted."]]);
+  const restarted = createSecondaryBridge(t, h.query);
   restarted.restore(structuredClone(h.saved[0]));
-  const next = restarted.streamSimple(model, ai.normalizeContext({ systemPrompt: "Use Pi tools only.", tools: [tool],
-    messages: [...history, answer, aborted("call-a"), user("next")] }), { sessionId: "pi-main" });
+  const next = streamOn(restarted, [...history, answer, aborted("call-a"), user("next")]);
   await until(() => h.calls.length === 2 && h.calls[1].prompts.length === 1);
   assert.equal(h.calls[1].options.resume, q.sessionId);
   assert.equal(h.calls[1].options.resumeSessionAt, "uuid-interrupted");
@@ -849,19 +806,14 @@ test("a tool-gap point restored after a hard exit resumes at Claude Code's inter
 
 test("a restored tool-gap point with only part of the batch interrupted rebuilds", { timeout: 10000 }, async (t) => {
   const h = harness(t), history = [user("tools")];
-  const first = h.stream(history);
-  await until(() => h.calls.length === 1);
-  const q = h.calls[0];
+  const { stream: first, call: q } = await h.start(history);
   q.tools(["call-a", "call-b"]); q.record(["call-a", "call-b"]);
   const answer = await first.result();
   await until(() => h.saved.length === 1);
-  appendFileSync(sessions.getSessionPath(q.sessionId, directory), JSON.stringify({ type: "user", uuid: "uuid-partial",
-    message: { role: "user", content: [{ type: "tool_result", tool_use_id: "call-a", content: "The tool call was interrupted." }] } }) + "\n");
-  const restarted = createClaudeBridge({ cwd: () => directory, sessionId: () => "pi-main", save() {}, clear() {}, forkSources: () => [], query: h.query });
-  t.after(() => restarted.reset());
+  appendToolResults(q.sessionId, "uuid-partial", [["call-a", "The tool call was interrupted."]]);
+  const restarted = createSecondaryBridge(t, h.query);
   restarted.restore(structuredClone(h.saved[0]));
-  const next = restarted.streamSimple(model, ai.normalizeContext({ systemPrompt: "Use Pi tools only.", tools: [tool],
-    messages: [...history, answer, result("call-a", "a"), result("call-b", "b"), user("next")] }), { sessionId: "pi-main" });
+  const next = streamOn(restarted, [...history, answer, result("call-a", "a"), result("call-b", "b"), user("next")]);
   await until(() => h.calls.length === 2);
   assert.notEqual(h.calls[1].options.resume, q.sessionId);
   h.calls[1].text("done"); h.calls[1].finish();
@@ -938,28 +890,19 @@ test("thinking keeps its signature only for the model that signed it", async () 
 
 test("/tree, a restart and a fork resume an earlier point instead of rebuilding", { timeout: 10000 }, async (t) => {
   const h = harness(t);
-  const turn = async (messages, i) => {
-    const stream = h.stream(messages);
-    await until(() => h.calls.length === i + 1);
-    h.calls[i].text(`answer ${i}`); h.calls[i].finish();
-    return stream.result();
-  };
-  const u1 = user("first"), a1 = await turn([u1], 0);
-  const u2 = user("second"), a2 = await turn([u1, a1, u2], 1);
+  const u1 = user("first"), a1 = await h.turn([u1], "answer 0");
+  const u2 = user("second"); await h.turn([u1, a1, u2], "answer 1");
   const first = h.saved.find((state) => state.size === 2), state = structuredClone(h.saved.at(-1));
   assert.equal(state.points.length, 2);
   // /tree back to the first answer, then a new prompt.
   h.bridge.navigate();
-  const branch = h.stream([u1, a1, user("other")]);
-  await until(() => h.calls.length === 3);
+  await h.turn([u1, a1, user("other")], "branch");
   assert.deepEqual([h.calls[2].options.resume, h.calls[2].options.resumeSessionAt, h.calls[2].options.forkSession], [first.sessionId, first.lastUuid, true]);
-  h.calls[2].text("branch"); h.calls[2].finish(); await branch.result();
   // A restarted Pi and a forked Session find the points in the state files.
   for (const [i, restored] of [[3, (b) => b.restore(state)], [4, (b) => b.restore(undefined, state.points)]]) {
-    const other = createClaudeBridge({ cwd: () => directory, sessionId: () => "pi-main", save() {}, clear() {}, forkSources: () => [], query: h.query });
-    t.after(() => other.reset());
+    const other = createSecondaryBridge(t, h.query);
     restored(other);
-    const next = other.streamSimple(model, ai.normalizeContext({ systemPrompt: "Use Pi tools only.", tools: [tool], messages: [u1, a1, user("again")] }), { sessionId: "pi-main" });
+    const next = streamOn(other, [u1, a1, user("again")]);
     await until(() => h.calls.length === i + 1);
     assert.deepEqual([h.calls[i].options.resumeSessionAt, h.calls[i].options.forkSession], [first.lastUuid, true]);
     h.calls[i].text("again"); h.calls[i].finish(); await next.result();
@@ -968,14 +911,8 @@ test("/tree, a restart and a fork resume an earlier point instead of rebuilding"
 
 test("a history changed after a resume point keeps Claude Code's records up to it", { timeout: 10000 }, async (t) => {
   const h = harness(t);
-  const turn = async (messages, i) => {
-    const stream = h.stream(messages);
-    await until(() => h.calls.length === i + 1);
-    h.calls[i].text(`answer ${i}`); h.calls[i].finish();
-    return stream.result();
-  };
-  const u1 = user("first"), a1 = await turn([u1], 0);
-  const u2 = user("second"); await turn([u1, a1, u2], 1);
+  const u1 = user("first"), a1 = await h.turn([u1], "answer 0");
+  const u2 = user("second"); await h.turn([u1, a1, u2], "answer 1");
   const first = h.saved.find((state) => state.size === 2);
   // The second answer was edited: no point continues, but the first one is still a prefix.
   const edited = { ...a1, content: [{ type: "text", text: "edited answer" }] };
@@ -998,15 +935,9 @@ test("a history changed after a resume point keeps Claude Code's records up to i
 
 test("an Agent forked with the caller's context starts from the caller's CC session", { timeout: 10000 }, async (t) => {
   const h = harness(t), history = [user("hello")];
-  const first = h.stream(history);
-  await until(() => h.calls.length === 1);
-  h.calls[0].text("hello back"); h.calls[0].finish();
-  const answer = await first.result(), childSaved = [];
-  const child = createClaudeBridge({ cwd: () => directory, sessionId: () => "child", save: (state) => childSaved.push(state), clear() {},
-    forkSources: () => h.bridge.points(), query: h.query });
-  t.after(() => child.reset());
-  const stream = child.streamSimple(model, ai.normalizeContext({ systemPrompt: "Use Pi tools only.", tools: [tool],
-    messages: [...history, answer, user("forked task")] }), { sessionId: "child" });
+  const answer = await h.turn(history, "hello back"), childSaved = [];
+  const child = createSecondaryBridge(t, h.query, { sessionId: () => "child", save: (state) => childSaved.push(state), forkSources: () => h.bridge.points() });
+  const stream = streamOn(child, [...history, answer, user("forked task")], { sessionId: "child" });
   await until(() => h.calls.length === 2 && h.calls[1].prompts.length === 1);
   assert.equal(h.calls[1].options.resume, h.saved[0].sessionId);
   assert.equal(h.calls[1].options.forkSession, true);
@@ -1018,15 +949,8 @@ test("an Agent forked with the caller's context starts from the caller's CC sess
 
 test("unknown tool names are left to Claude Code instead of ending the turn", { timeout: 10000 }, async (t) => {
   const h = harness(t);
-  const stream = h.stream([user("run it")]);
-  await until(() => h.calls.length === 1);
-  const q = h.calls[0];
-  q.begin();
-  q.event({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "call-x", name: "mcp:pi__echo", input: {} } });
-  q.event({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: "{}" } });
-  q.event({ type: "content_block_stop", index: 0 });
-  q.event({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 5 } });
-  q.event({ type: "message_stop" });
+  const { stream, call: q } = await h.start([user("run it")]);
+  q.tools([{ id: "call-x", name: "mcp:pi__echo", partialJson: "{}" }], 5);
   q.text("retried"); q.finish();
   const answer = await stream.result();
   assert.equal(answer.stopReason, "stop");
@@ -1040,17 +964,8 @@ test("unknown tool names are left to Claude Code instead of ending the turn", { 
 
 test("a tool gap with an unknown tool name is not a resume point until the results are recorded", { timeout: 10000 }, async (t) => {
   const h = harness(t);
-  const first = h.stream([user("run both")]);
-  await until(() => h.calls.length === 1);
-  const q = h.calls[0];
-  q.begin();
-  for (const [index, id, name] of [[0, "call-a", "mcp__pi__echo"], [1, "call-x", "mcp:pi__echo"]]) {
-    q.event({ type: "content_block_start", index, content_block: { type: "tool_use", id, name, input: {} } });
-    q.event({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: JSON.stringify({ value: id }) } });
-    q.event({ type: "content_block_stop", index });
-  }
-  q.event({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 5 } });
-  q.event({ type: "message_stop" });
+  const { stream: first, call: q } = await h.start([user("run both")]);
+  q.tools([{ id: "call-a", name: "mcp__pi__echo" }, { id: "call-x", name: "mcp:pi__echo" }], 5);
   q.record(["call-a", "call-x"]);
   const answer = await first.result();
   assert.equal(answer.stopReason, "toolUse");
@@ -1060,15 +975,10 @@ test("a tool gap with an unknown tool name is not a resume point until the resul
 
 test("a tool use Claude Code only recorded, as after its non-streaming fallback, still reaches Pi", { timeout: 10000 }, async (t) => {
   const h = harness(t), history = [user("run it")];
-  const first = h.stream(history);
-  await until(() => h.calls.length === 1);
-  const q = h.calls[0], client = await q.client();
+  const { stream: first, call: q } = await h.start(history);
+  const client = await q.client();
   // A streamed call with no arguments, which Claude Code drops when it retries without streaming.
-  q.begin();
-  q.event({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "call-empty", name: "mcp__pi__echo", input: {} } });
-  q.event({ type: "content_block_stop", index: 0 });
-  q.event({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 5 } });
-  q.event({ type: "message_stop" });
+  q.tools([{ id: "call-empty", partialJson: null }], 5);
   const empty = await first.result();
   assert.deepEqual(empty.content.map((b) => b.arguments), [{}]);
   const invalid = { ...result("call-empty", "Validation failed"), isError: true };
@@ -1142,35 +1052,30 @@ test("errors name their retry class from Claude Code's structured signals", asyn
 
 test("a resume rejected before init retries by rebuilding, never at the same point", { timeout: 10000 }, async (t) => {
   const h = harness(t);
-  const turn = async (messages, i) => {
-    const stream = h.stream(messages);
-    await until(() => h.calls.length === i + 1);
-    h.calls[i].text(`answer ${i}`); h.calls[i].finish();
-    return stream.result();
-  };
-  const u1 = user("first"), a1 = await turn([u1], 0);
-  const u2 = user("second"), a2 = await turn([u1, a1, u2], 1);
+  const u1 = user("first"), a1 = await h.turn([u1], "answer 0");
+  const u2 = user("second"), a2 = await h.turn([u1, a1, u2], "answer 1");
   const history = [u1, a1, u2, a2, user("third")], resumes = [];
   h.initless();
   // The saved point is rejected, then the prefix session cut at the first point; Pi's retries then rebuild.
   for (const i of [2, 3, 4]) {
     const response = h.stream(history);
     await until(() => h.calls.length === i + 1);
-    resumes.push(h.calls[i].options.resume);
-    assert.equal(h.calls[i].options.resumeSessionAt, i === 2 ? h.saved.at(-1).lastUuid : undefined);
+    const call = h.calls[i];
+    resumes.push(call.options.resume);
+    assert.equal(call.options.resumeSessionAt, i === 2 ? h.saved.at(-1).lastUuid : undefined);
     if (i === 3) assert.ok(h.traces.includes("prefix: Pi history changed after a resume point"));
-    h.calls[i].emit({ type: "result", subtype: "error_during_execution", is_error: true, errors: [`No message found with message.uuid of: ${h.calls[i].options.resumeSessionAt}`] });
+    call.emit({ type: "result", subtype: "error_during_execution", is_error: true, errors: [`No message found with message.uuid of: ${call.options.resumeSessionAt}`] });
     const answer = await response.result();
     assert.equal(ai.isRetryableAssistantError(answer), true, answer.errorMessage);
+    assert.equal(h.calls.length, i + 1);
   }
   assert.equal(new Set(resumes).size, 3);
   // After a restart, the rejected points are gone from the saved state.
   const restarted = harness(t);
   restarted.bridge.restore(h.saved.cleared === h.saved.length ? undefined : structuredClone(h.saved.at(-1)));
-  const response = restarted.stream(history);
-  await until(() => restarted.calls.length === 1);
+  const { stream: response, call } = await restarted.start(history);
   assert.deepEqual(restarted.traces, ["rebuild: Pi history changed or no saved session"]);
-  restarted.calls[0].text("rebuilt"); restarted.calls[0].finish();
+  call.text("rebuilt"); call.finish();
   await response.result();
 });
 
@@ -1241,9 +1146,8 @@ test("Pi's timeout ends a silent Claude Code, but never inside an API message or
 });
 
 test("context errors enable compaction instead of retrying unchanged history", async (t) => {
-  const h = harness(t), stream = h.stream([user("large")]);
-  await until(() => h.calls.length === 1);
-  h.calls[0].emit({ type: "result", subtype: "error_during_execution", is_error: true, errors: ["prompt is too long: 210000 tokens"] });
+  const h = harness(t), { stream, call } = await h.start([user("large")]);
+  call.emit({ type: "result", subtype: "error_during_execution", is_error: true, errors: ["prompt is too long: 210000 tokens"] });
   const answer = await stream.result();
   assert.equal(ai.isContextOverflow(answer, model.contextWindow), true);
   assert.equal(ai.isRetryableAssistantError(answer), false);
@@ -1252,11 +1156,10 @@ test("context errors enable compaction instead of retrying unchanged history", a
 test("an API error result with HTTP status 413 is a context overflow, whatever its text", async (t) => {
   // Claude Code reports a rejected request as an invalid_request assistant message, then a result with its status.
   for (const [status, rejected] of [[413, true], [413, false], [400, true]]) {
-    const h = harness(t), stream = h.stream([user("large")]);
-    await until(() => h.calls.length === 1);
+    const h = harness(t), { stream, call } = await h.start([user("large")]);
     const text = "Request failed";
-    if (rejected) h.calls[0].emit({ type: "assistant", uuid: "uuid-error", error: "invalid_request", message: { content: [{ type: "text", text }] } });
-    h.calls[0].emit({ type: "result", subtype: "success", is_error: true, result: text, api_error_status: status });
+    if (rejected) call.emit({ type: "assistant", uuid: "uuid-error", error: "invalid_request", message: { content: [{ type: "text", text }] } });
+    call.emit({ type: "result", subtype: "success", is_error: true, result: text, api_error_status: status });
     const answer = await stream.result();
     assert.equal(answer.stopReason, "error");
     assert.equal(ai.isContextOverflow(answer), status === 413, `${status} ${rejected}`);
@@ -1266,9 +1169,8 @@ test("an API error result with HTTP status 413 is a context overflow, whatever i
 });
 
 test("usage-credit rejections never retry or launch subsequent requests", async (t) => {
-  const h = harness(t), stream = h.stream([user("billing")]);
-  await until(() => h.calls.length === 1);
-  h.calls[0].emit({ type: "assistant", error: "rate_limit", message: {
+  const h = harness(t), { stream, call } = await h.start([user("billing")]);
+  call.emit({ type: "assistant", error: "rate_limit", message: {
     content: [{ type: "text", text: "429: third-party apps now draw from your extra usage" }],
   } });
   const answer = await stream.result();
@@ -1280,9 +1182,7 @@ test("usage-credit rejections never retry or launch subsequent requests", async 
 
 test("usage-credit events stop generation and block later requests, including a tool-gap event", { timeout: 3000 }, async (t) => {
   for (const gap of [false, true]) {
-    const h = harness(t), history = [user("credits")], stream = h.stream(history);
-    await until(() => h.calls.length === 1);
-    const q = h.calls[0];
+    const h = harness(t), history = [user("credits")], { stream, call: q } = await h.start(history);
     let answer, pending;
     if (gap) {
       const client = await q.client();
@@ -1312,15 +1212,12 @@ test("usage-credit stop closes concurrent initialization and pending MCP results
   const h = harness(t, () => ++checks === 2
     ? new Promise((resolve) => { finishCheck = resolve; })
     : Promise.resolve({ apiProvider: "firstParty", subscriptionType: "max", apiKeySource: "oauth" }));
-  const first = h.stream([user("active")]);
-  await until(() => h.calls.length === 1);
-  const initializing = h.stream([user("waiting for auth")], { sessionId: "auxiliary" });
-  await until(() => h.calls.length === 2);
+  const { stream: first } = await h.start([user("active")]);
+  const { stream: initializing } = await h.start([user("waiting for auth")], { sessionId: "auxiliary" });
   assert.equal(h.calls[1].prompts.length, 0);
-  const toolStream = h.stream([user("pending tool")], { sessionId: "tool-session" });
-  await until(() => h.calls.length === 3);
-  const client = await h.calls[2].client();
-  h.calls[2].tools(["call-a"]); await toolStream.result();
+  const { stream: toolStream, call: toolCall } = await h.start([user("pending tool")], { sessionId: "tool-session" });
+  const client = await toolCall.client();
+  toolCall.tools(["call-a"]); await toolStream.result();
   const pending = callTool(client, "call-a"); await tick();
   h.calls[0].emit({ type: "rate_limit_event", rate_limit_info: { status: "allowed", isUsingOverage: true } });
   assert.match((await first.result()).errorMessage, /Claude Code billing/);
@@ -1333,33 +1230,29 @@ test("usage-credit stop closes concurrent initialization and pending MCP results
 });
 
 test("credits_required refuses generation without waiting for an overage charge", async (t) => {
-  const h = harness(t), stream = h.stream([user("credits required")]);
-  await until(() => h.calls.length === 1);
-  h.calls[0].emit({ type: "rate_limit_event", rate_limit_info: { status: "rejected", errorCode: "credits_required" } });
+  const h = harness(t), { stream, call } = await h.start([user("credits required")]);
+  call.emit({ type: "rate_limit_event", rate_limit_info: { status: "rejected", errorCode: "credits_required" } });
   const answer = await stream.result();
   assert.match(answer.errorMessage, /Claude Code billing/);
   assert.equal(ai.isRetryableAssistantError(answer), false);
-  await until(() => h.calls[0].closed);
+  await until(() => call.closed);
 });
 
 test("ordinary subscription rate-limit events do not stop responses", async (t) => {
-  const h = harness(t), stream = h.stream([user("plan")]);
-  await until(() => h.calls.length === 1);
-  h.calls[0].emit({ type: "rate_limit_event", rate_limit_info: { status: "allowed_warning", isUsingOverage: false } });
-  h.calls[0].text("plan response"); h.calls[0].finish();
+  const h = harness(t), { stream, call } = await h.start([user("plan")]);
+  call.emit({ type: "rate_limit_event", rate_limit_info: { status: "allowed_warning", isUsingOverage: false } });
+  call.text("plan response"); call.finish();
   assert.equal((await stream.result()).stopReason, "stop");
 });
 
 test("changed tool declarations rebuild a paused query and none suppresses all tools", { timeout: 10000 }, async (t) => {
   const h = harness(t), history = [user("tool")];
-  const first = h.stream(history);
-  await until(() => h.calls.length === 1);
-  h.calls[0].tools(["call-a"]); const answer = await first.result();
-  const next = h.stream([...history, answer, result("call-a", "done")], { toolChoice: "none" });
-  await until(() => h.calls.length === 2);
-  await until(() => h.calls[0].closed);
-  assert.deepEqual(h.calls[1].options.mcpServers, {});
-  h.calls[1].text("done"); h.calls[1].finish();
+  const { stream: first, call: paused } = await h.start(history);
+  paused.tools(["call-a"]); const answer = await first.result();
+  const { stream: next, call: rebuilt } = await h.start([...history, answer, result("call-a", "done")], { toolChoice: "none" });
+  await until(() => paused.closed);
+  assert.deepEqual(rebuilt.options.mcpServers, {});
+  rebuilt.text("done"); rebuilt.finish();
   assert.equal((await next.result()).stopReason, "stop");
 });
 
@@ -1411,18 +1304,21 @@ test("session changes during an asynchronous payload hook cannot launch stale re
   assert.equal(h.calls.length, 0);
 });
 
-test("production loader registers the provider and session lifecycle without plugin dependencies", async () => {
-  const loader = await import(pathToFileURL(join(PI_PACKAGE, "dist/core/extensions/loader.js")));
-  const core = await import(pathToFileURL(join(PI_PACKAGE, "dist/index.js")));
+async function startExtensionSession(runtime) {
   const loaded = await loader.loadExtensions([join(CUSTOM, "claude.ts")], directory);
   assert.deepEqual(loaded.errors, []);
   const session = core.SessionManager.inMemory(directory);
-  const runtime = await core.ModelRuntime.create({ modelsPath: null, authPath: join(directory, "auth.json"), refreshOnCreate: false });
   const registry = new core.ModelRegistry(runtime);
   const runner = new core.ExtensionRunner(loaded.extensions, loaded.runtime, directory, session, registry);
   const errors = []; runner.onError((error) => errors.push(error));
   runner.bindCore({}, { getModel: () => undefined, getScopedModels: () => [], isIdle: () => true, isProjectTrusted: () => true, getSignal: () => undefined, hasPendingMessages: () => false });
   await runner.emit({ type: "session_start", reason: "startup" });
+  return { session, registry, runner, errors };
+}
+
+test("production loader registers the provider and session lifecycle without plugin dependencies", async () => {
+  const runtime = await core.ModelRuntime.create({ modelsPath: null, authPath: join(directory, "auth.json"), refreshOnCreate: false });
+  const { registry, runner, errors } = await startExtensionSession(runtime);
   const registeredModel = registry.find("claude-code", "claude-haiku-4-5");
   assert.ok(registeredModel);
   let observed;
@@ -1442,35 +1338,19 @@ test("production loader registers the provider and session lifecycle without plu
 });
 
 test("a Session sharing the model runtime keeps its provider state after another Session ends", async () => {
-  const loader = await import(pathToFileURL(join(PI_PACKAGE, "dist/core/extensions/loader.js")));
-  const core = await import(pathToFileURL(join(PI_PACKAGE, "dist/index.js")));
   const runtime = await core.ModelRuntime.create({ modelsPath: null, authPath: join(directory, "auth.json"), refreshOnCreate: false });
-  async function start() {
-    const loaded = await loader.loadExtensions([join(CUSTOM, "claude.ts")], directory);
-    const session = core.SessionManager.inMemory(directory);
-    const registry = new core.ModelRegistry(runtime);
-    const runner = new core.ExtensionRunner(loaded.extensions, loaded.runtime, directory, session, registry);
-    runner.bindCore({}, { getModel: () => undefined, getScopedModels: () => [], isIdle: () => true, isProjectTrusted: () => true, getSignal: () => undefined, hasPendingMessages: () => false });
-    await runner.emit({ type: "session_start", reason: "startup" });
-    return { session, registry, runner };
-  }
-  const main = await start();
-  const child = await start();
+  const main = await startExtensionSession(runtime);
+  const child = await startExtensionSession(runtime);
   await child.runner.emit({ type: "session_shutdown", reason: "quit" });
   child.runner.invalidate();
   const registeredModel = main.registry.find("claude-code", "claude-haiku-4-5");
-  const reply = await main.registry.streamSimple(registeredModel,
-    { systemPrompt: "Pi prompt", messages: [user("do not send")], tools: [{ ...tool, parameters: { type: "string" } }] },
-    { sessionId: main.session.getSessionId() }).result();
+  const badRequest = { systemPrompt: "Pi prompt", messages: [user("do not send")], tools: [{ ...tool, parameters: { type: "string" } }] };
   // The invalid schema stops the request after Session state is read and before Claude Code starts.
-  assert.match(reply.errorMessage, /must be an object schema/);
   // Requests from an unregistered routing ID, as from a branch summary, or none, as from a consult,
   // must not read the ended Session's ctx.
-  for (const options of [{ sessionId: "summary-request" }, {}]) {
-    const oneShot = await main.registry.streamSimple(registeredModel,
-      { systemPrompt: "Pi prompt", messages: [user("do not send")], tools: [{ ...tool, parameters: { type: "string" } }] },
-      options).result();
-    assert.match(oneShot.errorMessage, /must be an object schema/);
+  for (const options of [{ sessionId: main.session.getSessionId() }, { sessionId: "summary-request" }, {}]) {
+    const reply = await main.registry.streamSimple(registeredModel, badRequest, options).result();
+    assert.match(reply.errorMessage, /must be an object schema/);
   }
   await main.runner.emit({ type: "session_shutdown", reason: "quit" });
   main.runner.invalidate();

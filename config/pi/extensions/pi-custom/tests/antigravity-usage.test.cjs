@@ -4,15 +4,13 @@ const fs=require('node:fs');
 const path=require('node:path');
 const vm=require('node:vm');
 const {stripTypeScriptTypes}=require('node:module');
+const {protoVarint:varint,protoField:field,protoBlob:blob}=require('./antigravity-helpers.cjs');
 const source=stripTypeScriptTypes(fs.readFileSync(path.join(__dirname,'../antigravity/usage.ts'),'utf8'))
   .replace(/import\s+\{([^}]+)\}\s+from\s+"([^"]+)";/g,'const {$1}=require("$2");').replace(/^export /gm,'');
 const ID='11111111-1111-4111-8111-111111111111';
 const profile='/fixture/antigravity-cli',file=profile+'/conversations/'+ID+'.db';
 const error=/^Antigravity turn not verified: /;
 const unknown=fn=>assert.throws(fn,e=>error.test(e.message));
-function varint(value){let n=BigInt(value),b=[];do{let v=Number(n&127n);n>>=7n;b.push(v|(n?128:0));}while(n);return Buffer.from(b);}
-function field(tag,value){if(typeof value==='number'||typeof value==='bigint')return Buffer.concat([varint(tag*8),varint(value)]);const b=Buffer.isBuffer(value)?value:Buffer.from(value);return Buffer.concat([varint(tag*8+2),varint(b.length),b]);}
-const blob=(...fields)=>Buffer.concat(fields);
 function gen(idx,input=2984,cacheRead=0,output=71,options={}){
   const usage=blob(field(2,input),field(3,output),...(options.omitRead?[]:[field(5,cacheRead)]),field(4,options.cacheWrite??0),...(options.extra??[]));
   const chat=blob(options.missingUsage?Buffer.alloc(0):field(4,usage),...(options.context===undefined?[]:[field(9,field(10,options.context))]));

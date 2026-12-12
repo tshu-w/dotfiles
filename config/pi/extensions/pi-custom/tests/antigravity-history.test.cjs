@@ -5,6 +5,7 @@ const { join, dirname } = require("node:path");
 const { tmpdir } = require("node:os");
 const { randomUUID } = require("node:crypto");
 const { DatabaseSync } = require("node:sqlite");
+const { createNativeTrajectoryDb, decodeProtoFields: fields, protoFieldAt: at, readDbRows: rows } = require("./antigravity-helpers.cjs");
 let prepareHistory, writeHistory, HISTORY_IMPORT_POLICY, formatOmission, boundedToolResultText;
 before(async () => ({ prepareHistory, writeHistory, HISTORY_IMPORT_POLICY, formatOmission, boundedToolResultText } = await import("../antigravity/history.ts")));
 const prepareSteps = (...args) => prepareHistory(...args)?.steps;
@@ -23,44 +24,17 @@ function target(t, constraint = "") {
   const sessionId = randomUUID(), trajectoryId = randomUUID();
   const path = join(root, "conversations", sessionId + ".db");
   const imageDirectory = join(root, "brain", sessionId, ".user_uploaded");
-  mkdirSync(dirname(path));
-  const db = new DatabaseSync(path);
-  db.exec(`
-    CREATE TABLE steps (idx INTEGER PRIMARY KEY ${constraint}, step_type INTEGER NOT NULL DEFAULT 0,
-      status INTEGER NOT NULL DEFAULT 0, has_subtrajectory NUMERIC NOT NULL DEFAULT false,
-      metadata BLOB, error_details BLOB, permissions BLOB, task_details BLOB, render_info BLOB,
-      step_payload BLOB, step_format INTEGER NOT NULL DEFAULT 0);
-    CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT, trajectory_type INTEGER, source INTEGER);
-    CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER NOT NULL DEFAULT 0);
-    CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB);
-    CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, data BLOB);
-    CREATE TABLE battle_mode_infos (idx INTEGER PRIMARY KEY, data BLOB);
-    CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY DEFAULT 'main', data BLOB);
-  `);
-  db.prepare("INSERT INTO trajectory_meta VALUES (?, ?, 4, 17)").run(trajectoryId, sessionId);
-  db.prepare("INSERT INTO trajectory_metadata_blob VALUES ('main', ?)").run(Buffer.from("synthetic-native-metadata"));
-  db.close();
+  createNativeTrajectoryDb(path, { sessionId, trajectoryId, stepsConstraint: constraint, metadataLabel: "synthetic-native-metadata" });
   return { root, path, sessionId, trajectoryId, imageDirectory, identity: statSync(path) };
 }
-function rows(path, table = "steps") {
-  const db = new DatabaseSync(path, { readOnly: true });
-  try { return db.prepare(`SELECT * FROM ${table}`).all(); } finally { db.close(); }
-}
-// Independent reader of the two wire types emitted by the writer.
-function fields(bytes) {
-  const data = Buffer.from(bytes); let p = 0;
-  const integer = () => { let n = 0, factor = 1, b; do { b = data[p++]; n += (b & 127) * factor; factor *= 128; } while (b & 128); return n; };
-  const result = [];
-  while (p < data.length) {
-    const key = integer(), wire = key % 8;
-    if (wire === 0) result.push([key >> 3, integer()]);
-    else { assert.equal(wire, 2); const size = integer(); result.push([key >> 3, data.subarray(p, p + size)]); p += size; }
-  }
-  return result;
-}
-function at(bytes, ...path) {
-  const value = fields(bytes).find(([number]) => number === path[0])?.[1];
-  return path.length === 1 ? value : at(value, ...path.slice(1));
+function importAndRead(t, input) {
+  const before = structuredClone(input);
+  const prepared = prepareSteps(input);
+  assert.ok(prepared);
+  const fixture = target(t);
+  assert.equal(writeHistory(fixture.path, fixture.sessionId, prepared, undefined, fixture.identity), true);
+  assert.deepEqual(input, before);
+  return { fixture, prepared, written: rows(fixture.path) };
 }
 
 test("writes complete visible text into an existing empty native target without changing its identity", (t) => {
@@ -91,14 +65,8 @@ test("writes complete visible text into an existing empty native target without 
 
 test("writes one completed text tool pair with fresh shared identity and exact Pi namespacing", (t) => {
   for (const name of ["echo", "mcp_pi_echo"]) {
-    const fixture = target(t);
     const input = [user("中文\n".repeat(24000)), assistant([text("before")]), ...pair(name, "receipt中文\n".repeat(2200)), assistant([text("after")])];
-    const before = structuredClone(input);
-    const prepared = prepareSteps(input);
-    assert.ok(prepared);
-    assert.deepEqual(input, before);
-    assert.equal(writeHistory(fixture.path, fixture.sessionId, prepared, undefined, fixture.identity), true);
-    const written = rows(fixture.path);
+    const { written } = importAndRead(t, input);
     assert.deepEqual(written.map(r => r.step_type), [14, 15, 15, 132, 15]);
     assert.equal(at(written[0].step_payload, 19, 2).toString(), input[0].content);
     assert.equal(at(written[1].step_payload, 20, 1).toString(), "before");
@@ -176,47 +144,31 @@ test("writes only the proven Text then PNG layout with explicit target resource 
 test("writes multiple text blocks using the native MCP newline separator", (t) => {
   const input = pair();
   input[1].content = [text("BLOCK_A_甲\nEND_A"), text("BLOCK_B_乙\nEND_B"), text("BLOCK_C_丙\nEND_C")];
-  const before = structuredClone(input);
-  const prepared = prepareSteps(input);
-  assert.ok(prepared);
-  const fixture = target(t);
-  assert.equal(writeHistory(fixture.path, fixture.sessionId, prepared, undefined, fixture.identity), true);
-  assert.equal(at(rows(fixture.path)[1].step_payload, 140, 2, 1).toString(), "BLOCK_A_甲\nEND_A\nBLOCK_B_乙\nEND_B\nBLOCK_C_丙\nEND_C");
-  assert.deepEqual(input, before);
+  const { written } = importAndRead(t, input);
+  assert.equal(at(written[1].step_payload, 140, 2, 1).toString(), "BLOCK_A_甲\nEND_A\nBLOCK_B_乙\nEND_B\nBLOCK_C_丙\nEND_C");
 });
 
 test("writes failed MCP results with native error status and matching error details", (t) => {
   const input = pair("echo", "SYNTHETIC_FAILURE_错误_SENTINEL");
   input[1].isError = true;
-  const before = structuredClone(input);
-  const prepared = prepareSteps(input);
-  assert.ok(prepared);
-  const fixture = target(t);
-  assert.equal(writeHistory(fixture.path, fixture.sessionId, prepared, undefined, fixture.identity), true);
-  const result = rows(fixture.path)[1];
+  const { written: [, result] } = importAndRead(t, input);
   assert.equal(result.status, 7);
   assert.equal(at(result.step_payload, 4), 7);
   assert.deepEqual(Buffer.from(result.error_details), at(result.step_payload, 31));
   assert.equal(at(result.error_details, 2).toString(), "SYNTHETIC_FAILURE_错误_SENTINEL");
   assert.equal(at(result.error_details, 3).toString(), "SYNTHETIC_FAILURE_错误_SENTINEL");
+  assert.ok(at(result.step_payload, 140, 2));
   assert.equal(at(result.step_payload, 140, 2, 1), undefined);
-  assert.deepEqual(input, before);
 });
 
 test("keeps assistant text and its call in one native planner step", (t) => {
   const input = pair();
   input[0].content.unshift(text("ASSISTANT_BEFORE_CALL_甲_SENTINEL"));
-  const before = structuredClone(input);
-  const prepared = prepareSteps(input);
-  assert.ok(prepared);
-  const fixture = target(t);
-  assert.equal(writeHistory(fixture.path, fixture.sessionId, prepared, undefined, fixture.identity), true);
-  const written = rows(fixture.path);
+  const { written } = importAndRead(t, input);
   assert.deepEqual(written.map(row => row.step_type), [15, 132]);
   assert.equal(at(written[0].step_payload, 20, 1).toString(), "ASSISTANT_BEFORE_CALL_甲_SENTINEL");
   assert.equal(at(written[0].step_payload, 20, 8).toString(), "ASSISTANT_BEFORE_CALL_甲_SENTINEL");
   assert.equal(at(written[0].step_payload, 20, 7, 1).toString(), at(written[1].metadata, 4, 1).toString());
-  assert.deepEqual(input, before);
 });
 
 test("keeps a parallel tool batch grouped with results normalized to call order", (t) => {
@@ -225,12 +177,7 @@ test("keeps a parallel tool batch grouped with results normalized to call order"
   second[0].content[0].arguments = { slot: "two" };
   second[0].content[0].id = second[1].toolCallId = "second-source-call";
   const group = assistant([text("GROUP_LEADING_乙"), first[0].content[0], second[0].content[0]], "toolUse");
-  const input = [group, second[1], first[1]], before = structuredClone(input);
-  const prepared = prepareSteps(input);
-  assert.ok(prepared);
-  const fixture = target(t);
-  assert.equal(writeHistory(fixture.path, fixture.sessionId, prepared, undefined, fixture.identity), true);
-  const written = rows(fixture.path);
+  const { written } = importAndRead(t, [group, second[1], first[1]]);
   assert.deepEqual(written.map(row => row.step_type), [15, 132, 132]);
   const calls = fields(at(written[0].step_payload, 20)).filter(([number]) => number === 7).map(([, value]) => value);
   assert.deepEqual(calls.map(call => JSON.parse(at(call, 3).toString())), [{ slot: "one" }, { slot: "two" }]);
@@ -243,7 +190,6 @@ test("keeps a parallel tool batch grouped with results normalized to call order"
   assert.equal(at(written[2].metadata, 4, 1).toString(), ids[1]);
   assert.equal(at(written[1].step_payload, 140, 2, 1).toString(), "COMPLETED_中文");
   assert.equal(at(written[2].step_payload, 140, 2, 1).toString(), "SECOND_RESULT_中文");
-  assert.deepEqual(input, before);
   for (const results of [[first[1]], [first[1], first[1]], [first[1], user("gap"), second[1]]]) {
     assert.equal(prepareSteps([group, ...results]), undefined);
   }
@@ -252,28 +198,16 @@ test("keeps a parallel tool batch grouped with results normalized to call order"
 test("replaces tool-result images with explicit text placeholders without image files", (t) => {
   const input = pair();
   input[1].content = [text("IMAGE_BEFORE"), png, text("IMAGE_AFTER"), png];
-  const before = structuredClone(input);
-  const prepared = prepareSteps(input);
-  assert.ok(prepared);
-  const fixture = target(t);
-  assert.equal(writeHistory(fixture.path, fixture.sessionId, prepared, undefined, fixture.identity), true);
-  const result = rows(fixture.path)[1];
+  const { fixture, written: [, result] } = importAndRead(t, input);
   assert.equal(at(result.step_payload, 140, 2, 1).toString(), "IMAGE_BEFORE\n[Pi omitted an image]\nIMAGE_AFTER\n[Pi omitted an image]");
   assert.equal(at(result.step_payload, 140, 2, 4), undefined);
   assert.equal(existsSync(fixture.imageDirectory), false);
-  assert.deepEqual(input, before);
 });
 
 test("imports retired tool names while validating call names and IDs", (t) => {
-  const input = pair("retired_tool"), before = structuredClone(input);
-  const prepared = prepareSteps(input);
-  assert.ok(prepared);
-  const fixture = target(t);
-  assert.equal(writeHistory(fixture.path, fixture.sessionId, prepared, undefined, fixture.identity), true);
-  const written = rows(fixture.path);
+  const { written } = importAndRead(t, pair("retired_tool"));
   assert.equal(at(written[0].step_payload, 20, 7, 2).toString(), "mcp_pi_retired_tool");
   assert.equal(at(written[1].metadata, 4, 2).toString(), "mcp_pi_retired_tool");
-  assert.deepEqual(input, before);
   for (const name of ["", 42, "\ud800"]) assert.equal(prepareSteps(pair(name)), undefined);
   for (const id of ["", 42]) {
     const invalid = pair();

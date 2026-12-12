@@ -1,8 +1,8 @@
 const assert = require("node:assert/strict");
 const { test, before, after } = require("node:test");
-const { ChildProcess, execFileSync } = require("node:child_process");
+const { ChildProcess } = require("node:child_process");
 const { once } = require("node:events");
-const { realpathSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync, statSync } = require("node:fs");
+const { chmodSync, realpathSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync, statSync } = require("node:fs");
 const { createHash, randomUUID } = require("node:crypto");
 const { DatabaseSync } = require("node:sqlite");
 const { dirname, join } = require("node:path");
@@ -10,10 +10,25 @@ const { tmpdir } = require("node:os");
 const { request: httpRequest } = require("node:http");
 
 const { PI_PACKAGE, createPiJiti } = require("./pi-loader.cjs");
+const { createNativeTrajectoryDb, protoBlob, protoField, protoFieldAt: nativeField, readDbRows: importedRows } = require("./antigravity-helpers.cjs");
 const CUSTOM = join(__dirname, "..");
 const jiti = createPiJiti(__filename);
-let createAntigravityBridge, createNativeUsageReader, registerAntigravity, ai, model, estimateMessageTokens, splitPromptText;
+let createAntigravityBridge, createNativeUsageReader, registerAntigravity, ai, model, estimateMessageTokens, splitPromptText, AGENT_DEFINITION, HISTORY_IMPORT_POLICY;
+const MCP_GUIDANCE = "Use only the Pi tools exposed through MCP. Short tool names in the following instructions refer to their mcp_pi_<name> counterparts.";
 const user = (content) => ({ role: "user", content, timestamp: 0 });
+const assistantText = (text, extra = {}) => ({ role: "assistant", content: [{ type: "text", text }], stopReason: "stop", timestamp: 0, ...extra });
+const toolResult = (callIdOrAnswer, text = "done", { toolName = "echo", ...extra } = {}) => {
+  if (typeof callIdOrAnswer !== "string") assert.equal(callIdOrAnswer.content[0]?.type, "toolCall");
+  return {
+    role: "toolResult",
+    toolCallId: typeof callIdOrAnswer === "string" ? callIdOrAnswer : callIdOrAnswer.content[0].id,
+    toolName,
+    content: [{ type: "text", text }],
+    isError: false,
+    timestamp: 0,
+    ...extra,
+  };
+};
 const tool = { name: "echo", description: "Echo input", parameters: { type: "object", properties: { value: { type: "string" } }, required: ["value"] } };
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 async function until(predicate) {
@@ -25,14 +40,18 @@ const deferred = () => {
   const promise = new Promise((done, fail) => { resolve = done; reject = fail; });
   return { promise, resolve, reject };
 };
+const configFingerprint = (prompt, env, root) => createHash("sha256").update(JSON.stringify([
+  AGENT_DEFINITION, HISTORY_IMPORT_POLICY, MCP_GUIDANCE, CUSTOM, prompt, [tool], env, root,
+])).digest("hex");
 
 before(async () => {
   ({ createAntigravityBridge } = await jiti.import(join(CUSTOM, "antigravity/bridge.ts")));
   ({ createNativeUsageReader } = await jiti.import(join(CUSTOM, "antigravity/usage.ts")));
   ({ registerAntigravity } = await jiti.import(join(CUSTOM, "antigravity.ts")));
+  ({ AGENT_DEFINITION } = await jiti.import(join(CUSTOM, "antigravity/transport.ts")));
+  ({ HISTORY_IMPORT_POLICY, splitPromptText } = await jiti.import(join(CUSTOM, "antigravity/history.ts")));
   ai = await jiti.import("@earendil-works/pi-ai");
   ({ estimateMessageTokens } = await jiti.import(join(PI_PACKAGE, "node_modules/@earendil-works/pi-ai/dist/utils/estimate.js")));
-  ({ splitPromptText } = await jiti.import(join(CUSTOM, "antigravity/history.ts")));
   model = { ...ai.getModel("anthropic", "claude-haiku-4-5"), id: "gemini-test", provider: "antigravity", api: "antigravity" };
 });
 
@@ -153,6 +172,31 @@ async function started(h, messages, index = 0, settings = {}, systemPrompt) {
   return { stream, connection: h.connections[index] };
 }
 
+async function finishTurn(turn, text = "done", response) {
+  turn.connection.chunk(text);
+  turn.connection.finish(response);
+  const answer = await turn.stream.result();
+  assert.equal(answer.stopReason, "stop");
+  return answer;
+}
+
+async function enterToolGap(h, {
+  history = [user("use echo")],
+  index = 0,
+  settings = h.settings ?? {},
+  toolName = "echo",
+  args = { value: "hello" },
+  resultText = "done",
+  catchPending = false,
+} = {}) {
+  const first = await started(h, history, index, settings);
+  let pending = first.connection.handlers.tool(toolName, args);
+  if (catchPending) pending = pending.catch((error) => error);
+  const answer = await first.stream.result();
+  const result = toolResult(answer, resultText, { toolName });
+  return { ...first, history, pending, answer, result };
+}
+
 function importFixture(t, extra = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-import-test-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -166,51 +210,17 @@ function importFixture(t, extra = {}) {
     newSession(connection) {
       if (!connection.profile?.historyTarget) return;
       const path = join(connection.profile.geminiDir, "antigravity-cli", "conversations", connection.sessionId + ".db");
-      mkdirSync(dirname(path), { recursive: true });
-      const db = new DatabaseSync(path);
-      db.exec(`
-        CREATE TABLE steps (idx INTEGER PRIMARY KEY ${extra.failInsert ? 'CHECK (idx < 1)' : ''}, step_type INTEGER NOT NULL DEFAULT 0,
-          status INTEGER NOT NULL DEFAULT 0, has_subtrajectory NUMERIC NOT NULL DEFAULT false,
-          metadata BLOB, error_details BLOB, permissions BLOB, task_details BLOB, render_info BLOB,
-          step_payload BLOB, step_format INTEGER NOT NULL DEFAULT 0);
-        CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT, trajectory_type INTEGER, source INTEGER);
-        CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER NOT NULL DEFAULT 0);
-        CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB);
-        CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, data BLOB);
-        CREATE TABLE battle_mode_infos (idx INTEGER PRIMARY KEY, data BLOB);
-        CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY DEFAULT 'main', data BLOB);
-      `);
-      db.prepare("INSERT INTO trajectory_meta VALUES (?, ?, 4, 17)").run(randomUUID(), connection.sessionId);
-      db.prepare("INSERT INTO trajectory_metadata_blob VALUES ('main', ?)").run(Buffer.from("native-fixture"));
-      if (extra.badLayout) db.exec("CREATE TABLE unsupported (id INTEGER)");
-      db.close();
+      createNativeTrajectoryDb(path, {
+        sessionId: connection.sessionId,
+        stepsConstraint: extra.failInsert ? "CHECK (idx < 1)" : "",
+        badLayout: extra.badLayout,
+      });
       databases.push(path);
     },
   });
   return { ...h, root, databases, settings: { env: { GEMINI_HOME: root } } };
 }
-const importedHistory = () => [user("prior"), { role: "assistant", content: [{ type: "text", text: "old answer" }], stopReason: "stop", timestamp: 0 }, user("new request")];
-function importedRows(path) {
-  const db = new DatabaseSync(path, { readOnly: true });
-  try { return db.prepare("SELECT * FROM steps").all(); } finally { db.close(); }
-}
-
-function nativeField(bytes, ...path) {
-  const data = Buffer.from(bytes);
-  let offset = 0;
-  const integer = () => {
-    let value = 0, factor = 1, byte;
-    do { byte = data[offset++]; value += (byte & 127) * factor; factor *= 128; } while (byte & 128);
-    return value;
-  };
-  while (offset < data.length) {
-    const tag = integer();
-    let value;
-    if (tag % 8 === 0) value = integer();
-    else { assert.equal(tag % 8, 2); const size = integer(); value = data.subarray(offset, offset + size); offset += size; }
-    if (tag >> 3 === path[0]) return path.length === 1 ? value : nativeField(value, ...path.slice(1));
-  }
-}
+const importedHistory = () => [user("prior"), assistantText("old answer"), user("new request")];
 
 test("long first prompts preserve ASCII, Chinese, multibyte text and separators in one active request", async (t) => {
   for (const inputs of [
@@ -232,8 +242,7 @@ test("long first prompts preserve ASCII, Chinese, multibyte text and separators 
     assert.equal(connection.prompts[0].params.prompt.length, 1);
     assert.equal(h.connections[0].closed, true);
     assert.equal(h.connections.reduce((sum, item) => sum + item.prompts.length, 0), 1);
-    connection.chunk("done"); connection.finish();
-    assert.equal((await stream.result()).stopReason, "stop");
+    await finishTurn({ stream, connection });
     assert.deepEqual(messages, original);
   }
 });
@@ -244,8 +253,7 @@ test("long current input rebuilds live and resumed sessions without changing old
     const h = importFixture(t, { save: state => { saved = structuredClone(state); return true; }, claim: () => true });
     const messages = importedHistory();
     const first = await started(h, messages, 1, h.settings);
-    first.connection.chunk("first answer"); first.connection.finish();
-    messages.push(await first.stream.result());
+    messages.push(await finishTurn(first, "first answer"));
     h.bridge.settle();
     const oldBytes = readFileSync(h.databases[0]);
     if (restore) { h.bridge.reset(); h.bridge.restore(saved); }
@@ -261,9 +269,7 @@ test("long current input rebuilds live and resumed sessions without changing old
     assert.equal(nativeField(rows[0].step_payload, 19, 2).toString(), "prior");
     assert.equal(nativeField(rows[3].step_payload, 20, 1).toString(), "first answer");
     assert.equal(nativeField(rows[4].step_payload, 19, 2).toString() + next.connection.prompts[0].params.prompt[0].text, messages.at(-1).content);
-    next.connection.chunk("second answer"); next.connection.finish();
-    const answer = await next.stream.result();
-    assert.equal(answer.stopReason, "stop");
+    const answer = await finishTurn(next, "second answer");
     assert.deepEqual(messages, original);
     h.bridge.settle();
     const ledger = [...messages, answer];
@@ -274,22 +280,19 @@ test("long current input rebuilds live and resumed sessions without changing old
     assert.equal(resumed.connection.sessionId, next.connection.sessionId);
     assert.equal(h.databases.length, 2);
     assert.deepEqual(resumed.connection.prompts[0].params.prompt, [{ type: "text", text: "follow up" }]);
-    resumed.connection.chunk("done"); resumed.connection.finish();
-    assert.equal((await resumed.stream.result()).stopReason, "stop");
+    await finishTurn(resumed);
   }
 });
 
 test("independent imports preserve history beyond the removed byte cap", async (t) => {
   const h = importFixture(t, { independent: true });
-  const messages = [user("old"), { role: "assistant", content: [{ type: "text", text: "a".repeat(400000) }], stopReason: "stop" },
-    user("recent"), { role: "assistant", content: [{ type: "text", text: "b".repeat(100000) }], stopReason: "stop" }, user("summarize")];
+  const messages = [user("old"), assistantText("a".repeat(400000)), user("recent"), assistantText("b".repeat(100000)), user("summarize")];
   const original = structuredClone(messages);
-  const { stream, connection } = await started(h, messages, 1, h.settings);
+  const turn = await started(h, messages, 1, h.settings);
   const rows = importedRows(h.databases[0]);
   assert.deepEqual(rows.map(row => nativeField(row.step_payload, row.step_type === 14 ? 19 : 20, row.step_type === 14 ? 2 : 1).toString()),
     ["old", "a".repeat(400000), "recent", "b".repeat(100000)]);
-  connection.chunk("Summary"); connection.finish();
-  assert.equal((await stream.result()).stopReason, "stop");
+  await finishTurn(turn, "Summary");
   assert.deepEqual(messages, original);
 });
 
@@ -500,20 +503,14 @@ test("history retains every turn and intermediate group with the full filtered c
     const answer = await next.stream.result();
     h.bridge.settle();
     assert.equal(saved.historyLength, messages.length + 1);
-    const { HISTORY_IMPORT_POLICY } = await jiti.import(join(CUSTOM, "antigravity/history.ts"));
-    const { AGENT_DEFINITION } = await jiti.import(join(CUSTOM, "antigravity/transport.ts"));
-    const configParts = [AGENT_DEFINITION, HISTORY_IMPORT_POLICY,
-      "Use only the Pi tools exposed through MCP. Short tool names in the following instructions refer to their mcp_pi_<name> counterparts.",
-      CUSTOM, "Use Pi tools only.", [tool], h.settings.env, h.root];
-    assert.equal(saved.configuration, createHash("sha256").update(JSON.stringify(configParts)).digest("hex"));
+    assert.equal(saved.configuration, configFingerprint("Use Pi tools only.", h.settings.env, h.root));
     h.bridge.reset(); h.bridge.restore(saved);
     const resumed = await started(h, [...messages, answer, user("follow up")], 2, h.settings);
     assert.equal(resumed.connection.calls[0].method, "session/resume");
     assert.deepEqual(resumed.connection.prompts[0].params.prompt, [{ type: "text", text: "follow up" }]);
     assert.equal(h.databases.length, 1);
     assert.equal(notices.length, 0);
-    resumed.connection.chunk("finished"); resumed.connection.finish();
-    assert.equal((await resumed.stream.result()).stopReason, "stop");
+    await finishTurn(resumed, "finished");
     assert.deepEqual(messages, original);
   }
 });
@@ -659,7 +656,6 @@ test("unreadable shared conversations stop import before creating a native sessi
   mkdirSync(directory, { recursive: true });
   const sentinel = join(directory, "existing.db");
   writeFileSync(sentinel, "keep");
-  const { chmodSync } = require("node:fs");
   chmodSync(directory, 0o000);
   try {
     const result = await h.stream(importedHistory(), h.settings).result();
@@ -817,7 +813,7 @@ test("native tool rounds report each generation once to Pi cache-miss detection"
   for (let index = 0; index < 2; index++) {
     const answer = await current.result();
     answers.push(answer);
-    messages.push(answer, { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "done" }] });
+    messages.push(answer, toolResult(answer));
     current = h.stream(messages);
     await replies[index];
   }
@@ -849,7 +845,7 @@ test("missing or stale used observations cannot publish an occupancy pair or ret
       first.connection.handlers.update({ sessionId: first.connection.sessionId, update: { sessionUpdate: "usage_update", used: 1 } });
       const reply = first.connection.handlers.tool("echo", { value: "done" });
       const answer = await stream.result();
-      stream = h.stream([...messages, answer, { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "done" }] }]);
+      stream = h.stream([...messages, answer, toolResult(answer)]);
       await reply;
     }
     if (phase === "same-generation-new-update") first.connection.handlers.update({ sessionId: first.connection.sessionId, update: { sessionUpdate: "usage_update", used: 1 } });
@@ -963,8 +959,8 @@ test("truncation requires original cancellation and session-close acknowledgemen
   assert.equal(ai.isContextOverflow(answer, model.contextWindow), true);
 });
 
-test("truncation with unconfirmed cancellation or session close stays aborted", async (t) => {
-  for (const mode of ["capability", "cancel-send", "prompt-error", "wrong-terminal", "close-error", "close-malformed"]) {
+test("truncation with unconfirmed cancellation, session close, or shutdown stays aborted", async (t) => {
+  for (const mode of ["capability", "cancel-send", "prompt-error", "wrong-terminal", "close-error", "close-malformed", "stopped-async", "stopped-sync"]) {
     const h = harness(t, mode === "capability" ? { agentCapabilities: { ...agentCapabilities, sessionCapabilities: {} } } : undefined, {}, {
       toolIntegrity: { status: "truncated" },
       cancel(connection) {
@@ -976,6 +972,11 @@ test("truncation with unconfirmed cancellation or session close stays aborted", 
         if (mode === "close-error") return Promise.reject(new Error("close rejected"));
         return Promise.resolve(mode === "close-malformed" ? null : {});
       },
+      stopped() {
+        if (mode === "stopped-sync") throw new Error("shutdown failed");
+        if (mode === "stopped-async") return Promise.reject(new Error("shutdown failed"));
+        return Promise.resolve();
+      },
     });
     const { stream, connection } = await started(h, [user("tool")]);
     await assert.rejects(connection.handlers.tool("echo", {}), /prompt is too long/);
@@ -985,23 +986,6 @@ test("truncation with unconfirmed cancellation or session close stays aborted", 
     assert.equal(ai.isRetryableAssistantError(answer), false, mode);
     assert.equal(ai.isContextOverflow(answer, model.contextWindow), false, mode);
     assert.equal(connection.closed, true, mode);
-    assert.deepEqual(answer.content, []);
-  }
-});
-
-test("truncation with failed shutdown stays aborted", async (t) => {
-  for (const synchronous of [false, true]) {
-    const h = harness(t, undefined, {}, {
-      toolIntegrity: { status: "truncated" },
-      stopped() { if (synchronous) throw new Error("shutdown failed"); return Promise.reject(new Error("shutdown failed")); },
-    });
-    const { stream, connection } = await started(h, [user("tool")]);
-    await assert.rejects(connection.handlers.tool("echo", {}), /prompt is too long/);
-    const answer = await stream.result();
-    assert.equal(answer.stopReason, "error");
-    assert.equal(answer.errorMessage, "Antigravity context was truncated and the session could not be closed cleanly");
-    assert.equal(ai.isRetryableAssistantError(answer), false);
-    assert.equal(ai.isContextOverflow(answer, model.contextWindow), false);
     assert.deepEqual(answer.content, []);
   }
 });
@@ -1050,8 +1034,7 @@ test("context loss at a later tool closes the session and reports a recoverable 
     const messages = [user("tool")], { stream, connection } = await started(h, messages);
     const firstResult = connection.handlers.tool("echo", { value: "first" });
     const first = await stream.result();
-    const next = h.stream([...messages, first, { role: "toolResult", toolCallId: first.content[0].id,
-      toolName: "echo", content: [{ type: "text", text: "executed once" }] }]);
+    const next = h.stream([...messages, first, toolResult(first, "executed once")]);
     await firstResult;
     options.toolIntegrity = { status, generationIndex: 3, reason: status === "truncated" ? "max_token_limit" : "estimated_over_max" };
     await assert.rejects(connection.handlers.tool("echo", { value: "second" }), status === "truncated" ? /prompt is too long/ : /context window exceeded/);
@@ -1076,7 +1059,7 @@ test("an overflow after tool delivery compacts once and continues from the last 
   const reply = first.connection.handlers.tool("echo", { value: "once" });
   const answer = await first.stream.result();
   executed.push(...answer.content.filter(block => block.type === "toolCall"));
-  const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "done" }], isError: false, timestamp: 0 };
+  const result = toolResult(answer);
   const next = h.stream([...history, answer, result], h.settings);
   await reply;
   first.connection.chunk("partial"); first.connection.finish();
@@ -1138,7 +1121,7 @@ test("late integrity failure closes cleanly on overflow, also after tool deliver
     if (mode === "after-tool") {
       const reply = first.connection.handlers.tool("echo", { value: "done" });
       const answer = await stream.result();
-      stream = h.stream([...messages, answer, { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "done" }] }]);
+      stream = h.stream([...messages, answer, toolResult(answer)]);
       await reply;
     }
     first.connection.chunk("Visible answer"); first.connection.finish();
@@ -1327,12 +1310,7 @@ test("filtered system fingerprints reject old checkpoints and remain stable acro
   first.chunk("first answer"); first.finish();
   messages.push(await firstStream.result());
   h.bridge.settle();
-  const { AGENT_DEFINITION } = await jiti.import(join(CUSTOM, "antigravity/transport.ts"));
-  const { HISTORY_IMPORT_POLICY } = await jiti.import(join(CUSTOM, "antigravity/history.ts"));
-  const guidance = "Use only the Pi tools exposed through MCP. Short tool names in the following instructions refer to their mcp_pi_<name> counterparts.";
-  const fingerprint = prompt => createHash("sha256").update(JSON.stringify([
-    AGENT_DEFINITION, HISTORY_IMPORT_POLICY, guidance, CUSTOM, prompt, [tool], h.settings.env, h.root,
-  ])).digest("hex");
+  const fingerprint = prompt => configFingerprint(prompt, h.settings.env, h.root);
   assert.equal(saved.configuration, fingerprint(system.sections.custom));
   const legacyConfiguration = fingerprint(ai.getSystemMessageText(system));
   assert.notEqual(saved.configuration, legacyConfiguration);
@@ -1359,7 +1337,7 @@ test("filtered system fingerprints reject old checkpoints and remain stable acro
   assert.equal(resumed.calls[0].method, "session/resume");
   assert.equal(resumed.sessionId, rebuilt.sessionId);
   assert.equal(h.databases.length, 1);
-  assert.equal(resumed.calls[0].params._meta.antigravity.systemPrompt.append, `${guidance}\n\n${system.sections.custom}`);
+  assert.equal(resumed.calls[0].params._meta.antigravity.systemPrompt.append, `${MCP_GUIDANCE}\n\n${system.sections.custom}`);
   assert.deepEqual(resumed.prompts[0].params.prompt, [{ type: "text", text: "third" }]);
   resumed.chunk("done"); resumed.finish();
   assert.equal((await resumedStream.result()).stopReason, "stop");
@@ -1383,7 +1361,7 @@ test("an empty completion after a message_user result that spoke to the user end
     const { stream, connection } = await started(h, history);
     const reply = connection.handlers.tool("message_user", { text: "Done." });
     const answer = await stream.result();
-    const told = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "message_user", content: [{ type: "text", text: "Message sent." }], details, isError, timestamp: 0 };
+    const told = toolResult(answer, "Message sent.", { toolName: "message_user", details, isError });
     const next = h.stream([...history, answer, told]);
     await reply;
     connection.finish();
@@ -1567,7 +1545,7 @@ test("non-ASCII system, schema and tool arguments keep JSON keys and separate me
   } } };
   const args = { "甲": "𠀀", "乙": "🙂", nested: { "甲": 1, "乙": 2 } };
   const call = { role: "assistant", content: [{ type: "text", text: "说明🧪" }, { type: "toolCall", id: "past", name: "echo", arguments: args }], stopReason: "toolUse", timestamp: 0 };
-  const result = { role: "toolResult", toolCallId: "past", toolName: "echo", isError: false, content: [{ type: "text", text: "结果𠀀" }], timestamp: 0 };
+  const result = toolResult("past", "结果𠀀");
   const current = [{ type: "text", text: "总结🙂" }, { type: "image", mimeType: "image/png", data: "AA==" }];
   const input = ai.normalizeContext({ systemPrompt, tools: [declaration], messages: [user("prior"), call, result, user(current)] });
   const original = structuredClone(input);
@@ -1627,7 +1605,7 @@ test("an overflow after tool delivery, in the bridge's own check or the prompt r
     const reply = connection.handlers.tool("echo", { value: "done" });
     const answer = await stream.result();
     const rejected = assert.rejects(reply, /prompt is too long/);
-    const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", isError: false, content: [{ type: "text", text: "done" }], timestamp: 0 };
+    const result = toolResult(answer);
     if (where === "prompt request") connection.prompts[0].reject(new Error("Antigravity prompt is too long. Shorten the input or use another model."));
     const failed = await h.bridge.streamSimple(where === "own check" ? { ...model, contextWindow: 10 } : model,
       ai.normalizeContext({ systemPrompt: "Use Pi tools only.", tools: [tool], messages: [...messages, answer, result] }), h.settings).result();
@@ -1692,7 +1670,7 @@ test("unimportable history fails explicitly before opening a connection", async 
       messages.pop();
       expected = "Antigravity cannot import this history. Compact with another model or start a new conversation.";
     } else {
-      messages.push({ role: "toolResult", toolCallId: "orphan", toolName: "echo", content: [{ type: "text", text: "done" }], isError: false });
+      messages.push(toolResult("orphan"));
       expected = "Antigravity cannot resume from a tool result. Send a new message to continue.";
     }
     const settings = kind === "root" ? { env: { GEMINI_HOME: join(h.root, "missing") } } : h.settings;
@@ -1741,7 +1719,7 @@ test("a parked MCP request emits a Pi tool call and resumes only with its transc
   assert.deepEqual({ ...call, id: "fixture" }, { type: "toolCall", id: "fixture", name: "echo", arguments: { value: "hello" } });
   const events = []; for await (const event of stream) events.push(event.type);
   assert.deepEqual(events, ["start", "text_start", "text_delta", "text_delta", "text_end", "toolcall_start", "toolcall_delta", "toolcall_end", "done"]);
-  const result = { role: "toolResult", toolCallId: call.id, toolName: "echo", content: [{ type: "text", text: "echoed" }], isError: false, timestamp: 0 };
+  const result = toolResult(call.id, "echoed");
   const next = h.stream([...history, answer, result], { timeoutMs: 120 });
   assert.deepEqual(await pending, { content: result.content, isError: false });
   assert.deepEqual(connection.watchdogs, [{ sessionId: "session-1", settings: { timeoutMs: 120 } }]);
@@ -1766,7 +1744,7 @@ test("steering in a tool gap hands the native turn over before releasing the rea
   let released = false;
   const pending = connection.handlers.tool("echo", { value: "hello" }).then(value => { released = true; return value; });
   const answer = await stream.result();
-  const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "echoed" }], isError: false, timestamp: 0 };
+  const result = toolResult(answer, "echoed");
   const next = h.stream([...history, answer, result, user("steer one"), user("steer two")]);
   await until(() => connection.prompts.length === 2);
   assert.equal(connection.prompts[1].params.sessionId, connection.prompts[0].params.sessionId);
@@ -1801,10 +1779,9 @@ test("wait timeouts for agent and program are clamped to 150s without altering r
     const answer = await stream.result();
     assert.equal(answer.stopReason, "toolUse");
     assert.deepEqual(answer.content[0].arguments, expected);
-    const next = h.stream([user("wait"), answer, { role: "toolResult", toolCallId: answer.content[0].id, toolName: name, content: [{ type: "text", text: "ok" }], isError: false, timestamp: 0 }]);
+    const next = h.stream([user("wait"), answer, toolResult(answer, "ok", { toolName: name })]);
     assert.deepEqual(await pending, { content: [{ type: "text", text: "ok" }], isError: false });
-    connection.chunk("done"); connection.finish();
-    assert.equal((await next.result()).stopReason, "stop");
+    await finishTurn({ stream: next, connection });
   }
 });
 
@@ -1820,29 +1797,23 @@ function nativeUsageFixture(t) {
     CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB);
     CREATE TABLE steps(idx INTEGER PRIMARY KEY, status INTEGER NOT NULL DEFAULT 0, step_type INTEGER, metadata BLOB, step_payload BLOB);`);
   db.prepare("INSERT INTO trajectory_meta VALUES (?)").run(sessionId);
-  const data = (...fields) => Buffer.concat(fields);
-  const v = n => Buffer.from(n < 128 ? [n] : [n % 128 + 128, n >> 7]);
-  const b = (id, value) => typeof value === "number" ? data(v(id * 8), v(value))
-    : data(v(id * 8 + 2), v(value.length), Buffer.from(value));
   const gen = (index, used, steps = [], breakdown = true) => {
-    const context = data(b(1, used), b(4, 120), ...(breakdown ? [b(3, data(b(1, b(4, used)), b(2, used)))] : []));
+    const context = protoBlob(protoField(1, used), protoField(4, 120), ...(breakdown ? [protoField(3, protoBlob(protoField(1, protoField(4, used)), protoField(2, used)))] : []));
     db.prepare("INSERT OR REPLACE INTO gen_metadata VALUES (?, ?)").run(index,
-      data(b(1, data(b(4, b(2, used)), b(9, b(10, context)))), ...steps.map(step => b(2, step))));
+      protoBlob(protoField(1, protoBlob(protoField(4, protoField(2, used)), protoField(9, protoField(10, context)))), ...steps.map(step => protoField(2, step))));
   };
   const calls = (start, ...values) => {
-    const encoded = values.map(value => data(b(1, value), b(2, "mcp_pi_echo"), b(3, JSON.stringify({ value, toolSummary: value }))));
+    const encoded = values.map(value => protoBlob(protoField(1, value), protoField(2, "mcp_pi_echo"), protoField(3, JSON.stringify({ value, toolSummary: value }))));
     const insert = db.prepare("INSERT INTO steps(idx, step_type, metadata, step_payload) VALUES (?, ?, ?, ?)");
-    insert.run(start, 15, Buffer.alloc(0), data(b(1, 15), b(20, data(...encoded.map(call => b(7, call))))));
-    for (const [i, call] of encoded.entries()) insert.run(start + i + 1, 132, b(4, call), data(b(1, 132), b(140, Buffer.alloc(0))));
+    insert.run(start, 15, Buffer.alloc(0), protoBlob(protoField(1, 15), protoField(20, protoBlob(...encoded.map(call => protoField(7, call))))));
+    for (const [i, call] of encoded.entries()) insert.run(start + i + 1, 132, protoField(4, call), protoBlob(protoField(1, 132), protoField(140, Buffer.alloc(0))));
     return [start, ...values.map((_, i) => start + i + 1)];
   };
   let saved;
   const h = harness(t, undefined, {}, { usageReader: createNativeUsageReader, newSession(c) { c.sessionId = sessionId; },
     save(state) { saved = structuredClone(state); return true; }, claim: () => true });
   const usage = (c, used) => c.handlers.update({ sessionId, update: { sessionUpdate: "usage_update", used } });
-  const result = (answer, text) => ({ role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo",
-    content: [{ type: "text", text }], isError: false, timestamp: 0 });
-  return { ...h, gen, calls, usage, result, reconnect() { h.bridge.settle(); h.bridge.reset(); h.bridge.restore(saved); }, settings: { env: { GEMINI_HOME: root } } };
+  return { ...h, gen, calls, usage, result: toolResult, reconnect() { h.bridge.settle(); h.bridge.reset(); h.bridge.restore(saved); }, settings: { env: { GEMINI_HOME: root } } };
 }
 
 test("steer keeps the baseline for a second tool from the old native generation", { timeout: 3000 }, async (t) => {
@@ -1900,11 +1871,8 @@ test("native sampling witnesses a rejected generation without an ACP usage updat
 });
 
 test("steering in a tool gap preserves updates arriving immediately after old end_turn", { timeout: 3000 }, async (t) => {
-  const h = harness(t), history = [user("use echo")];
-  const { stream, connection } = await started(h, history);
-  const pending = connection.handlers.tool("echo", { value: "hello" });
-  const answer = await stream.result();
-  const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "echoed" }], isError: false, timestamp: 0 };
+  const h = harness(t);
+  const { connection, history, pending, answer, result } = await enterToolGap(h, { resultText: "echoed" });
   const next = h.stream([...history, answer, result, user("steer now")]);
   await until(() => connection.prompts.length === 2);
   connection.chunk("stale");
@@ -1932,7 +1900,7 @@ test("steer drops pre-steer queued text and holds parallel tools until the first
   const answer = await stream.result();
   connection.chunk("gate");
   connection.chunk("pre-steer stale");
-  const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "first done" }], isError: false, timestamp: 0 };
+  const result = toolResult(answer, "first done");
   const steeredHistory = [...history, answer, result, user("steer")];
   const steered = h.stream(steeredHistory, {
     onProviderStreamEvent: async (params) => { seen.push(params.update?.content?.text); },
@@ -1952,21 +1920,14 @@ test("steer drops pre-steer queued text and holds parallel tools until the first
   assert.equal(secondCall.content[0].text, "fresh");
   assert.equal(secondCall.content[1].arguments.value, "second");
   assert.equal(seen.includes("pre-steer stale"), false);
-  const final = h.stream([...steeredHistory, secondCall, {
-    role: "toolResult", toolCallId: secondCall.content[1].id, toolName: "echo",
-    content: [{ type: "text", text: "second done" }], isError: false, timestamp: 0,
-  }]);
+  const final = h.stream([...steeredHistory, secondCall, toolResult(secondCall.content[1].id, "second done")]);
   assert.deepEqual(await secondTool, { content: [{ type: "text", text: "second done" }], isError: false });
-  connection.chunk("done"); connection.finish();
-  assert.equal((await final.result()).stopReason, "stop");
+  await finishTurn({ stream: final, connection });
 });
 
 test("reset during steer handover drop check does not invoke provider hook", { timeout: 3000 }, async (t) => {
-  const h = harness(t), history = [user("use echo")];
-  const { stream, connection } = await started(h, history);
-  const pending = connection.handlers.tool("echo", { value: "hello" }).catch(() => {});
-  const answer = await stream.result();
-  const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "done" }], isError: false, timestamp: 0 };
+  const h = harness(t);
+  const { connection, history, pending, answer, result } = await enterToolGap(h, { catchPending: true });
   let hookCalled = false;
   const next = h.stream([...history, answer, result, user("steer")], {
     onProviderStreamEvent: () => { hookCalled = true; },
@@ -1983,11 +1944,9 @@ test("reset during steer handover drop check does not invoke provider hook", { t
 
 test("a steer aborted or refused before handover closes the session without releasing the result", { timeout: 3000 }, async (t) => {
   for (const phase of ["abort", "refused", "rejected"]) {
-    const h = harness(t), history = [user("use echo")];
-    const { stream, connection } = await started(h, history);
-    const pending = connection.handlers.tool("echo", { value: "hello" }).then(() => null, error => error);
-    const answer = await stream.result();
-    const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "done" }], isError: false, timestamp: 0 };
+    const h = harness(t);
+    const { connection, history, pending: rawPending, answer, result } = await enterToolGap(h);
+    const pending = rawPending.then(() => null, error => error);
     const controller = new AbortController();
     const next = h.stream([...history, answer, result, user("steer")], { signal: controller.signal });
     await until(() => connection.prompts.length === 2);
@@ -2011,24 +1970,18 @@ test("a steer aborted or refused before handover closes the session without rele
 test("compaction inside a tool round rebuilds the native session and continues from the tool result", async (t) => {
   let saved;
   const h = importFixture(t, { save: state => { saved = state; return true; }, claim: () => true });
-  const history = [user("use echo")];
-  const first = await started(h, history, 0, h.settings);
-  const pending = first.connection.handlers.tool("echo", { value: "hello" }).catch(error => error);
-  const answer = await first.stream.result();
+  const { connection, pending, answer, result } = await enterToolGap(h, { catchPending: true });
   assert.equal(answer.stopReason, "toolUse");
-  const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "done" }], isError: false, timestamp: 0 };
   await h.bridge.rebase();
   assert.ok(await pending instanceof Error);
-  assert.equal(first.connection.closed, true);
+  assert.equal(connection.closed, true);
   const compacted = [user("Summary of earlier work"), answer, result], original = structuredClone(compacted);
   const next = await started(h, compacted, 2, h.settings);
   assert.equal(h.connections[1].profile.historyTarget, true);
   assert.equal(next.connection.calls[0].method, "session/resume");
   assert.equal(importedRows(h.databases[0]).length, 3);
   assert.deepEqual(next.connection.prompts[0].params.prompt, [{ type: "text", text: "Continue from the tool result above." }]);
-  next.connection.chunk("continued"); next.connection.finish();
-  const reply = await next.stream.result();
-  assert.equal(reply.stopReason, "stop");
+  const reply = await finishTurn(next, "continued");
   assert.deepEqual(compacted, original);
   h.bridge.settle();
   assert.equal(saved.historyLength, compacted.length + 1);
@@ -2036,17 +1989,12 @@ test("compaction inside a tool round rebuilds the native session and continues f
   await until(() => next.connection.prompts.length === 2);
   assert.equal(h.connections.length, 3);
   assert.deepEqual(next.connection.prompts[1].params.prompt, [{ type: "text", text: "follow up" }]);
-  next.connection.chunk("done"); next.connection.finish();
-  assert.equal((await follow.result()).stopReason, "stop");
+  await finishTurn({ stream: follow, connection: next.connection });
 });
 
 test("a retryable failure keeps the compaction continuation for a retry of the same context", async (t) => {
   const h = importFixture(t);
-  const history = [user("use echo")];
-  const first = await started(h, history, 0, h.settings);
-  first.connection.handlers.tool("echo", { value: "hello" }).catch(() => {});
-  const answer = await first.stream.result();
-  const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "done" }], isError: false, timestamp: 0 };
+  const { answer, result } = await enterToolGap(h, { catchPending: true });
   await h.bridge.rebase();
   const compacted = [user("Summary of earlier work"), answer, result];
   const failing = await started(h, compacted, 2, h.settings);
@@ -2055,18 +2003,13 @@ test("a retryable failure keeps the compaction continuation for a retry of the s
   const retry = await started(h, compacted, 4, h.settings);
   assert.equal(h.databases.length, 2);
   assert.deepEqual(retry.connection.prompts[0].params.prompt, [{ type: "text", text: "Continue from the tool result above." }]);
-  retry.connection.chunk("continued"); retry.connection.finish();
-  assert.equal((await retry.stream.result()).stopReason, "stop");
+  await finishTurn(retry, "continued");
 });
 
 test("a second compaction before the rebased continuation succeeds keeps continuing from the tool result", async (t) => {
   for (const message of ["529 overloaded", "prompt is too long"]) {
     const h = importFixture(t);
-    const history = [user("use echo")];
-    const first = await started(h, history, 0, h.settings);
-    first.connection.handlers.tool("echo", { value: "hello" }).catch(() => {});
-    const answer = await first.stream.result();
-    const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "done" }], isError: false, timestamp: 0 };
+    const { answer, result } = await enterToolGap(h, { catchPending: true });
     await h.bridge.rebase();
     const failing = await started(h, [user("Summary of earlier work"), answer, result], 2, h.settings);
     failing.connection.prompts[0].reject(new Error(message));
@@ -2074,17 +2017,12 @@ test("a second compaction before the rebased continuation succeeds keeps continu
     await h.bridge.rebase();
     const retry = await started(h, [user("Shorter summary"), answer, result], 4, h.settings);
     assert.deepEqual(retry.connection.prompts[0].params.prompt, [{ type: "text", text: "Continue from the tool result above." }], message);
-    retry.connection.chunk("continued"); retry.connection.finish();
-    assert.equal((await retry.stream.result()).stopReason, "stop", message);
+    await finishTurn(retry, "continued");
   }
 });
 
 test("tree navigation drops the rebased continuation that compaction keeps", async (t) => {
-  const handlers = new Map(), id = randomUUID();
-  let provider;
-  registerAntigravity({ registerProvider(name, value) { provider = value; }, on(name, handler) { handlers.set(name, handler); } });
-  handlers.get("session_start")({}, { cwd: CUSTOM, modelRegistry: { getRegisteredProviderConfig: () => provider }, sessionManager: { getSessionId: () => id } });
-  t.after(() => handlers.get("session_shutdown")());
+  const { id, handlers } = registerAntigravitySession(t, registerAntigravity);
   const registered = globalThis[Symbol.for("pi-custom:antigravity-bridges")].get(id), calls = [];
   registered.reset = () => { calls.push("reset"); };
   registered.rebase = () => { calls.push("rebase"); };
@@ -2093,11 +2031,7 @@ test("tree navigation drops the rebased continuation that compaction keeps", asy
   assert.deepEqual(calls, ["reset", "rebase"]);
 
   const h = importFixture(t);
-  const history = [user("use echo")];
-  const first = await started(h, history, 0, h.settings);
-  first.connection.handlers.tool("echo", { value: "hello" }).catch(() => {});
-  const answer = await first.stream.result();
-  const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "done" }], isError: false, timestamp: 0 };
+  const { answer, result } = await enterToolGap(h, { catchPending: true });
   await h.bridge.rebase();
   await h.bridge.reset();
   const failed = await h.stream([user("Summary of earlier work"), answer, result], h.settings).result();
@@ -2107,11 +2041,7 @@ test("tree navigation drops the rebased continuation that compaction keeps", asy
 
 test("a plain reset inside a tool round still rejects continuing from its tool result", async (t) => {
   const h = harness(t);
-  const history = [user("use echo")];
-  const first = await started(h, history);
-  const pending = first.connection.handlers.tool("echo", { value: "hello" }).catch(error => error);
-  const answer = await first.stream.result();
-  const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "done" }], isError: false, timestamp: 0 };
+  const { history, pending, answer, result } = await enterToolGap(h, { catchPending: true });
   await h.bridge.reset();
   assert.ok(await pending instanceof Error);
   const failed = await h.stream([...history, answer, result]).result();
@@ -2128,27 +2058,20 @@ test("unadvertised thinking level fails before it is sent to agy", { timeout: 30
 
 test("changing thinking during a tool gap rejects rebuilding from its tool result", async (t) => {
   const h = harness(t, undefined, { configOptions: [{ id: "thinking_level", category: "thought_level", options: [{ value: "low" }, { value: "high" }] }] });
-  const history = [user("use echo")];
-  const first = await started(h, history, 0, { reasoning: "low" });
-  const pending = first.connection.handlers.tool("echo", { value: "hello" }).catch(error => error);
-  const answer = await first.stream.result();
-  const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "done" }] };
+  const { connection, history, pending, answer, result } = await enterToolGap(h, { settings: { reasoning: "low" }, catchPending: true });
   const next = await h.stream([...history, answer, result], { reasoning: "high" }).result();
   assert.ok(await pending instanceof Error);
-  assert.equal(first.connection.closed, true);
+  assert.equal(connection.closed, true);
   assert.equal(next.errorMessage, "Antigravity cannot resume from a tool result. Send a new message to continue.");
   assert.equal(h.connections.length, 1);
-  assert.equal(first.connection.prompts.length, 1);
+  assert.equal(connection.prompts.length, 1);
 });
 
 test("an interrupted prompt aborts the tool-result continuation without retrying", { timeout: 3000 }, async (t) => {
   for (const phase of ["tool-gap", "continuation", "queued-hook"]) {
     const beforeContinuation = phase === "tool-gap";
-    const h = harness(t), history = [user("use echo")];
-    const { stream, connection } = await started(h, history);
-    const pending = connection.handlers.tool("echo", { value: "hello" }).catch(error => error);
-    const answer = await stream.result();
-    const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "done" }], isError: false, timestamp: 0 };
+    const h = harness(t);
+    const { connection, history, pending, answer, result } = await enterToolGap(h, { catchPending: true });
     const interrupt = () => connection.prompts[0].reject(new DOMException("ACP output closed", "AbortError"));
     const payload = deferred(), hook = deferred();
     const next = h.stream([...history, answer, result, ...(beforeContinuation ? [user("steering")] : [])], {
@@ -2182,11 +2105,8 @@ test("an interrupted prompt aborts the tool-result continuation without retrying
 // stays one, which Pi compacts before it continues (see the test of that above).
 test("failures after tool delivery are not retried, and an overflow stays an overflow", { timeout: 3000 }, async (t) => {
   for (const phase of ["tool-gap", "continuation", "length", "steer-length", "payload"]) {
-    const h = harness(t), history = [user("use echo")];
-    const { stream, connection } = await started(h, history);
-    const pending = connection.handlers.tool("echo", { value: "side effect" }).catch(error => error);
-    const answer = await stream.result();
-    const result = { role: "toolResult", toolCallId: answer.content[0].id, toolName: "echo", content: [{ type: "text", text: "done" }], isError: false, timestamp: 0 };
+    const h = harness(t);
+    const { connection, history, pending, answer, result } = await enterToolGap(h, { args: { value: "side effect" }, catchPending: true });
     if (phase === "tool-gap") {
       connection.prompts[0].reject(new Error("prompt is too long"));
       await pending;
@@ -2226,7 +2146,7 @@ test("a late tool-gap payload failure cannot reset another continuation or the n
     const { stream, connection } = await started(h, messages);
     const reply = connection.handlers.tool("echo", { value: "done" });
     const toolAnswer = await stream.result();
-    messages.push(toolAnswer, { role: "toolResult", toolCallId: toolAnswer.content[0].id, toolName: "echo", content: [{ type: "text", text: "done" }] });
+    messages.push(toolAnswer, toolResult(toolAnswer));
     const payload = deferred();
     const late = h.stream(messages, { onPayload: () => payload.promise });
     let current = h.stream(messages);
@@ -2391,18 +2311,68 @@ test("selected catalog IDs reach modern and legacy ACP model selection before pr
   }
 });
 
+function registerAntigravitySession(t, registerFn = registerAntigravity, {
+  id = randomUUID(),
+  cwd = CUSTOM,
+  hasUI,
+  notices,
+  sessionManager,
+  startEvent = {},
+} = {}) {
+  const handlers = new Map();
+  let provider;
+  registerFn({
+    registerProvider(name, value) {
+      assert.equal(name, "antigravity");
+      provider = { ...provider, ...value };
+    },
+    on(name, handler) { handlers.set(name, handler); },
+  });
+  const ctx = {
+    cwd,
+    modelRegistry: { getRegisteredProviderConfig: () => provider },
+    sessionManager: { getSessionId: () => id, ...sessionManager },
+    ...(hasUI !== undefined ? { hasUI } : {}),
+    ...(notices ? { ui: { notify: (...args) => notices.push(args) } } : {}),
+  };
+  handlers.get("session_start")(startEvent, ctx);
+  t.after(() => handlers.get("session_shutdown")());
+  return { id, handlers, provider };
+}
+
+async function withStubbedAntigravity(t, prefix, stubCode, extraFiles = {}) {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const stub = join(dir, "bridge.cjs");
+  writeFileSync(stub, stubCode);
+  const alias = { "./antigravity/bridge.js": stub };
+  const extraPaths = {};
+  for (const [aliasKey, [fileName, code]] of Object.entries(extraFiles)) {
+    const filePath = join(dir, fileName);
+    writeFileSync(filePath, code);
+    alias[aliasKey] = filePath;
+    extraPaths[fileName] = filePath;
+  }
+  const isolated = createPiJiti(__filename, { moduleCache: false, alias });
+  const { registerAntigravity: register } = await isolated.import(join(CUSTOM, "antigravity.ts"));
+  return { dir, stub, extraPaths, register };
+}
+
+async function createTestModelRuntime() {
+  const { ModelRuntime } = await jiti.import(join(PI_PACKAGE, "dist/core/model-runtime.js"));
+  const { InMemoryCredentialStore } = await jiti.import(join(PI_PACKAGE, "node_modules/@earendil-works/pi-ai/dist/auth/credential-store.js"));
+  const { InMemoryModelsStore } = await jiti.import(join(PI_PACKAGE, "node_modules/@earendil-works/pi-ai/dist/models-store.js"));
+  return ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(), modelsPath: null, refreshOnCreate: false });
+}
+
 test("provider registration routes requests to their Pi session and isolates lifecycle resets", async (t) => {
   const registry = globalThis[Symbol.for("pi-custom:antigravity-bridges")];
   const register = (id) => {
-    const handlers = new Map();
-    let provider;
-    registerAntigravity({ registerProvider(name, value) { assert.equal(name, "antigravity"); provider = value; }, on(name, handler) { handlers.set(name, handler); } });
-    handlers.get("session_start")({}, { cwd: CUSTOM, modelRegistry: { getRegisteredProviderConfig: () => provider }, sessionManager: { getSessionId: () => id } });
+    const { handlers, provider } = registerAntigravitySession(t, registerAntigravity, { id });
     const bridge = registry.get(id), calls = [], resets = [];
     const state = { handlers, provider, calls, resets, closing: undefined };
     bridge.streamSimple = (...args) => { calls.push(args); return id; };
     bridge.reset = bridge.rebase = () => { resets.push(true); return state.closing; };
-    t.after(() => handlers.get("session_shutdown")());
     return state;
   };
   const a = register("antigravity-test-a"), b = register("antigravity-test-b");
@@ -2488,11 +2458,7 @@ test("one-token warming requests are rejected before opening a connection", asyn
 });
 
 test("disabled continuation bypasses a registered bridge before touching its state", async (t) => {
-  const handlers = new Map(), id = randomUUID();
-  let provider;
-  registerAntigravity({ registerProvider(name, value) { provider = value; }, on(name, handler) { handlers.set(name, handler); } });
-  handlers.get("session_start")({}, { cwd: CUSTOM, modelRegistry: { getRegisteredProviderConfig: () => provider }, sessionManager: { getSessionId: () => id } });
-  t.after(() => handlers.get("session_shutdown")());
+  const { id, provider } = registerAntigravitySession(t);
   const bridge = globalThis[Symbol.for("pi-custom:antigravity-bridges")].get(id);
   let calls = 0, resets = 0;
   bridge.streamSimple = () => { calls++; throw new Error("Main bridge must not receive the independent request"); };
@@ -2508,25 +2474,17 @@ test("disabled continuation bypasses a registered bridge before touching its sta
 });
 
 for (const disableContinuation of [false, true]) test(`${disableContinuation ? "Disabled continuation" : "Unknown routing IDs"} uses disposable bridges without interrupting the main tool gap`, async (t) => {
-  const directory = mkdtempSync(join(tmpdir(), "pi-agy-disposable-"));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const stub = join(directory, "bridge.cjs");
-  writeFileSync(stub, "exports.PROVIDER_ID='antigravity'; exports.createAntigravityBridge=options=>exports.factory(options);");
+  const { stub, register } = await withStubbedAntigravity(t, "pi-agy-disposable-",
+    "exports.PROVIDER_ID='antigravity'; exports.createAntigravityBridge=options=>exports.factory(options);");
   const instances = [];
   require(stub).factory = options => {
     const h = harness(t, undefined, {}, options);
     instances.push({ ...h, options });
     return h.bridge;
   };
-  const isolated = createPiJiti(__filename, { moduleCache: false, alias: { "./antigravity/bridge.js": stub } });
-  const { registerAntigravity: register } = await isolated.import(join(CUSTOM, "antigravity.ts"));
-  const handlers = new Map(), owner = randomUUID();
-  let provider;
-  register({ registerProvider(name, value) { provider = value; }, on(name, handler) { handlers.set(name, handler); } });
-  handlers.get("session_start")({}, { cwd: CUSTOM, modelRegistry: { getRegisteredProviderConfig: () => provider }, sessionManager: {
-    getSessionId: () => owner, getSessionFile: () => undefined, getLeafId: () => undefined,
-  } });
-  t.after(() => handlers.get("session_shutdown")());
+  const { id: owner, handlers, provider } = registerAntigravitySession(t, register, {
+    sessionManager: { getSessionFile: () => undefined, getLeafId: () => undefined },
+  });
   const request = (id, messages, options = {}) => provider.streamSimple(model,
     ai.normalizeContext({ systemPrompt: "Use Pi tools only.", tools: [tool], messages }), { ...options, sessionId: id });
   const main = instances[0], original = [user("main request")];
@@ -2557,11 +2515,9 @@ for (const disableContinuation of [false, true]) test(`${disableContinuation ? "
     assert.equal(toolSettled, false);
     assert.equal(main.connections.length, 1);
   }
-  const continued = request(owner, [...original, assistant,
-    { role: "toolResult", toolCallId: call.id, toolName: "echo", isError: false, content: [{ type: "text", text: "main result" }], timestamp: 0 }]);
+  const continued = request(owner, [...original, assistant, toolResult(call.id, "main result")]);
   assert.deepEqual(await toolReply, { content: [{ type: "text", text: "main result" }], isError: false });
-  connection.chunk("main answer"); connection.finish();
-  assert.equal((await continued.result()).stopReason, "stop");
+  await finishTurn({ stream: continued, connection }, "main answer");
   assert.equal(main.connections.length, 1);
   assert.equal(connection.prompts.length, 1);
   // A one-shot request outlives the Session whose cwd it took; its own signal stops it.
@@ -2578,22 +2534,15 @@ for (const disableContinuation of [false, true]) test(`${disableContinuation ? "
 });
 
 test("independent requests without a routing ID can import history without continuation persistence", async (t) => {
-  const directory = mkdtempSync(join(tmpdir(), "pi-agy-independent-"));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const stub = join(directory, "bridge.cjs"), instances = [];
-  writeFileSync(stub, "exports.PROVIDER_ID='antigravity'; exports.createAntigravityBridge=options=>exports.factory(options);");
+  const { dir: directory, stub, register } = await withStubbedAntigravity(t, "pi-agy-independent-",
+    "exports.PROVIDER_ID='antigravity'; exports.createAntigravityBridge=options=>exports.factory(options);");
+  const instances = [];
   require(stub).factory = options => {
     const h = importFixture(t, options);
     instances.push({ ...h, options });
     return h.bridge;
   };
-  const isolated = createPiJiti(__filename, { moduleCache: false, alias: { "./antigravity/bridge.js": stub } });
-  const { registerAntigravity: register } = await isolated.import(join(CUSTOM, "antigravity.ts"));
-  const handlers = new Map(), id = randomUUID();
-  let provider;
-  register({ registerProvider(name, value) { provider = { ...provider, ...value }; }, on(name, handler) { handlers.set(name, handler); } });
-  handlers.get("session_start")({}, { cwd: directory, modelRegistry: { getRegisteredProviderConfig: () => provider }, sessionManager: { getSessionId: () => id } });
-  t.after(() => handlers.get("session_shutdown")());
+  const { provider } = registerAntigravitySession(t, register, { cwd: directory });
   const stream = provider.streamSimple(model, ai.normalizeContext({ messages: importedHistory() }), {
     disableContinuation: true, ...instances[0].settings,
   });
@@ -2602,31 +2551,23 @@ test("independent requests without a routing ID can import history without conti
   for (const hook of ["save", "claim", "onImport"]) assert.equal(temporary.options[hook], undefined);
   await until(() => temporary.connections[1]?.prompts.length);
   assert.equal(temporary.connections[1].calls[0].method, "session/resume");
-  temporary.connections[1].chunk("summary"); temporary.connections[1].finish();
-  assert.equal((await stream.result()).stopReason, "stop");
+  await finishTurn({ stream, connection: temporary.connections[1] }, "summary");
   await tick();
   assert.equal(temporary.connections[1].closed, true);
   assert.equal(instances[0].connections.length, 0);
 });
 
 test("one-shot requests and refreshes use a live Session of the serving model runtime", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "pi-agy-stale-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const stub = join(root, "bridge.cjs"), catalog = join(root, "catalog.cjs");
-  writeFileSync(stub, `exports.PROVIDER_ID = 'antigravity';
+  const { dir: root, extraPaths, register } = await withStubbedAntigravity(t, "pi-agy-stale-", `exports.PROVIDER_ID = 'antigravity';
 exports.createAntigravityBridge = options => ({ reset() {}, restore() {}, settle() {},
-  streamSimple() { return { result: async () => ({ cwd: options.cwd(), id: options.piSessionId() }) }; } });`);
-  writeFileSync(catalog, `exports.cwds = [];
+  streamSimple() { return { result: async () => ({ cwd: options.cwd(), id: options.piSessionId() }) }; } });`, {
+    "./antigravity/catalog.js": ["catalog.cjs", `exports.cwds = [];
 exports.catalogModel = id => ({ id });
 exports.isGeminiModelId = () => true;
-exports.discoverModels = async cwd => { exports.cwds.push(cwd); throw new Error("Synthetic refresh failure"); };`);
-  const isolated = createPiJiti(__filename, { moduleCache: false, alias: { "./antigravity/bridge.js": stub, "./antigravity/catalog.js": catalog } });
-  const { registerAntigravity: register } = await isolated.import(join(CUSTOM, "antigravity.ts"));
-  const { ModelRuntime } = await jiti.import(join(PI_PACKAGE, "dist/core/model-runtime.js"));
-  const { InMemoryCredentialStore } = await jiti.import(join(PI_PACKAGE, "node_modules/@earendil-works/pi-ai/dist/auth/credential-store.js"));
-  const { InMemoryModelsStore } = await jiti.import(join(PI_PACKAGE, "node_modules/@earendil-works/pi-ai/dist/models-store.js"));
+exports.discoverModels = async cwd => { exports.cwds.push(cwd); throw new Error("Synthetic refresh failure"); };`],
+  });
+  const catalog = extraPaths["catalog.cjs"];
   t.after(() => { delete globalThis[Symbol.for("pi-custom:antigravity-models")]; });
-  const runtime = () => ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(), modelsPath: null, refreshOnCreate: false });
   // Pi registers a Session's provider when it loads extensions, and emits session_start later.
   const load = (cwd, runtime) => {
     const handlers = new Map(), notices = [], id = randomUUID(), session = { handlers, notices, id, stale: false };
@@ -2645,7 +2586,7 @@ exports.discoverModels = async cwd => { exports.cwds.push(cwd); throw new Error(
     };
     return session;
   };
-  const shared = await runtime(), separate = await runtime();
+  const shared = await createTestModelRuntime(), separate = await createTestModelRuntime();
   const config = () => shared.getRegisteredProviderConfig("antigravity");
   const main = load(join(root, "main"), shared).start();
   // A request selects the callback while a child loads; more Sessions load and start before it runs.
@@ -2668,10 +2609,7 @@ exports.discoverModels = async cwd => { exports.cwds.push(cwd); throw new Error(
 });
 
 test("non-durable Pi sessions retain ownership and route import notices only to their own UI", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "pi-agy-owner-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const stub = join(root, "bridge.cjs");
-  writeFileSync(stub, `exports.PROVIDER_ID = 'antigravity';
+  const { stub, register } = await withStubbedAntigravity(t, "pi-agy-owner-", `exports.PROVIDER_ID = 'antigravity';
 exports.options = [];
 exports.createAntigravityBridge = options => {
   exports.options.push(options);
@@ -2679,16 +2617,11 @@ exports.createAntigravityBridge = options => {
     streamSimple(model, transcript, request) { options.onImport(request.losses); return options.piSessionId(); }
   };
 };`);
-  const isolated = createPiJiti(__filename, { moduleCache: false, alias: { "./antigravity/bridge.js": stub } });
-  const { registerAntigravity: register } = await isolated.import(join(CUSTOM, "antigravity.ts"));
   const registerSession = (hasUI) => {
-    const handlers = new Map(), notices = [], id = randomUUID();
-    let provider;
-    register({ registerProvider(name, value) { provider = value; }, on(name, handler) { handlers.set(name, handler); } });
-    handlers.get("session_start")({}, { cwd: CUSTOM, modelRegistry: { getRegisteredProviderConfig: () => provider }, hasUI, ui: { notify: (...args) => notices.push(args) }, sessionManager: {
-      getSessionId: () => id, getSessionFile: () => undefined, getLeafId: () => "leaf",
-    } });
-    t.after(() => handlers.get("session_shutdown")());
+    const notices = [];
+    const { id, provider } = registerAntigravitySession(t, register, {
+      hasUI, notices, sessionManager: { getSessionFile: () => undefined, getLeafId: () => "leaf" },
+    });
     const options = require(stub).options.at(-1);
     assert.equal(options.piSessionId(), id);
     assert.equal(options.save({ sessionId: "native-session" }), undefined);
@@ -2806,14 +2739,26 @@ async function waitForTransport(predicate) {
   throw new Error("Expected fixture event");
 }
 const tools = [{ name: "echo", description: "Echo a value", parameters: { type: "object", properties: { value: { type: "string" } }, required: ["value"] } }];
+const noopCallbacks = { update() {}, tool: async () => ({ content: [] }) };
+async function openConnection(t, callbacks = noopCallbacks, toolList, env, signal, profile) {
+  const connection = await createAcpConnection(root, callbacks, toolList, env, signal, profile);
+  t.after(() => connection.close());
+  return connection;
+}
+async function connectMcpClient(t, connection) {
+  const headers = Object.fromEntries(connection.mcpServer.headers.map(({ name, value }) => [name, value]));
+  const client = new Client({ name: "fixture", version: "1" });
+  t.after(() => client.close());
+  await client.connect(new StreamableHTTPClientTransport(new URL(connection.mcpServer.url), { requestInit: { headers } }));
+  return { client, headers };
+}
 
 test("initializes the verified CLI launch and serves authenticated, namespaced Pi tools", async (t) => {
   fixture(t);
   const calls = [];
-  const connection = await createAcpConnection(root, {
+  const connection = await openConnection(t, {
     update() {}, tool: async (name, args) => { calls.push({ name, args }); return { content: [{ type: "text", text: args.value }], isError: false }; },
   }, tools);
-  t.after(() => connection.close());
   assert.deepEqual(connection.initialized.received.clientCapabilities, {});
   assert.deepEqual(connection.initialized.argv, ["acp", "--process-per-session", "--disable-telemetry", "--include-default-customizations=false", "--agent", "pi"]);
   assert.equal(connection.initialized.cwd, realpathSync(root));
@@ -2824,10 +2769,7 @@ test("initializes the verified CLI launch and serves authenticated, namespaced P
   assert.equal(connection.mcpServer.name, "pi");
   assert.equal(new URL(connection.mcpServer.url).hostname, "127.0.0.1");
   assert.equal((await fetch(connection.mcpServer.url)).status, 401);
-  const headers = Object.fromEntries(connection.mcpServer.headers.map(({ name, value }) => [name, value]));
-  const client = new Client({ name: "fixture", version: "1" });
-  t.after(() => client.close());
-  await client.connect(new StreamableHTTPClientTransport(new URL(connection.mcpServer.url), { requestInit: { headers } }));
+  const { client, headers } = await connectMcpClient(t, connection);
   assert.deepEqual((await client.listTools()).tools, [{ name: "echo", description: "Echo a value", inputSchema: tools[0].parameters }]);
   assert.deepEqual(await client.callTool({ name: "echo", arguments: { value: "hello" } }), { content: [{ type: "text", text: "hello" }], isError: false });
   assert.deepEqual(calls, [{ name: "echo", args: { value: "hello" } }]);
@@ -2848,17 +2790,16 @@ test("installs the Pi agent once and refuses a different existing definition wit
   fixture(t);
   const geminiDir = mkdtempSync(join(root, "agent-install-"));
   const path = join(geminiDir, "config/agents/pi/agent.md");
-  const callbacks = { update() {}, tool: async () => ({ content: [] }) };
-  const first = await createAcpConnection(root, callbacks, [], { GEMINI_HOME: geminiDir });
+  const first = await createAcpConnection(root, noopCallbacks, [], { GEMINI_HOME: geminiDir });
   await first.close();
   assert.equal(readFileSync(path, "utf8"), readFileSync(join(CUSTOM, "antigravity/agent.md"), "utf8"));
   assert.equal(statSync(path).mode & 0o777, 0o600);
   const before = statSync(path, { bigint: true });
-  const reused = await createAcpConnection(root, callbacks, [], { GEMINI_HOME: geminiDir });
+  const reused = await createAcpConnection(root, noopCallbacks, [], { GEMINI_HOME: geminiDir });
   await reused.close();
   assert.equal(statSync(path, { bigint: true }).mtimeNs, before.mtimeNs);
   writeFileSync(path, "user-owned agent definition");
-  await assert.rejects(createAcpConnection(root, callbacks, [], { GEMINI_HOME: geminiDir }), /Existing Antigravity agent conflicts/);
+  await assert.rejects(createAcpConnection(root, noopCallbacks, [], { GEMINI_HOME: geminiDir }), /Existing Antigravity agent conflicts/);
   assert.equal(readFileSync(path, "utf8"), "user-owned agent definition");
 });
 
@@ -2866,8 +2807,8 @@ test("default-profile creation uses an awaited writer and resume uses MCP worker
   fixture(t);
   const marker = join(root, "writer-stopped");
   const profile = { geminiDir: root, historyTarget: true };
-  const connection = await createAcpConnection(root, { update() {}, tool: async () => { throw new Error("Unexpected tool"); } }, [],
-    { ACP_FIXTURE_STOP_FILE: marker }, undefined, profile);
+  const rejectTool = { update() {}, tool: async () => { throw new Error("Unexpected tool"); } };
+  const connection = await createAcpConnection(root, rejectTool, [], { ACP_FIXTURE_STOP_FILE: marker }, undefined, profile);
   assert.deepEqual(connection.initialized.argv, ["acp", "--gemini-dir", root,
     "--disable-telemetry", "--include-default-customizations=false", "--agent", "pi"]);
   assert.equal(readFileSync(join(root, "config/agents/pi/agent.md"), "utf8"), readFileSync(join(CUSTOM, "antigravity/agent.md"), "utf8"));
@@ -2877,8 +2818,7 @@ test("default-profile creation uses an awaited writer and resume uses MCP worker
   await stopped;
   assert.equal(readFileSync(marker, "utf8"), "stopped");
   await connection.close();
-  const resumed = await createAcpConnection(root, { update() {}, tool: async () => { throw new Error("Unexpected tool"); } }, [],
-    undefined, undefined, { geminiDir: root });
+  const resumed = await createAcpConnection(root, rejectTool, [], undefined, undefined, { geminiDir: root });
   assert.deepEqual(resumed.initialized.argv, ["acp", "--process-per-session", "--gemini-dir", root,
     "--disable-telemetry", "--include-default-customizations=false", "--agent", "pi"]);
   await resumed.close();
@@ -2887,8 +2827,7 @@ test("default-profile creation uses an awaited writer and resume uses MCP worker
 test("forwards updates, cancels permissions and denies all filesystem and terminal RPCs", async (t) => {
   fixture(t);
   const updates = [];
-  const connection = await createAcpConnection(root, { update: (params) => updates.push(params), tool: async () => { throw new Error("Unexpected tool"); } });
-  t.after(() => connection.close());
+  const connection = await openConnection(t, { update: (params) => updates.push(params), tool: async () => { throw new Error("Unexpected tool"); } });
   assert.deepEqual(await connection.request("exercise", {}), { ok: true });
   await waitForTransport(() => updates.filter((event) => event.reply).length === 8);
   const replies = updates.filter((event) => event.reply).map((event) => event.reply);
@@ -2901,8 +2840,7 @@ test("forwards updates, cancels permissions and denies all filesystem and termin
 
 test("only registered Pi MCP tools in the active prompt receive one-time permission", async (t) => {
   fixture(t);
-  const connection = await createAcpConnection(root, { update() {}, tool: async () => ({ content: [] }) }, tools);
-  t.after(() => connection.close());
+  const connection = await openConnection(t, noopCallbacks, tools);
   const outcomes = await connection.request("session/prompt", { sessionId: "fixture-session", prompt: [{ type: "text", text: "hello" }] });
   assert.deepEqual(outcomes, [
     { outcome: "selected", optionId: "once" },
@@ -2915,8 +2853,7 @@ test("only registered Pi MCP tools in the active prompt receive one-time permiss
 test("process exit and malformed output reject all pending requests and clean up MCP", async (t) => {
   fixture(t);
   for (const method of ["crash", "invalid"]) {
-    const connection = await createAcpConnection(root, { update() {}, tool: async () => ({ content: [] }) });
-    t.after(() => connection.close());
+    const connection = await openConnection(t);
     const pending = connection.request("hang", {});
     const failed = connection.request(method, {});
     await Promise.all([assert.rejects(pending, /ACP/), assert.rejects(failed, /ACP/)]);
@@ -2927,7 +2864,7 @@ test("process exit and malformed output reject all pending requests and clean up
 
 test("a live child process error does not acknowledge transport shutdown", async (t) => {
   fixture(t);
-  const connection = await createAcpConnection(root, { update() {}, tool: async () => ({ content: [] }) });
+  const connection = await createAcpConnection(root, noopCallbacks);
   let child;
   const kill = t.mock.method(ChildProcess.prototype, "kill", function () {
     child = this;
@@ -2952,10 +2889,9 @@ test("a live child process error does not acknowledge transport shutdown", async
 
 test("startup failure and absent executable reject without exposing stderr", async (t) => {
   fixture(t, "exit");
-  const callbacks = { update() {}, tool: async () => ({ content: [] }) };
-  await assert.rejects(createAcpConnection(root, callbacks), /ACP/);
+  await assert.rejects(createAcpConnection(root, noopCallbacks), /ACP/);
   process.env.AGY_ACP_BIN = join(root, "missing-executable");
-  await assert.rejects(createAcpConnection(root, callbacks), /Unable to start agy ACP/);
+  await assert.rejects(createAcpConnection(root, noopCallbacks), /Unable to start agy ACP/);
 });
 
 test("provider environment overrides reach the child and cancellation interrupts startup", { timeout: 3000 }, async (t) => {
@@ -3000,8 +2936,7 @@ test("bridge.reset aborts createAcpConnection startup and cleans up child and MC
 
 test("prompt timeout is an idle watchdog that refreshes on matching session activity", async (t) => {
   fixture(t);
-  const connection = await createAcpConnection(root, { update() {}, tool: async () => ({ content: [] }) });
-  t.after(() => connection.close());
+  const connection = await openConnection(t);
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const rejected = assert.rejects(connection.request("session/prompt", { sessionId: "idle", wait: true }, { timeoutMs: 100 }),
     { name: "AbortError", message: "ACP request timed out: session/prompt" });
@@ -3021,27 +2956,22 @@ test("prompt timeout is an idle watchdog that refreshes on matching session acti
 
 test("tool execution suspends the watchdog and continuation updates its resumed interval", async (t) => {
   fixture(t);
-  let release, started;
-  const toolStarted = new Promise((resolve) => { started = resolve; });
-  const connection = await createAcpConnection(root, {
-    update() {}, tool: async () => { started(); return new Promise((resolve) => { release = resolve; }); },
+  const toolStarted = deferred(), toolRelease = deferred();
+  const connection = await openConnection(t, {
+    update() {}, tool: async () => { toolStarted.resolve(); return toolRelease.promise; },
   }, tools);
-  t.after(() => connection.close());
-  const client = new Client({ name: "fixture", version: "1" });
-  t.after(() => client.close());
-  const headers = Object.fromEntries(connection.mcpServer.headers.map(({ name, value }) => [name, value]));
-  await client.connect(new StreamableHTTPClientTransport(new URL(connection.mcpServer.url), { requestInit: { headers } }));
+  const { client } = await connectMcpClient(t, connection);
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const rejected = assert.rejects(connection.request("session/prompt", { sessionId: "parked", wait: true }, { timeoutMs: 100 }), /timed out: session\/prompt/);
   await connection.request("echo", {});
   const toolResult = client.callTool({ name: "echo", arguments: { value: "hello" } }, undefined, { timeout: 2_000_000 });
-  await toolStarted;
+  await toolStarted.promise;
   t.mock.timers.tick(600_001);
   assert.deepEqual(await connection.request("echo", { alive: true }), { alive: true });
   connection.setPromptWatchdog("parked", { timeoutMs: 50 });
   t.mock.timers.tick(600_001);
   assert.deepEqual(await connection.request("echo", {}), {});
-  release({ content: [] });
+  toolRelease.resolve({ content: [] });
   await toolResult;
   t.mock.timers.tick(40);
   assert.deepEqual(await connection.request("echo", {}), {});
@@ -3055,8 +2985,7 @@ test("tool execution suspends the watchdog and continuation updates its resumed 
 test("cancel sends a notification and preserves the original prompt terminal response", async (t) => {
   fixture(t);
   const updates = [];
-  const connection = await createAcpConnection(root, { update: event => updates.push(event), tool: async () => ({ content: [] }) });
-  t.after(() => connection.close());
+  const connection = await openConnection(t, { update: event => updates.push(event), tool: async () => ({ content: [] }) });
   const prompt = connection.request("session/prompt", { sessionId: "cancel", wait: true });
   await waitForTransport(() => updates.some(event => event.waiting));
   connection.cancel("cancel");
@@ -3069,14 +2998,10 @@ test("cancel sends a notification and preserves the original prompt terminal res
 test("cancel deadline survives a parked MCP request and late prompt activity", async (t) => {
   fixture(t, "cancel-silent");
   const began = deferred(), result = deferred();
-  const connection = await createAcpConnection(root, {
+  const connection = await openConnection(t, {
     update() {}, tool: async () => { began.resolve(); return result.promise; },
   }, [tool]);
-  t.after(() => connection.close());
-  const client = new Client({ name: "fixture", version: "1" });
-  t.after(() => client.close());
-  const headers = Object.fromEntries(connection.mcpServer.headers.map(({ name, value }) => [name, value]));
-  await client.connect(new StreamableHTTPClientTransport(new URL(connection.mcpServer.url), { requestInit: { headers } }));
+  const { client } = await connectMcpClient(t, connection);
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const rejected = assert.rejects(connection.request("session/prompt", { sessionId: "parked", wait: true }, { timeoutMs: 0 }),
     { name: "AbortError", message: "ACP cancellation timed out" });
@@ -3098,8 +3023,7 @@ test("cancel deadline survives a parked MCP request and late prompt activity", a
 
 test("zero disables the prompt watchdog but leaves ordinary RPC deadlines independent", async (t) => {
   fixture(t);
-  const connection = await createAcpConnection(root, { update() {}, tool: async () => ({ content: [] }) });
-  t.after(() => connection.close());
+  const connection = await openConnection(t);
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const prompt = assert.rejects(connection.request("session/prompt", { sessionId: "disabled", wait: true }, { timeoutMs: 0 }), /timed out: hang/);
   await connection.request("echo", {});
@@ -3117,8 +3041,7 @@ test("zero disables the prompt watchdog but leaves ordinary RPC deadlines indepe
 
 test("abort closes a pending prompt and a pre-aborted request is never sent", async (t) => {
   fixture(t);
-  const connection = await createAcpConnection(root, { update() {}, tool: async () => ({ content: [] }) });
-  t.after(() => connection.close());
+  const connection = await openConnection(t);
   await assert.rejects(connection.request("echo", {}, { signal: AbortSignal.abort() }), /aborted/);
   assert.deepEqual(await connection.request("echo", {}), {});
   const controller = new AbortController();
@@ -3131,12 +3054,11 @@ test("abort closes a pending prompt and a pre-aborted request is never sent", as
 
 test("startup has a bounded initialization deadline", async (t) => {
   fixture(t, "silent");
-  let started;
-  const ready = new Promise((resolve) => { started = resolve; });
+  const ready = deferred();
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const pending = createAcpConnection(root, { update: started, tool: async () => ({ content: [] }) });
+  const pending = createAcpConnection(root, { update: () => ready.resolve(), tool: async () => ({ content: [] }) });
   const rejected = assert.rejects(pending, /timed out: initialize/);
-  await ready;
+  await ready.promise;
   t.mock.timers.tick(30_000);
   await rejected;
   t.mock.timers.reset();
@@ -3211,10 +3133,7 @@ test("refresh supports legacy availableModels and leaves cache untouched on auth
 
 test("native runtime refresh discovers real IDs and registers only antigravity", async (t) => {
   fixture(t, undefined, { configOptions: [{ id: "model", type: "select", options: [{ value: "gemini-4-neon", name: "Different display label" }, { value: "gemini-unknown", name: "Unknown" }] }] });
-  const { ModelRuntime } = await jiti.import(join(PI_PACKAGE, "dist/core/model-runtime.js"));
-  const { InMemoryCredentialStore } = await jiti.import(join(PI_PACKAGE, "node_modules/@earendil-works/pi-ai/dist/auth/credential-store.js"));
-  const { InMemoryModelsStore } = await jiti.import(join(PI_PACKAGE, "node_modules/@earendil-works/pi-ai/dist/models-store.js"));
-  const runtime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(), modelsPath: null, refreshOnCreate: false });
+  const runtime = await createTestModelRuntime();
   const handlers = new Map();
   registerAntigravity({ registerProvider: (id, config) => runtime.registerProvider(id, config), on: (event, handler) => handlers.set(event, handler) });
   handlers.get("session_start")({ reason: "reload" }, { cwd: process.cwd(), modelRegistry: runtime, sessionManager: { getSessionId: () => "catalog-reload-test" }, ui: { notify() {} } });
@@ -3239,16 +3158,14 @@ test("native runtime refresh discovers real IDs and registers only antigravity",
   assert.deepEqual(provider().models.map(model => model.id), ["gemini-4-neon"]);
 });
 
-
 test("native refresh failures warn using structured authentication codes without upstream secrets", async (t) => {
   for (const [code, expectedCode] of [[-32000, -32000], [-32603, -32603], ["-32000", "-32000"],
     ["secret-upstream", undefined], [{ detail: "secret-upstream" }, undefined]]) {
     fixture(t, undefined, { error: true, errorCode: code });
-    const handlers = new Map(), notices = [];
-    let config;
-    registerAntigravity({ registerProvider(id, value) { if (id === "antigravity") config = { ...config, ...value }; }, on(event, handler) { handlers.set(event, handler); } });
-    handlers.get("session_start")({}, { cwd: process.cwd(), modelRegistry: { getRegisteredProviderConfig: () => config }, sessionManager: { getSessionId: () => "catalog-error-test" }, ui: { notify: (...args) => notices.push(args) } });
-    t.after(() => handlers.get("session_shutdown")());
+    const notices = [];
+    const { provider: config } = registerAntigravitySession(t, registerAntigravity, {
+      id: "catalog-error-test", cwd: process.cwd(), notices,
+    });
     const message = code === -32000 ? "Antigravity is not signed in. Run agy to sign in."
       : expectedCode === undefined ? "ACP request failed" : `ACP request failed (${expectedCode})`;
     await assert.rejects(config.refreshModels(context({ allowNetwork: true })), { code: expectedCode, message });
@@ -3264,14 +3181,14 @@ test("a turn that spoke through message_user and failed does not answer the next
   const connection = first.connection;
   const telling = connection.handlers.tool("message_user", { text: "Working on it." });
   const said = await first.stream.result();
-  const told = { role: "toolResult", toolCallId: said.content[0].id, toolName: "message_user", content: [{ type: "text", text: "Message sent." }], details: { toUser: { text: "Working on it." } }, isError: false, timestamp: 0 };
+  const told = toolResult(said, "Message sent.", { toolName: "message_user", details: { toUser: { text: "Working on it." } } });
   const next = h.stream([...history, said, told], h.settings);
   await telling;
   const pending = connection.handlers.tool("echo", { value: "slow" }).catch(error => error);
   const slow = await next.result();
   connection.prompts[0].reject(new Error("ACP output closed"));
   await pending;
-  const aborted = { role: "toolResult", toolCallId: slow.content[0].id, toolName: "echo", content: [{ type: "text", text: "Tool echo was aborted" }], isError: true, timestamp: 0 };
+  const aborted = toolResult(slow, "Tool echo was aborted", { isError: true });
   const failed = await h.stream([...history, said, told, slow, aborted], h.settings).result();
   assert.equal(failed.stopReason, "error");
   const asked = await started(h, [...history, said, told, slow, aborted, failed, user("and now?")], 2, h.settings);

@@ -1,9 +1,9 @@
 const assert = require("node:assert/strict");
 const { test, before } = require("node:test");
 const { execFileSync } = require("node:child_process");
-const { chmodSync, mkdirSync, mkdtempSync, realpathSync, utimesSync, writeFileSync, existsSync } = require("node:fs");
+const { chmodSync, mkdirSync, mkdtempSync, utimesSync, writeFileSync, existsSync } = require("node:fs");
 const { tmpdir } = require("node:os");
-const { dirname, join } = require("node:path");
+const { join } = require("node:path");
 // Keep the once-per-process orphan cleanup away from the real state directory.
 globalThis[Symbol.for("pi-custom:claude-orphans-removed")] = true;
 
@@ -33,7 +33,6 @@ test("one Pi instance claims each package update and a crashed claim expires", (
 
 test("only git package clones with local work are reported", async () => {
   const root = mkdtempSync(join(tmpdir(), "pi-custom-git-"));
-  const { mkdirSync } = require("node:fs");
   for (const repo of ["dirty", "clean", "plain"]) mkdirSync(join(root, "host", "owner", repo), { recursive: true });
   writeFileSync(join(root, "README"), "not a host directory");
   for (const repo of ["dirty", "clean"]) execFileSync("git", ["init", "-q", join(root, "host", "owner", repo)]);
