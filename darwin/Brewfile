@@ -3,6 +3,7 @@ tap "deb-sig/tap"
 tap "diygod/tap"
 tap "laishulu/homebrew"
 tap "tshu-w/malt", trusted: true
+tap "xberg-io/tap"
 # Open-source, cross-platform JavaScript runtime environment
 brew "node"
 # Secure and free password manager for all of your devices
@@ -103,6 +104,8 @@ brew "ty"
 brew "typst"
 # File synchronization tool
 brew "unison"
+# Collection of Linux utilities
+brew "util-linux"
 # Extremely fast Python package installer and resolver, written in Rust
 brew "uv"
 # Your CLI home video recorder
@@ -114,11 +117,13 @@ brew "wget"
 # Shell extension to navigate your filesystem faster
 brew "zoxide"
 # GNU Emacs text editor
-brew "d12frosted/emacs-plus/emacs-plus@31", args: ["with-xwidgets"]
+brew "d12frosted/emacs-plus/emacs-plus@31", args: ["with-xwidgets"], trusted: true
 # Rule-based double-entry bookkeeping importer (from Alipay/WeChat/Huobi to Beancount).
 brew "deb-sig/tap/double-entry-generator", trusted: true
 # macOS Input Source Manager
 brew "laishulu/homebrew/macism", trusted: true
+# High-performance document intelligence CLI
+brew "xberg-io/tap/xberg", trusted: true
 # Menu bar tool to limit maximum charging percentage
 cask "aldente"
 # Terminal interface for Antigravity agents

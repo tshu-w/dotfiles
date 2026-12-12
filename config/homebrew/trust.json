@@ -8,7 +8,9 @@
     "diygod/tap/pinky"
   ],
   "trustedformulae": [
+    "d12frosted/emacs-plus/emacs-plus@31",
     "deb-sig/tap/double-entry-generator",
-    "laishulu/homebrew/macism"
+    "laishulu/homebrew/macism",
+    "xberg-io/tap/xberg"
   ]
 }
