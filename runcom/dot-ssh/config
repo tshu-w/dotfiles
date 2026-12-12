@@ -1,3 +1,4 @@
+Include "/Users/wangtianshu/Library/Application Support/Codex/cloud-ssh-profiles/aliases/*.conf"
 Include ~/.orbstack/ssh/config
 
 HOST local
