@@ -114,7 +114,8 @@ function livePromptOracle(messages, boundary) {
     coalescing: Number(textOnly && users.length > 1), separatorBytes: Math.max(0, users.length - 1) * 2 };
 }
 
-const SYSTEM_ROUTING = "Use only the Pi tools exposed through MCP. Short tool names in the following instructions refer to their mcp_pi_<name> counterparts.";
+const systemRouting = (serverName = "pi") => `Use only the Pi tools exposed through MCP. Short tool names in the following instructions refer to their mcp_${serverName}_<name> counterparts.`;
+const SYSTEM_ROUTING = systemRouting();
 
 function validSystemSources(messages) {
   const text = value => typeof value === "string" && value.isWellFormed();
@@ -133,7 +134,7 @@ function defaultSystemSection(name, text) {
 
 // Verify the original snapshot before projecting approved default omissions and
 // tool references, then check the exact append and its native placement.
-function compareSystem(system, sourcePrompt, toolNames, append, body) {
+function compareSystem(system, sourcePrompt, toolNames, append, body, serverName = "pi") {
   const fail = kind => ({ differences: [kind], toolReferenceMappings: 0, verified: 0 });
   const content = system ? typeof system.content === "string" ? system.content
     : system.content.filter(block => block.type === "text").map(block => block.text).join("\n") : "";
@@ -141,10 +142,10 @@ function compareSystem(system, sourcePrompt, toolNames, append, body) {
     .map(([name, text]) => ({ name, text, rename: ["tools", "rules", "skills"].includes(name) }))].filter(part => part.text.length > 0);
   if (sourceParts.map(part => part.text).join("\n\n") !== sourcePrompt) return fail("system_source_shape");
   const parts = sourceParts.filter(part => !defaultSystemSection(part.name, part.text));
-  const routing = toolNames.length ? SYSTEM_ROUTING : "No Pi tools are available for this request.";
+  const routing = toolNames.length ? systemRouting(serverName) : "No Pi tools are available for this request.";
   const prefix = routing + (parts.length ? "\n\n" : "");
   if (typeof append !== "string" || !append.startsWith(prefix)) return fail("system_routing");
-  const target = append.slice(prefix.length), names = [...toolNames].sort((a, b) => b.length - a.length);
+  const target = append.slice(prefix.length), names = [...toolNames].sort((a, b) => b.length - a.length), toolPrefix = `mcp_${serverName}_`;
   let position = 0, mappings = 0;
   const reference = (text, index, name) => {
     const before = text.slice(0, index), after = text.slice(index + name.length), boundary = !/[\w./-]$/.test(before);
@@ -157,8 +158,8 @@ function compareSystem(system, sourcePrompt, toolNames, append, body) {
   for (const [partIndex, part] of parts.entries()) {
     if (partIndex) { if (target.slice(position, position + 2) !== "\n\n") return fail("system_prompt"); position += 2; }
     for (let index = 0; index < part.text.length; index++) {
-      if (part.rename && names.some(name => part.text.startsWith(name, index) && target.startsWith("mcp_pi_" + name, position) && reference(part.text, index, name))) {
-        position += 7; mappings++;
+      if (part.rename && names.some(name => part.text.startsWith(name, index) && target.startsWith(toolPrefix + name, position) && reference(part.text, index, name))) {
+        position += toolPrefix.length; mappings++;
       }
       if (part.text[index] !== target[position++]) return fail("system_prompt");
     }
@@ -1483,7 +1484,9 @@ function readNativeFraming(database) {
   } finally { db.close(); }
 }
 
-function decodeRequest(body, framing) {
+function decodeRequest(body, framing, serverName = "pi") {
+  const toolPrefix = `mcp_${serverName}_`;
+  const stripTool = name => name.startsWith(toolPrefix) ? name.slice(toolPrefix.length) : name;
   if (!Array.isArray(body.contents)) throw new Error("request_shape");
   let userIndex = 0;
   const notices = new Set(framing?.notices ?? []);
@@ -1511,7 +1514,7 @@ function decodeRequest(body, framing) {
           if (!text.startsWith(prefix)) throw new Error("result_error_shape");
           text = text.slice(prefix.length);
         }
-        return { role: "toolResult", id: result.id, name: result.name.replace(/^mcp_pi_/, ""), isError, parts: [{ kind: "text", text }] };
+        return { role: "toolResult", id: result.id, name: stripTool(result.name), isError, parts: [{ kind: "text", text }] };
       });
     }
     return [{ role: message.role === "model" ? "assistant" : "user", parts: message.parts.map(part => {
@@ -1522,7 +1525,7 @@ function decodeRequest(body, framing) {
           || (match[3] !== "" && !(userEvidence.liveDetails && match[3] === SETTINGS_NOTICE))) throw new Error("user_frame_unverified");
         return { kind: "text", text: match[1] };
       }
-      if (part.functionCall) return { kind: "call", id: part.functionCall.id, name: part.functionCall.name.replace(/^mcp_pi_/, ""), args: part.functionCall.args };
+      if (part.functionCall) return { kind: "call", id: part.functionCall.id, name: stripTool(part.functionCall.name), args: part.functionCall.args };
       if (part.inlineData) return { kind: "image", mimeType: part.inlineData.mimeType, data: part.inlineData.data };
       throw new Error("request_part_shape");
     }) }];
@@ -1635,7 +1638,7 @@ async function nativeCase(runtime, input, synthetic = false, runRoot, protectedR
   const home = join(root, "home"), gemini = join(home, ".gemini"), cwd = join(root, "cwd");
   for (const path of [home, gemini, cwd]) mkdirSync(path, { recursive: true, mode: 0o700 });
   const connections = [], sessionIds = new Set(), requests = [], livePrompts = [];
-  let proxy, backend, bridge, callbackCount = 0, imported = false, nativeAttempted = false, profileRoot, databasePath, createdSessionId, firstError, cleaning = false, requestAppend;
+  let proxy, backend, bridge, callbackCount = 0, imported = false, nativeAttempted = false, profileRoot, databasePath, createdSessionId, firstError, cleaning = false, requestAppend, requestServerName = "pi";
   let neighbor, neighborBefore, backendModelRequests = 0;
   const sharedProfileVerification = { expected: Number(synthetic), zeroPromptRoundtrip: 0, neighborDatabaseAndSummaryUnchanged: 0, importedSummaryPresent: 0, verified: 0 };
   let systemBytes = 0, hasSystem = 0, systemVerified = 0, systemToolReferenceMappings = 0, recordedToolDeclarations = 0;
@@ -1744,7 +1747,7 @@ async function nativeCase(runtime, input, synthetic = false, runRoot, protectedR
         try { await connection.close(); } finally { await lifecycle.observe(phase + "transport_close_after"); }
         if (profile?.historyTarget && profileBytes.empty === undefined) measure("empty", data);
       }, request: async (method, params, settings) => {
-        if (!profile?.historyTarget && ["session/new", "session/resume"].includes(method)) requestAppend = params?._meta?.antigravity?.systemPrompt?.append;
+        if (!profile?.historyTarget && ["session/new", "session/resume"].includes(method)) { requestAppend = params?._meta?.antigravity?.systemPrompt?.append; requestServerName = params?.mcpServers?.[0]?.name ?? "pi"; }
         if (!profile?.historyTarget && method === "session/prompt") livePrompts.push(structuredClone(params.prompt));
         const observed = ["session/new", "session/resume", "session/close"].includes(method);
         if (observed) await lifecycle.observe(phase + method + "_before");
@@ -1814,12 +1817,12 @@ async function nativeCase(runtime, input, synthetic = false, runRoot, protectedR
       if (livePrompts.length !== 1 || !isDeepStrictEqual(live.blocks, livePrompts[0])) differences.add("live_prompt_blocks");
       if (nativeLiveStepCount !== 1) differences.add("native_live_step_count");
       try {
-        const comparison = compareSystem(system, systemPrompt, toolNames, requestAppend, requests[0]);
+        const comparison = compareSystem(system, systemPrompt, toolNames, requestAppend, requests[0], requestServerName);
         for (const kind of comparison.differences) differences.add(kind);
         systemVerified = comparison.verified; systemToolReferenceMappings = comparison.toolReferenceMappings;
       } catch { differences.add("system_comparison_unverified"); }
       try {
-        const actual = decodeRequest(requests[0], framing);
+        const actual = decodeRequest(requests[0], framing, requestServerName);
         const comparison = compareHistory(expected, actual);
         if (diagnosticsEnabled && comparison.differences.length) comparisonDiagnostics = diagnoseComparison(expected, actual);
         for (const kind of comparison.differences) differences.add(kind);

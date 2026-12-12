@@ -121,7 +121,7 @@ function total(row: NativeGenerationUsage): number {
   return v;
 }
 
-export function createNativeUsageReader(profile: string, sessionId: string) {
+export function createNativeUsageReader(profile: string, sessionId: string, serverName = "pi") {
   let identity: { dev: number; ino: number } | undefined, baseline: { generation: number; step: number } | undefined, missingGeneration: number | undefined;
   const consumedCalls = new Set<string>(), verifiedContexts = new Map<number, string>(), observedGenerations = new Set<number>();
   const file = join(profile, "conversations", `${sessionId}.db`);
@@ -224,8 +224,8 @@ export function createNativeUsageReader(profile: string, sessionId: string) {
         if (typeof name !== "string" || !name || !args || typeof args !== "object" || Array.isArray(args) || (!declaresToolSummary && Object.hasOwn(args, "toolSummary"))) notVerified("invalid Pi tool call");
         const expected = canonical(args), { generations, steps } = fresh(db, true);
         const matches = (item: ReturnType<typeof parseCall>) => {
-          const wrapped = item.name === "call_mcp_tool" && item.args.ServerName === "pi";
-          if (wrapped ? item.args.ToolName !== name : item.name !== `mcp_pi_${name}`) return false;
+          const wrapped = item.name === "call_mcp_tool" && item.args.ServerName === serverName;
+          if (wrapped ? item.args.ToolName !== name : item.name !== `mcp_${serverName}_${name}`) return false;
           const values = { ...(wrapped ? item.args.Arguments as Record<string, unknown> : item.args) };
           if (!declaresToolSummary) delete values.toolSummary;
           return canonical(values) === expected;

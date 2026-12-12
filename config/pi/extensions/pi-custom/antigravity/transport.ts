@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -13,6 +13,9 @@ import { bindAbort } from "../system-prompt.js";
 export const AGENT_DEFINITION = readFileSync(new URL("./agent.md", import.meta.url), "utf8");
 export const isAuthenticationRequired = (e: unknown) => typeof e === "object" && e !== null && "code" in e && e.code === -32000;
 export interface AcpTool { name: string; description: string; parameters: any; }
+const canonical = (v: unknown): unknown => Array.isArray(v) ? v.map(canonical) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canonical((v as Record<string, unknown>)[k])])) : v;
+export const mcpServerName = (tools: readonly AcpTool[]): string =>
+  tools.length ? `pi_${createHash("sha256").update(JSON.stringify([...tools].sort((a, b) => a.name.localeCompare(b.name)).map((t) => [t.name, t.description, canonical(t.parameters)]))).digest("hex").slice(0, 16)}` : "pi";
 export interface AcpCallbacks { update(params: any): void; tool(name: string, args: any): Promise<{ content: any[]; isError?: boolean }>; }
 export interface AcpRequestOptions { timeoutMs?: number; signal?: AbortSignal; }
 
@@ -27,6 +30,7 @@ export async function createAcpConnection(cwd: string, callbacks: AcpCallbacks, 
   catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; if (readFileSync(agentPath, "utf8") !== AGENT_DEFINITION) throw new Error(`Existing Antigravity agent conflicts with the Pi bridge: ${agentPath}`); }
 
   const token = `Bearer ${randomBytes(32).toString("hex")}`, tokenBuf = Buffer.from(token);
+  const serverName = mcpServerName(tools), toolPrefix = `mcp_${serverName}_`;
   const byName = new Map(tools.map((t) => [t.name, t])), toolList = tools.map((t) => ({ name: t.name, description: t.description, inputSchema: t.parameters }));
   const active = new Set<Server>(), pending = new Map<number, PendingRequest>();
   let host = "", closed = false, nextId = 0, killTimer: ReturnType<typeof setTimeout> | undefined;
@@ -42,7 +46,7 @@ export async function createAcpConnection(cwd: string, callbacks: AcpCallbacks, 
     const auth = Buffer.from(req.headers.authorization ?? "");
     if (auth.length !== tokenBuf.length || !timingSafeEqual(auth, tokenBuf)) return void res.writeHead(401).end();
     if (req.url !== "/mcp") return void res.writeHead(404).end();
-    const server = new Server({ name: "pi", version: "1.0.0" }, { capabilities: { tools: {} } });
+    const server = new Server({ name: serverName, version: "1.0.0" }, { capabilities: { tools: {} } });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true, enableDnsRebindingProtection: true, allowedHosts: [host], allowedOrigins: [`http://${host}`] });
     active.add(server);
     server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: toolList }));
@@ -65,7 +69,7 @@ export async function createAcpConnection(cwd: string, callbacks: AcpCallbacks, 
   const address = http.address();
   if (!address || typeof address === "string") { closeHttp(); throw new Error("ACP MCP listener failed"); }
   host = `127.0.0.1:${address.port}`;
-  const mcpServer = { type: "http" as const, name: "pi", url: `http://${host}/mcp`, headers: [{ name: "Authorization", value: token }] };
+  const mcpServer = { type: "http" as const, name: serverName, url: `http://${host}/mcp`, headers: [{ name: "Authorization", value: token }] };
 
   const child = (() => {
     try {
@@ -114,7 +118,7 @@ export async function createAcpConnection(cwd: string, callbacks: AcpCallbacks, 
           if (m.method === "session/request_permission") {
             const p = m.params, name = p?.toolCall?.name, raw = p?.toolCall?.rawInput;
             const activePrompt = typeof p?.sessionId === "string" && [...pending.values()].some((e) => e.method === "session/prompt" && e.sessionId === p.sessionId);
-            const owned = (typeof name === "string" && name.startsWith("mcp_pi_") && byName.has(name.slice(7))) || (name === "call_mcp_tool" && raw?.ServerName === "pi" && typeof raw.ToolName === "string" && byName.has(raw.ToolName));
+            const owned = (typeof name === "string" && name.startsWith(toolPrefix) && byName.has(name.slice(toolPrefix.length))) || (name === "call_mcp_tool" && raw?.ServerName === serverName && typeof raw.ToolName === "string" && byName.has(raw.ToolName));
             const allow = activePrompt && owned && p.options?.find((o: any) => o.kind === "allow_once" && typeof o.optionId === "string");
             send({ jsonrpc: "2.0", id: m.id, result: { outcome: allow ? { outcome: "selected", optionId: allow.optionId } : { outcome: "cancelled" } } });
           } else send({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "Client operation denied" } });

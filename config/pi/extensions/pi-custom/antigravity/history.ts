@@ -133,7 +133,7 @@ function emptyTarget(db: DatabaseSync, sessionId: string): string | undefined {
   return id.trajectory_id;
 }
 
-export function writeHistory(targetDatabasePath: string, sessionId: string, prepared: PreparedHistory, imageDirectory: string | undefined, expectedIdentity: { dev: number; ino: number }): boolean {
+export function writeHistory(targetDatabasePath: string, sessionId: string, prepared: PreparedHistory, imageDirectory: string | undefined, expectedIdentity: { dev: number; ino: number }, serverName = "pi"): boolean {
   let db: DatabaseSync | undefined, committed = false, failed = false;
   const createdImages: string[] = [];
   const matchesTarget = () => {
@@ -160,7 +160,7 @@ export function writeHistory(targetDatabasePath: string, sessionId: string, prep
       const type = step.role === "user" || step.role === "image" ? 14 : step.role === "result" ? 132 : 15;
       const stamp = () => [field(1, Math.floor(Date.now() / 1000))];
       const calls = step.role === "call" ? step.calls : step.role === "result" ? [step.call] : [];
-      const callFields = calls.map((c) => [field(1, c.id), field(2, `mcp_pi_${c.name}`), field(3, JSON.stringify(c.arguments))]);
+      const callFields = calls.map((c) => [field(1, c.id), field(2, `mcp_${serverName}_${c.name}`), field(3, JSON.stringify(c.arguments))]);
       const metadata = Buffer.concat([msg(1, stamp()), field(3, type === 14 ? 4 : 2), field(12, runId), msg(20, [field(1, trajectoryId), field(2, idx), field(4, sessionId)]), field(35, randomBytes(16).toString("hex")), ...(step.role === "result" ? [msg(4, callFields[0]!), msg(6, stamp()), msg(7, stamp()), msg(8, stamp())] : [])]);
       const error = step.role === "result" && step.isError ? Buffer.concat([field(2, step.text), field(3, step.text)]) : undefined, status = error ? 7 : 3;
       let body: Buffer;
@@ -176,7 +176,7 @@ export function writeHistory(targetDatabasePath: string, sessionId: string, prep
       } else if (step.role === "assistant") body = msg(20, [field(1, step.text), field(8, step.text), field(12, 2)]);
       else if (step.role === "call") body = msg(20, [...(step.text === undefined ? [] : [field(1, step.text)]), ...callFields.map((f) => msg(7, f)), ...(step.text === undefined ? [] : [field(8, step.text)]), field(12, 2)]);
       else body = Buffer.concat([
-        msg(133, [msg(2, [msg(1, [field(1, "mcp"), field(2, `pi/${step.call.name}`)]), field(2, 1), field(5, "mcp"), field(6, `pi/${step.call.name}`)])]),
+        msg(133, [msg(2, [msg(1, [field(1, "mcp"), field(2, `${serverName}/${step.call.name}`)]), field(2, 1), field(5, "mcp"), field(6, `${serverName}/${step.call.name}`)])]),
         msg(140, [...Object.entries(step.call.arguments).map(([k, v]) => msg(1, [field(1, k), field(2, v === null ? "" : typeof v === "string" ? v : JSON.stringify(v))])), msg(2, step.isError ? [] : [field(1, step.text)])]),
       ]);
       insert.run(idx, type, status, metadata, error ?? null, Buffer.concat([field(1, type), field(4, status), field(5, metadata), ...(error ? [field(31, error)] : []), body]));

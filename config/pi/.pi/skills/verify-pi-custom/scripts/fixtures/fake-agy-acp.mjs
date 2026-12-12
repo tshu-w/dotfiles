@@ -215,7 +215,7 @@ rl.on("line", async (line) => {
       if (trace.mcpTools.length > 0) {
         const ownedPerm = await requestClient("session/request_permission", {
           sessionId: sid,
-          toolCall: { name: `mcp_pi_${trace.mcpTools[0]}`, rawInput: {} },
+          toolCall: { name: `mcp_${activeMcp?.name ?? "pi"}_${trace.mcpTools[0]}`, rawInput: {} },
           options: [{ optionId: "allow-2", kind: "allow_once" }],
         });
         trace.permissionOwnedOutcome = ownedPerm?.outcome?.outcome ?? null;

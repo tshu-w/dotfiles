@@ -7,7 +7,7 @@ import {
   isContextOverflow, isRetryableAssistantError,
   type AssistantMessage, type AssistantMessageEventStream, type Model, type SimpleStreamOptions, type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { AGENT_DEFINITION, createAcpConnection } from "./transport.js";
+import { AGENT_DEFINITION, createAcpConnection, mcpServerName } from "./transport.js";
 import { HISTORY_IMPORT_POLICY, MAX_PROMPT_TEXT_BYTES, PROMPT_TOO_LONG, boundedToolResultText, prepareHistory, splitPromptText, writeHistory, type ImportLosses } from "./history.js";
 import { createNativeUsageReader, type NativeContextIntegrity, type NativeUsageSnapshot } from "./usage.js";
 import { bindAbort, digest, finishStream, outputFor, projectSystemPrompt } from "../system-prompt.js";
@@ -16,7 +16,7 @@ export const PROVIDER_ID = "antigravity";
 const NOT_VERIFIED = "Antigravity turn not verified";
 const MCP_LIMIT_EXCEEDED = "Antigravity tool call exceeded the 3-minute MCP limit";
 const FAILED_AFTER_TOOL = "Antigravity failed after tool delivery; not retried (see native-errors.log)";
-const routing = (hasTools: boolean) => hasTools ? "Use only the Pi tools exposed through MCP. Short tool names in the following instructions refer to their mcp_pi_<name> counterparts." : "No Pi tools are available for this request.";
+const routing = (hasTools: boolean, serverName = "pi") => hasTools ? `Use only the Pi tools exposed through MCP. Short tool names in the following instructions refer to their mcp_${serverName}_<name> counterparts.` : "No Pi tools are available for this request.";
 const validSessionId = (id: unknown): id is string => typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
 
 function countText(text: string): [number, number] {
@@ -30,27 +30,27 @@ function countText(text: string): [number, number] {
   return [ascii, nonAscii];
 }
 const textTokens = (text: string) => { const [a, n] = countText(text); return Math.ceil(a / 3.5) + n; };
-function blockTokens(content: string | any[]): number {
+function blockTokens(content: string | any[], serverName = "pi"): number {
   if (typeof content === "string") return textTokens(content);
   let ascii = 0, nonAscii = 0;
   for (const b of content) {
-    if (b.type === "text" || b.type === "toolCall") { const [a, n] = countText(b.type === "text" ? b.text : `mcp_pi_${b.name}${JSON.stringify(b.arguments)}`); ascii += a; nonAscii += n; }
+    if (b.type === "text" || b.type === "toolCall") { const [a, n] = countText(b.type === "text" ? b.text : `mcp_${serverName}_${b.name}${JSON.stringify(b.arguments)}`); ascii += a; nonAscii += n; }
     else if (b.type !== "thinking") ascii += 4800;
   }
   return Math.ceil(ascii / 3.5) + nonAscii;
 }
-function estimateAdmission(systemPrompt: string, tools: any[], messages: any[], currentPrompt: any[]): number {
-  let total = textTokens([routing(tools.length > 0), systemPrompt].filter(Boolean).join("\n\n"));
-  if (tools.length) total += textTokens(JSON.stringify(tools.map((t) => ({ name: `mcp_pi_${t.name}`, description: t.description, parameters: t.parameters }))));
+function estimateAdmission(systemPrompt: string, tools: any[], messages: any[], currentPrompt: any[], serverName = "pi"): number {
+  let total = textTokens([routing(tools.length > 0, serverName), systemPrompt].filter(Boolean).join("\n\n"));
+  if (tools.length) total += textTokens(JSON.stringify(tools.map((t) => ({ name: `mcp_${serverName}_${t.name}`, description: t.description, parameters: t.parameters }))));
   const addUser = (c: string | any[]) => {
     const blocks = typeof c === "string" ? [{ type: "text", text: c }] : c;
     if (blocks.every((b: any) => b.type === "text")) for (const chunk of splitPromptText(blocks.map((b: any) => b.text).join(""))) total += textTokens(chunk);
-    else total += blockTokens(blocks);
+    else total += blockTokens(blocks, serverName);
   };
   for (const m of messages) {
     if (m.role === "user") addUser(m.content);
     else if (m.role === "toolResult") total += textTokens((m.isError ? "Encountered error in tool execution: " : "") + boundedToolResultText(m.content.map((b: any) => b.type === "text" ? b.text : "[Pi omitted an image]").join("\n"), m.isError));
-    else total += blockTokens(m.content);
+    else total += blockTokens(m.content, serverName);
   }
   if (currentPrompt.length) addUser(currentPrompt);
   return total;
@@ -70,7 +70,7 @@ const historyKey = (messages: any[]) => digest(messages.map(({ role, content, to
 export function sessionRequest(cwd: string, mcpServer: any, systemPrompt: string, initialized: any, hasTools: boolean) {
   if (initialized?.agentCapabilities?._meta?.antigravity?.systemPrompt?.append !== true) throw new Error("Antigravity ACP requires systemPrompt.append support; upgrade agy (tested with 1.5.6)");
   if (mcpServer && initialized.agentCapabilities.mcpCapabilities?.http !== true) throw new Error("Antigravity ACP does not support HTTP MCP servers");
-  return { cwd, mcpServers: mcpServer ? [mcpServer] : [], _meta: { antigravity: { systemPrompt: { append: [routing(hasTools), systemPrompt].filter(Boolean).join("\n\n") }, enabledTools: [] } } };
+  return { cwd, mcpServers: mcpServer ? [mcpServer] : [], _meta: { antigravity: { systemPrompt: { append: [routing(hasTools, mcpServer?.name), systemPrompt].filter(Boolean).join("\n\n") }, enabledTools: [] } } };
 }
 export function promptContent(messages: any[]): any[] {
   return messages.flatMap((m, i) => {
@@ -249,7 +249,8 @@ export function createAntigravityBridge(options: {
       throw new DOMException("Antigravity tool continuation is no longer current", "AbortError");
     }
     const effective = payload as { systemPrompt: string; tools: any[]; messages: any[] };
-    const systemPrompt = effective.systemPrompt === originalPrompt && system?.sections ? projectSystemPrompt(system, new Map(effective.tools.map((t) => [`mcp_pi_${t.name}`, t.name]))) : effective.systemPrompt;
+    const serverName = mcpServerName(effective.tools);
+    const systemPrompt = effective.systemPrompt === originalPrompt && system?.sections ? projectSystemPrompt(system, new Map(effective.tools.map((t) => [`mcp_${serverName}_${t.name}`, t.name]))) : effective.systemPrompt;
     const messages = effective.messages.filter((m) => m.role !== "assistant" || (m.stopReason !== "error" && m.stopReason !== "aborted"));
     const interrupted = interruptedTool; interruptedTool = undefined;
     if (interrupted && messages.some((m) => m.role === "toolResult" && m.toolCallId === interrupted.id)) throw interrupted.error;
@@ -258,11 +259,11 @@ export function createAntigravityBridge(options: {
     let boundary = messages.length; while (boundary > 0 && messages[boundary - 1].role === "user") boundary--;
     const tail = messages.at(-1); if (tail?.role !== "toolResult" || tail.toolCallId !== rebasedTool) rebasedTool = undefined;
     const continuing = rebasedTool !== undefined, currentPrompt = continuing ? [{ type: "text", text: "Continue from the tool result above." }] : promptContent(messages.slice(boundary));
-    if (estimateAdmission(systemPrompt, effective.tools, messages.slice(0, boundary), currentPrompt) > selected.contextWindow) throw new Error(PROMPT_TOO_LONG);
+    if (estimateAdmission(systemPrompt, effective.tools, messages.slice(0, boundary), currentPrompt, serverName) > selected.contextWindow) throw new Error(PROMPT_TOO_LONG);
 
     const env = { ...process.env, ...settings.env }, requestedRoot = resolve(options.cwd(), env.GEMINI_HOME || join(env.HOME || homedir(), ".gemini"));
     let root: string | undefined; try { root = realpathSync(requestedRoot); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
-    const configParts = [AGENT_DEFINITION, HISTORY_IMPORT_POLICY, routing(effective.tools.length > 0), options.cwd(), systemPrompt, effective.tools, settings.env];
+    const configParts = [AGENT_DEFINITION, HISTORY_IMPORT_POLICY, routing(effective.tools.length > 0, serverName), options.cwd(), systemPrompt, effective.tools, settings.env];
     let config = digest([...configParts, root]); const selectedConfig = digest([selected.id, settings.reasoning]);
     if (stream) throw new Error("Antigravity ACP already has an active stream");
     if (connection && !prompting && (connection.closed || selection !== selectedConfig)) { const s = checkpoint, sh = checkpointShared; reset(); checkpoint = s; checkpointShared = sh; }
@@ -336,7 +337,7 @@ export function createAntigravityBridge(options: {
         const database = join(conversations, `${session.sessionId}.db`); let identity: { dev: number; ino: number };
         try { const s = lstatSync(database); if (realpathSync(database) !== database || !s.isFile()) throw incompatible; identity = { dev: s.dev, ino: s.ino }; }
         catch (e) { if (["ENOENT", "ENOTDIR"].includes((e as NodeJS.ErrnoException).code ?? "")) throw incompatible; throw e; }
-        if (!writeHistory(database, session.sessionId, prepared.steps, join(path, "brain", session.sessionId, ".user_uploaded"), identity)) throw incompatible;
+        if (!writeHistory(database, session.sessionId, prepared.steps, join(path, "brain", session.sessionId, ".user_uploaded"), identity, serverName)) throw incompatible;
         importedSession = session.sessionId; importedLength = boundary; importedLosses = prepared.losses;
       } catch (error) {
         if (created) try { await created.close(); } catch {}
@@ -371,7 +372,7 @@ export function createAntigravityBridge(options: {
         if (!thinkSel.options?.some((o: any) => o.value === settings.reasoning)) throw new Error(`Antigravity does not support thinking level "${settings.reasoning}"`);
         await active.request("session/set_config_option", { sessionId, configId: thinkSel.id, value: settings.reasoning });
       }
-      configuration = config; selection = selectedConfig; usageReader = (options.usageReader ?? createNativeUsageReader)(join(root, "antigravity-cli"), sessionId!);
+      configuration = config; selection = selectedConfig; usageReader = (options.usageReader ?? createNativeUsageReader)(join(root, "antigravity-cli"), sessionId!, active.mcpServer?.name ?? serverName);
     }
     if (epoch !== generation) return;
     target.push({ type: "start", partial: output! });

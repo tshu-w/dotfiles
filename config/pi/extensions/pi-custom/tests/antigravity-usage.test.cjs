@@ -67,7 +67,7 @@ function fixture(options={}){
   const modules={'node:fs':{lstatSync:stat,realpathSync:p=>options.alias&&p===file?'/aliased':p},'node:path':path,'node:sqlite':{DatabaseSync:Database}};
   const module={exports:{}};
   vm.runInNewContext(source+'\nmodule.exports={createNativeUsageReader};',{module,Buffer,Uint8Array,process:{getuid:()=>501},require:name=>{assert.ok(name in modules);return modules[name];}});
-  return {state,make:()=>module.exports.createNativeUsageReader(profile,ID)};
+  return {state,make:()=>module.exports.createNativeUsageReader(profile,ID,options.serverName)};
 }
 function started(options={}){const f=fixture(options),reader=f.make();reader.beginPrompt();return {...f,reader};}
 function seed(f,options={}){f.state.generations=[gen(0,2984,0,71,{omitRead:true,...options})];f.state.steps=tools();}
@@ -306,11 +306,13 @@ test('typed nested parameters compare independent of object key order',()=>{
 });
 test('agy 1.5.27 call_mcp_tool records bind by server, tool name and arguments',()=>{
   const wrapped=(ServerName,ToolName)=>({name:'call_mcp_tool',args:{Arguments:{fixtureVersion:1},ServerName,ToolName}});
-  const f=started();seed(f);f.state.steps=tools(wrapped('pi','fixture'));
-  assert.equal(f.reader.readTool('fixture',{fixtureVersion:1},false).generationIndex,0);
-  for(const [server,tool] of [['other','fixture'],['pi','other']]){
-    const g=started();seed(g);g.state.steps=tools(wrapped(server,tool));
-    assert.throws(()=>g.reader.readTool('fixture',{fixtureVersion:1},false),{message:'Antigravity turn not verified: tool call not found in native trajectory'});
+  for(const srv of ['pi','pi_12345678']){
+    const f=started({serverName:srv});seed(f);f.state.steps=tools(wrapped(srv,'fixture'));
+    assert.equal(f.reader.readTool('fixture',{fixtureVersion:1},false).generationIndex,0);
+    for(const [server,tool] of [[srv==='pi'?'other':'pi','fixture'],[srv,'other']]){
+      const g=started({serverName:srv});seed(g);g.state.steps=tools(wrapped(server,tool));
+      assert.throws(()=>g.reader.readTool('fixture',{fixtureVersion:1},false),{message:'Antigravity turn not verified: tool call not found in native trajectory'});
+    }
   }
 });
 test('declared toolSummary is retained and must match',()=>{

@@ -13,8 +13,8 @@ const { PI_PACKAGE, createPiJiti } = require("./pi-loader.cjs");
 const { createNativeTrajectoryDb, protoBlob, protoField, protoFieldAt: nativeField, readDbRows: importedRows } = require("./antigravity-helpers.cjs");
 const CUSTOM = join(__dirname, "..");
 const jiti = createPiJiti(__filename);
-let createAntigravityBridge, createNativeUsageReader, registerAntigravity, ai, model, estimateMessageTokens, splitPromptText, AGENT_DEFINITION, HISTORY_IMPORT_POLICY;
-const MCP_GUIDANCE = "Use only the Pi tools exposed through MCP. Short tool names in the following instructions refer to their mcp_pi_<name> counterparts.";
+let createAntigravityBridge, createNativeUsageReader, registerAntigravity, ai, model, estimateMessageTokens, splitPromptText, AGENT_DEFINITION, HISTORY_IMPORT_POLICY, mcpServerName;
+const mcpGuidance = (tools = [tool]) => `Use only the Pi tools exposed through MCP. Short tool names in the following instructions refer to their mcp_${mcpServerName(tools)}_<name> counterparts.`;
 const user = (content) => ({ role: "user", content, timestamp: 0 });
 const assistantText = (text, extra = {}) => ({ role: "assistant", content: [{ type: "text", text }], stopReason: "stop", timestamp: 0, ...extra });
 const toolResult = (callIdOrAnswer, text = "done", { toolName = "echo", ...extra } = {}) => {
@@ -40,15 +40,15 @@ const deferred = () => {
   const promise = new Promise((done, fail) => { resolve = done; reject = fail; });
   return { promise, resolve, reject };
 };
-const configFingerprint = (prompt, env, root) => createHash("sha256").update(JSON.stringify([
-  AGENT_DEFINITION, HISTORY_IMPORT_POLICY, MCP_GUIDANCE, CUSTOM, prompt, [tool], env, root,
+const configFingerprint = (prompt, env, root, tools = [tool]) => createHash("sha256").update(JSON.stringify([
+  AGENT_DEFINITION, HISTORY_IMPORT_POLICY, mcpGuidance(tools), CUSTOM, prompt, tools, env, root,
 ])).digest("hex");
 
 before(async () => {
   ({ createAntigravityBridge } = await jiti.import(join(CUSTOM, "antigravity/bridge.ts")));
   ({ createNativeUsageReader } = await jiti.import(join(CUSTOM, "antigravity/usage.ts")));
   ({ registerAntigravity } = await jiti.import(join(CUSTOM, "antigravity.ts")));
-  ({ AGENT_DEFINITION } = await jiti.import(join(CUSTOM, "antigravity/transport.ts")));
+  ({ AGENT_DEFINITION, mcpServerName } = await jiti.import(join(CUSTOM, "antigravity/transport.ts")));
   ({ HISTORY_IMPORT_POLICY, splitPromptText } = await jiti.import(join(CUSTOM, "antigravity/history.ts")));
   ai = await jiti.import("@earendil-works/pi-ai");
   ({ estimateMessageTokens } = await jiti.import(join(PI_PACKAGE, "node_modules/@earendil-works/pi-ai/dist/utils/estimate.js")));
@@ -120,7 +120,7 @@ function harness(t, initialized = { agentCapabilities }, session = {}, options =
       handlers.update(params);
     };
     const connection = {
-      cwd, handlers: { ...handlers, update }, tools, profile, initialized: options.initialized?.(profile) ?? initialized, mcpServer: { name: "pi", type: "http", url: `http://fixture.invalid/mcp/${connections.length}` },
+      cwd, handlers: { ...handlers, update }, tools, profile, initialized: options.initialized?.(profile) ?? initialized, mcpServer: { name: mcpServerName(tools), type: "http", url: `http://fixture.invalid/mcp/${connections.length}` },
       calls: [], prompts: [], watchdogs: [], closed: false,
       cancel(sessionId) {
         this.calls.push({ method: "session/cancel", params: { sessionId } });
@@ -1211,7 +1211,7 @@ test("Pi MCP routing uses exact guidance and a distinct zero-tool message", asyn
     const h = harness(t);
     const { stream, connection } = await started(h, [user("hello")], 0, hasTools ? {} : { toolChoice: "none" });
     const guidance = hasTools
-      ? "Use only the Pi tools exposed through MCP. Short tool names in the following instructions refer to their mcp_pi_<name> counterparts."
+      ? mcpGuidance([tool])
       : "No Pi tools are available for this request.";
     assert.equal(connection.calls[0].params._meta.antigravity.systemPrompt.append, guidance + "\n\nUse Pi tools only.");
     assert.deepEqual(connection.tools, hasTools ? [tool] : []);
@@ -1232,14 +1232,15 @@ test("structured tool references are mapped without changing custom sections, us
     await until(() => h.connections[0]?.prompts.length > 0);
     const connection = h.connections[0];
     const prompt = connection.calls[0].params._meta.antigravity.systemPrompt.append;
+    const pfx = `mcp_${mcpServerName(messages[0].toolsAdded)}_`;
     if (override) {
       assert.match(prompt, /Use echo exactly\./);
-      assert.doesNotMatch(prompt, /mcp_pi_echo/);
+      assert.doesNotMatch(prompt, new RegExp(pfx + "echo"));
     } else {
-      assert.match(prompt, /- mcp_pi_echo: Echo input/);
-      assert.match(prompt, /- mcp_pi_mcp_pi_echo: Another tool/);
-      assert.match(prompt, /Use mcp_pi_echo to repeat text\. Use mcp_pi_echo tool to inspect\. Prefer the mcp_pi_echo tool over mcp_pi_mcp_pi_echo tool\. mcp_pi_echo tool mcp_pi_tool\(input\)/);
-      assert.match(prompt, /Call `mcp_pi_echo`\./);
+      assert.ok(prompt.includes(`- ${pfx}echo: Echo input`));
+      assert.ok(prompt.includes(`- ${pfx}mcp_pi_echo: Another tool`));
+      assert.ok(prompt.includes(`Use ${pfx}echo to repeat text. Use ${pfx}echo tool to inspect. Prefer the ${pfx}echo tool over ${pfx}mcp_pi_echo tool. ${pfx}echo tool ${pfx}tool(input)`));
+      assert.ok(prompt.includes(`Call \`${pfx}echo\`.`));
       assert.match(prompt, /Use echo here\./);
     }
     assert.deepEqual(connection.prompts[0].params.prompt, [{ type: "text", text: input }]);
@@ -1286,7 +1287,7 @@ test("Pi default sections are omitted while custom sections and opaque prompts r
     }
     if (kind === "opaque") assert.equal(append.split("\n\n").slice(1).join("\n\n"), system.content);
     else {
-      assert.match(append, /Use mcp_pi_echo to repeat text\./);
+      assert.ok(append.includes(`Use mcp_${mcpServerName([tool])}_echo to repeat text.`));
       assert.ok(append.includes(sections.custom));
     }
     assert.deepEqual(system, original);
@@ -1337,7 +1338,7 @@ test("filtered system fingerprints reject old checkpoints and remain stable acro
   assert.equal(resumed.calls[0].method, "session/resume");
   assert.equal(resumed.sessionId, rebuilt.sessionId);
   assert.equal(h.databases.length, 1);
-  assert.equal(resumed.calls[0].params._meta.antigravity.systemPrompt.append, `${MCP_GUIDANCE}\n\n${system.sections.custom}`);
+  assert.equal(resumed.calls[0].params._meta.antigravity.systemPrompt.append, `${mcpGuidance([tool])}\n\n${system.sections.custom}`);
   assert.deepEqual(resumed.prompts[0].params.prompt, [{ type: "text", text: "third" }]);
   resumed.chunk("done"); resumed.finish();
   assert.equal((await resumedStream.result()).stopReason, "stop");
@@ -1496,8 +1497,8 @@ test("changed history uses a new session and failed prompts discard the checkpoi
 test("full calibrated windows admit ASCII and Chinese input without subtracting reserve twice", { timeout: 10000 }, async (t) => {
   const { SettingsManager } = await jiti.import(join(PI_PACKAGE, "dist/index.js"));
   const { catalogModel } = await jiti.import(join(CUSTOM, "antigravity/catalog.ts"));
-  const systemTokens = estimateMessageTokens({ role: "system", content: "Use only the Pi tools exposed through MCP. Short tool names in the following instructions refer to their mcp_pi_<name> counterparts.\n\nUse Pi tools only.",
-    toolsAdded: [{ ...tool, name: "mcp_pi_echo" }], timestamp: 0 });
+  const systemTokens = estimateMessageTokens({ role: "system", content: mcpGuidance([tool]) + "\n\nUse Pi tools only.",
+    toolsAdded: [{ ...tool, name: `mcp_${mcpServerName([tool])}_echo` }], timestamp: 0 });
   for (const id of ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"]) for (const unit of ["x", "汉字🧪"]) {
     const selected = { ...model, id, contextWindow: catalogModel(id).contextWindow };
     assert.equal(SettingsManager.inMemory({}).getCompactionSettings(selected).reserveTokens, 16384);
@@ -1549,10 +1550,11 @@ test("non-ASCII system, schema and tool arguments keep JSON keys and separate me
   const current = [{ type: "text", text: "总结🙂" }, { type: "image", mimeType: "image/png", data: "AA==" }];
   const input = ai.normalizeContext({ systemPrompt, tools: [declaration], messages: [user("prior"), call, result, user(current)] });
   const original = structuredClone(input);
-  const systemText = "Use only the Pi tools exposed through MCP. Short tool names in the following instructions refer to their mcp_pi_<name> counterparts.\n\n" + systemPrompt;
-  const schemaText = JSON.stringify([{ ...declaration, name: "mcp_pi_echo" }]);
+  const declServer = mcpServerName([declaration]), declName = `mcp_${declServer}_echo`;
+  const systemText = mcpGuidance([declaration]) + "\n\n" + systemPrompt;
+  const schemaText = JSON.stringify([{ ...declaration, name: declName }]);
   const budget = textInputTokens(systemText) + textInputTokens(schemaText) + textInputTokens("prior")
-    + textInputTokens("说明🧪" + "mcp_pi_echo" + JSON.stringify(args)) + textInputTokens("结果𠀀")
+    + textInputTokens("说明🧪" + declName + JSON.stringify(args)) + textInputTokens("结果𠀀")
     + estimateMessageTokens(user([{ type: "text", text: "" }, current[1]])) + 3;
   for (const overflow of [false, true]) {
     const h = importFixture(t, { independent: true });
@@ -1578,9 +1580,10 @@ test("summary admission counts bounded tool results, image placeholders and nati
   const call = { role: "assistant", content: [{ type: "toolCall", id: "past", name: "echo", arguments: { value: "past" } }], stopReason: "toolUse", usage: { totalTokens: 999999999 }, timestamp: 0 };
   const result = { role: "toolResult", toolCallId: "past", toolName: "echo", isError: true,
     content: [{ type: "text", text: "r".repeat(1000000) }, { type: "image", mimeType: "image/png", data: "AA==" }], timestamp: 0 };
-  const system = { role: "system", content: "Use only the Pi tools exposed through MCP. Short tool names in the following instructions refer to their mcp_pi_<name> counterparts.\n\nUse Pi tools only.",
-    toolsAdded: [{ ...tool, name: "mcp_pi_echo" }], timestamp: 0 };
-  const fixed = estimateMessageTokens(system) + estimateMessageTokens({ ...call, content: [{ ...call.content[0], name: "mcp_pi_echo" }] })
+  const echoName = `mcp_${mcpServerName([tool])}_echo`;
+  const system = { role: "system", content: mcpGuidance([tool]) + "\n\nUse Pi tools only.",
+    toolsAdded: [{ ...tool, name: echoName }], timestamp: 0 };
+  const fixed = estimateMessageTokens(system) + estimateMessageTokens({ ...call, content: [{ ...call.content[0], name: echoName }] })
     + estimateMessageTokens({ ...result, content: [{ type: "text", text: "Encountered error in tool execution: " + boundedToolResultText(result.content[0].text + "\n[Pi omitted an image]", true) }] })
     + estimateMessageTokens(user("Write the summary now."));
   const messages = [user(fitInputBudget("p", selected.contextWindow - fixed)), call, result, user("Write the summary now.")];
@@ -1803,7 +1806,7 @@ function nativeUsageFixture(t) {
       protoBlob(protoField(1, protoBlob(protoField(4, protoField(2, used)), protoField(9, protoField(10, context)))), ...steps.map(step => protoField(2, step))));
   };
   const calls = (start, ...values) => {
-    const encoded = values.map(value => protoBlob(protoField(1, value), protoField(2, "mcp_pi_echo"), protoField(3, JSON.stringify({ value, toolSummary: value }))));
+    const encoded = values.map(value => protoBlob(protoField(1, value), protoField(2, `mcp_${mcpServerName([tool])}_echo`), protoField(3, JSON.stringify({ value, toolSummary: value }))));
     const insert = db.prepare("INSERT INTO steps(idx, step_type, metadata, step_payload) VALUES (?, ?, ?, ?)");
     insert.run(start, 15, Buffer.alloc(0), protoBlob(protoField(1, 15), protoField(20, protoBlob(...encoded.map(call => protoField(7, call))))));
     for (const [i, call] of encoded.entries()) insert.run(start + i + 1, 132, protoField(4, call), protoBlob(protoField(1, 132), protoField(140, Buffer.alloc(0))));
@@ -2685,17 +2688,18 @@ readline.createInterface({input:process.stdin}).on('line', line => {
   } else if (m.method === 'session/prompt') {
     if (m.params.wait) { waitingPrompt = m; send({method:'session/update',params:{sessionId:m.params.sessionId,waiting:true}}); return; }
     permissionPrompt = m.id;
+    const srv = m.params.serverName || 'pi';
     const cases = [
-      {name:'mcp_pi_echo'},
+      {name:'mcp_' + srv + '_echo'},
       {name:'run_command'},
-      {name:'mcp_pi_missing'},
+      {name:'mcp_' + srv + '_missing'},
       {name:'mcp_pi-bridge_pi_echo'},
-      {name:'mcp_pi_echo',sessionId:'unrelated'},
-      {title:'Run mcp_pi_echo'},
-      {name:'call_mcp_tool',rawInput:{ServerName:'pi',ToolName:'echo'}},
+      {name:'mcp_' + srv + '_echo',sessionId:'unrelated'},
+      {title:'Run mcp_' + srv + '_echo'},
+      {name:'call_mcp_tool',rawInput:{ServerName:srv,ToolName:'echo'}},
       {name:'call_mcp_tool',rawInput:{ServerName:'other',ToolName:'echo'}},
-      {name:'call_mcp_tool',rawInput:{ServerName:'pi',ToolName:'missing'}},
-      {name:'call_mcp_tool',rawInput:{ServerName:'pi',ToolName:'echo'},sessionId:'unrelated'},
+      {name:'call_mcp_tool',rawInput:{ServerName:srv,ToolName:'missing'}},
+      {name:'call_mcp_tool',rawInput:{ServerName:srv,ToolName:'echo'},sessionId:'unrelated'},
     ];
     cases.forEach(({sessionId = m.params.sessionId, ...toolCall}, i) => send({id:'permission-'+i,method:'session/request_permission',params:{sessionId,toolCall,options:[{optionId:'always',kind:'allow_always'},{optionId:'once',kind:'allow_once'},{optionId:'no',kind:'reject_once'}]}}));
   } else if (m.method === 'session/cancel') {
@@ -2766,7 +2770,10 @@ test("initializes the verified CLI launch and serves authenticated, namespaced P
   assert.equal(connection.initialized.xdgConfig, process.env.XDG_CONFIG_HOME);
   assert.equal(connection.initialized.xdgData, process.env.XDG_DATA_HOME);
   assert.equal(connection.mcpServer.type, "http");
-  assert.equal(connection.mcpServer.name, "pi");
+  assert.equal(connection.mcpServer.name, mcpServerName(tools));
+  const extra = { name: "message_user", description: "Send", parameters: {} };
+  assert.notEqual(mcpServerName(tools), mcpServerName([...tools, extra]));
+  assert.equal(mcpServerName([...tools, extra]), mcpServerName([extra, ...tools]));
   assert.equal(new URL(connection.mcpServer.url).hostname, "127.0.0.1");
   assert.equal((await fetch(connection.mcpServer.url)).status, 401);
   const { client, headers } = await connectMcpClient(t, connection);
@@ -2841,7 +2848,7 @@ test("forwards updates, cancels permissions and denies all filesystem and termin
 test("only registered Pi MCP tools in the active prompt receive one-time permission", async (t) => {
   fixture(t);
   const connection = await openConnection(t, noopCallbacks, tools);
-  const outcomes = await connection.request("session/prompt", { sessionId: "fixture-session", prompt: [{ type: "text", text: "hello" }] });
+  const outcomes = await connection.request("session/prompt", { sessionId: "fixture-session", serverName: connection.mcpServer.name, prompt: [{ type: "text", text: "hello" }] });
   assert.deepEqual(outcomes, [
     { outcome: "selected", optionId: "once" },
     ...Array.from({ length: 5 }, () => ({ outcome: "cancelled" })),
