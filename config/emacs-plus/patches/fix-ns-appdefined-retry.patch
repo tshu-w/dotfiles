@@ -1,0 +1,170 @@
+Recover when AppKit drops the application-defined wakeup event or fd_handler desyncs.
+
+Companion to the upstream Bug#72496 window-number patch (fix-ns-appdefined-window.patch):
+- Arms a 0.5s retry NSTimer in NSRunLoopCommonModes when ns_send_appdefined posts an event,
+  cancelled only on delivery in sendEvent: or when [NSApp run] actually returns (zero idle wakeups).
+- Never cancels the retry timer from inside appdefined_retry_handler:, so a prolonged lock screen
+  or window-handover drop cannot permanently deadlock [NSApp run].
+- Always writes 's' to selfds when nr > 0 (fixing missing writefds-only wakeups) and keeps
+  waiting = 0 in fd_handler: if a fresh 'g' is read from selfds instead of swallowing it.
+- Wakes ns_select_1 with -1 if fd_handler:'s pselect returns < 0.
+
+--- a/src/nsterm.m
++++ b/src/nsterm.m
+@@ -318,6 +318,8 @@
+ #define NO_APPDEFINED_DATA (-8)
+ static int last_appdefined_event_data = NO_APPDEFINED_DATA;
+ static NSTimer *timed_entry = 0;
++static NSTimer *appdefined_retry_entry = nil;
++static int appdefined_retry_count = 0;
+ static NSTimer *scroll_repeat_entry = nil;
+ static fd_set select_readfds, select_writefds;
+ enum { SELECT_HAVE_READ = 1, SELECT_HAVE_WRITE = 2, SELECT_HAVE_TMO = 4 };
+@@ -5073,6 +5075,46 @@
+ 
+ 
+ static void
++ns_cancel_appdefined_retry (void)
++{
++  if (appdefined_retry_entry)
++    {
++      [appdefined_retry_entry invalidate];
++      [appdefined_retry_entry release];
++      appdefined_retry_entry = nil;
++    }
++}
++
++static void
++ns_post_appdefined_event (int value, BOOL at_start)
++{
++  NSEvent *nxev;
++  NSWindow *dest;
++
++  dest = [NSApp mainWindow];
++  if (dest == nil)
++    dest = [NSApp keyWindow];
++  if (dest == nil)
++    for (NSWindow *cand in [NSApp windows])
++      if ([cand windowNumber] > 0)
++        {
++          dest = cand;
++          break;
++        }
++
++  nxev = [NSEvent otherEventWithType: NSEventTypeApplicationDefined
++                            location: NSMakePoint (0, 0)
++                       modifierFlags: 0
++                           timestamp: 0
++                        windowNumber: [dest windowNumber]
++                             context: [NSApp context]
++                             subtype: 0
++                               data1: value
++                               data2: 0];
++  [NSApp postEvent: nxev atStart: at_start];
++}
++
++static void
+ ns_send_appdefined (int value)
+ /* --------------------------------------------------------------------------
+     Internal: post an appdefined event which EmacsApp-sendEvent will
+@@ -5143,6 +5185,21 @@
+          received the [NXApp run] will return, thus having processed all
+          events which are currently queued.  */
+       [NSApp postEvent: nxev atStart: NO];
++
++      /* Recovery path if AppKit still drops the event (Bug#72496 follow-up):
++         retry with -1 (EINTR) in NSRunLoopCommonModes until [NSApp run] exits.
++         Cancelled immediately on normal delivery (zero idle wakeups).  */
++      ns_cancel_appdefined_retry ();
++      appdefined_retry_count = 0;
++      appdefined_retry_entry
++        = [[NSTimer timerWithTimeInterval: 0.5
++                                   target: NSApp
++                                 selector: @selector (appdefined_retry_handler:)
++                                 userInfo: nil
++                                  repeats: YES]
++            retain];
++      [[NSRunLoop mainRunLoop] addTimer: appdefined_retry_entry
++                                forMode: NSRunLoopCommonModes];
+     }
+ }
+ 
+@@ -5241,6 +5298,8 @@
+           ns_send_appdefined (-1);
+ 
+           [NSApp run];
++          send_appdefined = NO;
++          ns_cancel_appdefined_retry ();
+         }
+ 
+       nevents = n_emacs_events_pending;
+@@ -5379,9 +5438,11 @@
+   ns_init_events (&event);
+ 
+   [NSApp run];
++  send_appdefined = NO;
++  ns_cancel_appdefined_retry ();
+ 
+   ns_finish_events ();
+-  if (nr > 0 && readfds)
++  if (nr > 0)
+     {
+       c = 's';
+       emacs_write_sig (selfds[1], &c, 1);
+@@ -6429,6 +6490,7 @@
+          modal loop. Just defer it until later.  */
+       if ([NSApp modalWindow] == nil)
+         {
++          ns_cancel_appdefined_retry ();
+           last_appdefined_event_data = [theEvent data1];
+           [self stop: self];
+         }
+@@ -6917,6 +6979,20 @@
+ {
+   /* NSTRACE ("timeout_handler"); */
+   ns_send_appdefined (-2);
++}
++
++- (void)appdefined_retry_handler: (NSTimer *)timer
++{
++  if (! [NSApp isRunning] || [NSApp modalWindow] != nil)
++    return;
++  if (appdefined_retry_count < 2)
++    ++appdefined_retry_count;
++  if (appdefined_retry_count >= 2)
++    {
++      last_appdefined_event_data = -1;
++      [NSApp stop: NSApp];
++    }
++  ns_post_appdefined_event (-1, appdefined_retry_count >= 2);
+ }
+ 
+ - (void)sendFromMainThread:(id)unused
+@@ -6985,14 +7061,15 @@
+ 
+           result = pselect (nfds, &readfds, wfds, NULL, tmo, NULL);
+ 
++          waiting = 1;
+           if (result == 0)
+             ns_send_appdefined (-2);
+           else if (result > 0)
+             {
+               if (FD_ISSET (selfds[0], &readfds))
+                 {
+-                  if (read (selfds[0], &c, 1) == 1 && c == 's')
+-		    waiting = 1;
++                  if (read (selfds[0], &c, 1) == 1 && c == 'g')
++                    waiting = 0;
+                 }
+               else
+                 {
+@@ -7008,7 +7085,8 @@
+                   ns_send_appdefined (result);
+                 }
+             }
+-          waiting = 1;
++          else
++            ns_send_appdefined (-1);
+         }
+     }
+ }

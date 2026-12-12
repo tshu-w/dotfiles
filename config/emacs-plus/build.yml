@@ -1,1 +1,6 @@
 icon: liquid-glass
+patches:
+  - fix-ns-appdefined-retry:
+      "31":
+        url: ./patches/fix-ns-appdefined-retry.patch
+        sha256: 851f395eab60afa5f81e922d7d6b1de60968da032bb005f5021fc34d8c70efd5
