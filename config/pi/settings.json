@@ -51,7 +51,7 @@
       "skills": []
     }
   ],
-  "lastChangelogVersion": "1.9.0",
+  "lastChangelogVersion": "1.10.0",
   "theme": "system",
   "treeFilterMode": "all",
   "doubleEscapeAction": "tree",
@@ -77,7 +77,7 @@
     }
   },
   "enabledModels": [
-    "openai/gpt-6.2-astra",
+    "openai/gpt-6.3-astra",
     "openai/gpt-6.2-sol",
     "claude-code/claude-fable-5-2",
     "claude-code/claude-opus-5-5",
@@ -92,8 +92,9 @@
   "deviceId": "ba8ef7d4-9749-4eee-bac0-1e91f977f8e1",
   "hideThinkingBlock": true,
   "extensionChangelogVersions": {
-    "{\"source\":\"git:github.com/tshu-w/pi-agents\",\"scope\":\"user\"}": "0.7.1",
-    "{\"source\":\"npm:@marckrenn/pi-sub-status\",\"scope\":\"user\"}": "1.5.0"
+    "{\"source\":\"git:github.com/tshu-w/pi-agents\",\"scope\":\"user\"}": "0.8.0",
+    "{\"source\":\"npm:@marckrenn/pi-sub-status\",\"scope\":\"user\"}": "1.5.0",
+    "{\"source\":\"git:github.com/tshu-w/pi-control\",\"scope\":\"user\"}": "0.4.0"
   },
   "notices": {
     "cacheMisses": true,
