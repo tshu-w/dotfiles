@@ -1344,31 +1344,14 @@ test("filtered system fingerprints reject old checkpoints and remain stable acro
   assert.equal((await resumedStream.result()).stopReason, "stop");
 });
 
-test("a thinking-only or empty ACP completion is an explicit error, not a silent success", async (t) => {
+test("a thinking-only or empty ACP completion ends normally without resetting", async (t) => {
   for (const thinking of [false, true]) {
     const h = harness(t), { stream, connection } = await started(h, [user("hello")]);
     if (thinking) connection.chunk("planning", "agent_thought_chunk");
     connection.finish();
     const answer = await stream.result();
-    assert.equal(answer.stopReason, "error");
-    assert.match(answer.errorMessage, /without a text response/);
-    assert.equal(connection.closed, true);
-  }
-});
-
-test("an empty completion after a message_user result that spoke to the user ends the turn normally", async (t) => {
-  for (const [details, isError, ok] of [[{ toUser: { text: "Done." } }, false, true], [undefined, false, false], [{ toUser: { text: "Done." } }, true, false]]) {
-    const h = harness(t), history = [user("tell me")];
-    const { stream, connection } = await started(h, history);
-    const reply = connection.handlers.tool("message_user", { text: "Done." });
-    const answer = await stream.result();
-    const told = toolResult(answer, "Message sent.", { toolName: "message_user", details, isError });
-    const next = h.stream([...history, answer, told]);
-    await reply;
-    connection.finish();
-    const final = await next.result();
-    assert.equal(final.stopReason, ok ? "stop" : "error", JSON.stringify({ details, isError }));
-    if (!ok) assert.match(final.errorMessage, /without a text response/);
+    assert.equal(answer.stopReason, "stop");
+    assert.equal(connection.closed, false);
   }
 });
 
@@ -3179,26 +3162,4 @@ test("native refresh failures warn using structured authentication codes without
     assert.deepEqual(notices, [[`Could not refresh Antigravity models (${code === -32000 ? "agy is not signed in" : message}).`, "warning"]]);
     assert.ok(!notices[0][0].includes("secret-upstream"));
   }
-});
-
-
-test("a turn that spoke through message_user and failed does not answer the next input", async (t) => {
-  const h = importFixture(t), history = [user("tell me")];
-  const first = await started(h, history, 0, h.settings);
-  const connection = first.connection;
-  const telling = connection.handlers.tool("message_user", { text: "Working on it." });
-  const said = await first.stream.result();
-  const told = toolResult(said, "Message sent.", { toolName: "message_user", details: { toUser: { text: "Working on it." } } });
-  const next = h.stream([...history, said, told], h.settings);
-  await telling;
-  const pending = connection.handlers.tool("echo", { value: "slow" }).catch(error => error);
-  const slow = await next.result();
-  connection.prompts[0].reject(new Error("ACP output closed"));
-  await pending;
-  const aborted = toolResult(slow, "Tool echo was aborted", { isError: true });
-  const failed = await h.stream([...history, said, told, slow, aborted], h.settings).result();
-  assert.equal(failed.stopReason, "error");
-  const asked = await started(h, [...history, said, told, slow, aborted, failed, user("and now?")], 2, h.settings);
-  asked.connection.finish();
-  assert.match((await asked.stream.result()).errorMessage, /without a text response/);
 });

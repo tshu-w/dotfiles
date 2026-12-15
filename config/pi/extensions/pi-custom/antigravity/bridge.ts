@@ -93,13 +93,6 @@ class ContextIntegrityError extends Error {
 const probe = (msg: string) => ({ ...outputFor({ api: PROVIDER_ID, provider: PROVIDER_ID, id: "" } as Model<any>), stopReason: "error" as const, errorMessage: msg, timestamp: 0 });
 const isOverflow = (msg: string, cw = 0) => isContextOverflow(probe(msg), cw);
 const isRecoverable = (msg: string, cw = 0) => { const p = probe(msg); return isRetryableAssistantError(p) || isContextOverflow(p, cw); };
-function spokeToUser(messages: any[]): boolean {
-  for (let i = messages.length - 1; i >= 0 && messages[i].role !== "user"; i--) {
-    const m = messages[i];
-    if (m.role === "toolResult" && m.toolName === "message_user" && !m.isError && typeof m.details?.toUser?.text === "string") return true;
-  }
-  return false;
-}
 
 export interface BridgeState { sessionId: string; appDataDir?: string; imported?: true; configuration: string; historyLength: number; historyKey: string; }
 type Connection = Awaited<ReturnType<typeof createAcpConnection>>;
@@ -421,7 +414,6 @@ export function createAntigravityBridge(options: {
     } catch (error) { return void await failContext(error); }
     prompting = false; promptUsage = undefined;
     if (response.stopReason === "refusal" || response.stopReason === "max_turn_requests") reset(new Error(`Antigravity stopped: ${response.stopReason}`));
-    else if (!output.content.some((b) => b.type === "text" && b.text.trim()) && !spokeToUser(history)) reset(new Error("Antigravity finished without a text response; check tool permissions and ACP events"));
     else terminal(response.stopReason === "max_tokens" ? "length" : "stop");
   }
 
