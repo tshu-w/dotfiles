@@ -70,8 +70,14 @@ if [[ -x /Library/TeX/texbin/tlmgr ]]; then
 fi
 
 # Install Rime configuration
-[ -d "$HOME/Library/Rime" ] || git clone --recurse-submodules https://github.com/tshu-w/rime-conf "$HOME/Library/Rime"
-(cd ~/Library/Rime/plum && bash rime-install ../plum-package.conf)
+if ! command -v rime >/dev/null 2>&1; then
+    RIME_WORKSPACE="${RIME_WORKSPACE:-$XDG_DATA_HOME/rime}"
+    curl -fsSL https://raw.githubusercontent.com/rime/plum/master/rime-install | RIME_WORKSPACE="$RIME_WORKSPACE" RIME_NO_MODIFY_PATH=1 bash
+    mkdir -p "$XDG_BIN_HOME"
+    ln -sfn "$RIME_WORKSPACE/bin/rime" "$XDG_BIN_HOME/rime"
+fi
+[ -d "$HOME/Library/Rime" ] || git clone https://github.com/tshu-w/rime-conf "$HOME/Library/Rime"
+make -C "$HOME/Library/Rime" install
 
 EMACS_PREFIX="$(brew --prefix emacs-plus@31)"
 cp -R "$EMACS_PREFIX/Emacs.app" "$EMACS_PREFIX/Emacs Client.app" /Applications/
