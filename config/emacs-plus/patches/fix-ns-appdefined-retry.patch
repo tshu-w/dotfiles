@@ -1,29 +1,86 @@
 Recover when AppKit drops the application-defined wakeup event or fd_handler desyncs.
 
 Companion to the upstream Bug#72496 window-number patch (fix-ns-appdefined-window.patch):
-- Arms a 0.5s retry NSTimer in NSRunLoopCommonModes when ns_send_appdefined posts an event,
-  cancelled only on delivery in sendEvent: or when [NSApp run] actually returns (zero idle wakeups).
-- Never cancels the retry timer from inside appdefined_retry_handler:, so a prolonged lock screen
-  or window-handover drop cannot permanently deadlock [NSApp run].
+- Guarantees a valid windowNumber > 0 via a lazily-created hidden, non-deferred 1x1 fallback
+  NSWindow when no visible frame has a positive windowNumber (e.g. lock screen / all frames
+  hidden), and wakes the main CFRunLoop after every postEvent:.
+- On Cocoa, dispatches off-main-thread ns_send_appdefined calls via dispatch_async_f on the
+  main queue plus CFRunLoopWakeUp(CFRunLoopGetMain()) instead of racing on app->nextappdefined
+  and NSDefaultRunLoopMode-only performSelectorOnMainThread:.
+- Tracks select_active + monotonic select_generation under select_mutex for fd_handler:
+  handoff (ignoring stale 'g' wakeups when !select_active and validating before writing back
+  fd_sets or dispatching completion), and tags every ns_send_appdefined event and its retries
+  with a negative run_loop_generation token in NSEvent.data2 verified in both sendEvent: and
+  appdefined_retry_handler:.
+- Wraps all [NSApp run] call sites (ns_read_socket_1, ns_select_1, ns_term_init, and the
+  file-dialog / AppleScript loops in nsfns.m) in ns_run_app_loop using @try/@finally with
+  stack-saved run_loop_generation, send_appdefined, and retry state, plus deferred select
+  delivery (select_run_gen / deferred_select_gen / deferred_select_value) so nested inner
+  runs neither consume outer select wakeups nor lose them when returning to the outer loop.
+- Guards appdefined_retry_handler: with ns_run_loop_depth and run_loop_generation instead of
+  [NSApp isRunning], because [NSApp stop: NSApp] on retry #2 flips [NSApp isRunning] to NO
+  and previously permanently disabled all further retries if that retry event was also dropped.
 - Always writes 's' to selfds when nr > 0 (fixing missing writefds-only wakeups) and keeps
   waiting = 0 in fd_handler: if a fresh 'g' is read from selfds instead of swallowing it.
 - Wakes ns_select_1 with -1 if fd_handler:'s pselect returns < 0.
 
+--- a/src/nsterm.h
++++ b/src/nsterm.h
+@@ -1251,6 +1251,9 @@
+ #ifdef HAVE_PTHREAD
+ extern void ns_run_loop_break (void);
+ #endif
++#ifdef __OBJC__
++extern void ns_run_app_loop (BOOL bump_generation);
++#endif
+ extern unsigned long ns_get_rgb_color (struct frame *f,
+                                        float r, float g, float b, float a);
+ 
 --- a/src/nsterm.m
 +++ b/src/nsterm.m
-@@ -318,6 +318,8 @@
+@@ -318,10 +318,24 @@
  #define NO_APPDEFINED_DATA (-8)
  static int last_appdefined_event_data = NO_APPDEFINED_DATA;
  static NSTimer *timed_entry = 0;
 +static NSTimer *appdefined_retry_entry = nil;
 +static int appdefined_retry_count = 0;
++static NSInteger appdefined_retry_data2 = 0;
++static int ns_run_loop_depth = 0;
++static uint64_t next_run_loop_generation = 0;
++static uint64_t run_loop_generation = 0;
++static uint64_t select_run_gen = 0;
++static uint64_t deferred_select_gen = 0;
++static int deferred_select_value = 0;
++#ifdef NS_IMPL_COCOA
++static NSWindow *appdefined_fallback_window = nil;
++#endif
  static NSTimer *scroll_repeat_entry = nil;
  static fd_set select_readfds, select_writefds;
  enum { SELECT_HAVE_READ = 1, SELECT_HAVE_WRITE = 2, SELECT_HAVE_TMO = 4 };
-@@ -5073,6 +5075,46 @@
+ static int select_nfds = 0, select_valid = 0;
++static uint64_t select_generation = 0;
++static BOOL select_active = NO;
+ static struct timespec select_timeout = { 0, 0 };
+ static int selfds[2] = { -1, -1 };
+ static pthread_mutex_t select_mutex;
+@@ -5070,9 +5084,242 @@
+     Event loop
  
- 
- static void
+    ========================================================================== */
++
++
++static void
++ns_cancel_timed_entry (void)
++{
++  if (timed_entry)
++    {
++      [timed_entry invalidate];
++      [timed_entry release];
++      timed_entry = nil;
++    }
++}
++
++static void
 +ns_cancel_appdefined_retry (void)
 +{
 +  if (appdefined_retry_entry)
@@ -32,15 +89,37 @@ Companion to the upstream Bug#72496 window-number patch (fix-ns-appdefined-windo
 +      [appdefined_retry_entry release];
 +      appdefined_retry_entry = nil;
 +    }
++  appdefined_retry_data2 = 0;
 +}
 +
 +static void
-+ns_post_appdefined_event (int value, BOOL at_start)
++ns_arm_appdefined_retry (NSInteger tag)
 +{
-+  NSEvent *nxev;
-+  NSWindow *dest;
++  ns_cancel_appdefined_retry ();
++  appdefined_retry_count = 0;
++  appdefined_retry_data2 = tag;
++  appdefined_retry_entry
++    = [[NSTimer timerWithTimeInterval: 0.5
++                               target: NSApp
++                             selector: @selector (appdefined_retry_handler:)
++                             userInfo: nil
++                              repeats: YES]
++        retain];
++  [[NSRunLoop mainRunLoop] addTimer: appdefined_retry_entry
++                            forMode: NSRunLoopCommonModes];
++}
 +
-+  dest = [NSApp mainWindow];
++static NSInteger
++ns_appdefined_gen_tag (uint64_t gen)
++{
++  /* Always negative so it cannot collide with 0 or NSAPP_DATA2_* (> 0).  */
++  return -(NSInteger) ((gen % 0x3fffffff) + 1);
++}
++
++static NSInteger
++ns_appdefined_window_number (void)
++{
++  NSWindow *dest = [NSApp mainWindow];
 +  if (dest == nil)
 +    dest = [NSApp keyWindow];
 +  if (dest == nil)
@@ -50,60 +129,318 @@ Companion to the upstream Bug#72496 window-number patch (fix-ns-appdefined-windo
 +          dest = cand;
 +          break;
 +        }
++#ifdef NS_IMPL_COCOA
++  /* Keep a hidden, non-deferred 1x1 window as a last-resort target so
++     windowNumber is always > 0 even during lock screen or when no frame
++     has an active WindowServer backing window.  */
++  if (dest == nil || [dest windowNumber] <= 0)
++    {
++      if (appdefined_fallback_window == nil)
++        {
++          appdefined_fallback_window
++            = [[NSWindow alloc] initWithContentRect: NSMakeRect (0, 0, 1, 1)
++                                          styleMask: NSWindowStyleMaskBorderless
++                                            backing: NSBackingStoreBuffered
++                                              defer: NO];
++          [appdefined_fallback_window setReleasedWhenClosed: NO];
++          [appdefined_fallback_window setExcludedFromWindowsMenu: YES];
++          [appdefined_fallback_window setIgnoresMouseEvents: YES];
++          [appdefined_fallback_window setAlphaValue: 0.0];
++        }
++      dest = appdefined_fallback_window;
++    }
++#endif
++  return [dest windowNumber];
++}
++
++static void
++ns_post_appdefined_event (int value, NSInteger data2, BOOL at_start)
++{
++  NSEvent *nxev;
 +
 +  nxev = [NSEvent otherEventWithType: NSEventTypeApplicationDefined
 +                            location: NSMakePoint (0, 0)
 +                       modifierFlags: 0
 +                           timestamp: 0
-+                        windowNumber: [dest windowNumber]
++                        windowNumber: ns_appdefined_window_number ()
 +                             context: [NSApp context]
 +                             subtype: 0
 +                               data1: value
-+                               data2: 0];
++                               data2: data2];
 +  [NSApp postEvent: nxev atStart: at_start];
++#ifdef NS_IMPL_COCOA
++  CFRunLoopWakeUp (CFRunLoopGetMain ());
++#endif
++}
++
++static void ns_send_appdefined (int value);
++
++static void
++ns_run_app_loop_1 (BOOL bump_generation, BOOL send_immediate)
++{
++  uint64_t saved_gen = run_loop_generation;
++  BOOL saved_send = send_appdefined;
++  BOOL saved_had_retry = (appdefined_retry_entry != nil
++                          && appdefined_retry_data2
++                             == ns_appdefined_gen_tag (saved_gen));
++
++  ++ns_run_loop_depth;
++  run_loop_generation = ++next_run_loop_generation;
++  if (bump_generation)
++    {
++      select_run_gen = run_loop_generation;
++      deferred_select_gen = 0;
++    }
++  ns_cancel_appdefined_retry ();
++  @try
++    {
++      if (send_immediate)
++        {
++          send_appdefined = YES;
++          ns_send_appdefined (-1);
++        }
++      [NSApp run];
++    }
++  @finally
++    {
++      --ns_run_loop_depth;
++      ns_cancel_appdefined_retry ();
++      if (bump_generation)
++        {
++          pthread_mutex_lock (&select_mutex);
++          select_active = NO;
++          ++select_generation;
++          pthread_mutex_unlock (&select_mutex);
++          select_run_gen = 0;
++          deferred_select_gen = 0;
++        }
++      if (ns_run_loop_depth > 0)
++        {
++          run_loop_generation = saved_gen;
++          send_appdefined = saved_send;
++          if (select_active && run_loop_generation == select_run_gen
++              && deferred_select_gen == select_generation)
++            {
++              int val = deferred_select_value;
++              deferred_select_gen = 0;
++              ns_send_appdefined (val);
++            }
++          if (saved_had_retry && appdefined_retry_entry == nil)
++            ns_arm_appdefined_retry (ns_appdefined_gen_tag (run_loop_generation));
++        }
++      else
++        {
++          run_loop_generation = ++next_run_loop_generation;
++          send_appdefined = NO;
++          ns_cancel_timed_entry ();
++        }
++    }
++}
++
++void
++ns_run_app_loop (BOOL bump_generation)
++{
++  ns_run_app_loop_1 (bump_generation, NO);
++}
++
++#ifdef NS_IMPL_COCOA
++struct ns_appdefined_gen_msg
++{
++  int value;
++  uint64_t generation;
++};
+ 
++static void
++ns_send_appdefined_main (void *ctx)
++{
++  ns_send_appdefined ((int) (intptr_t) ctx);
++}
+ 
+ static void
++ns_send_appdefined_gen_main (void *ctx)
++{
++  struct ns_appdefined_gen_msg *msg = ctx;
++  int value = msg->value;
++  uint64_t gen = msg->generation;
++  BOOL match;
++
++  free (msg);
++  pthread_mutex_lock (&select_mutex);
++  match = (select_active && select_generation == gen);
++  pthread_mutex_unlock (&select_mutex);
++  if (match)
++    {
++      if (run_loop_generation == select_run_gen)
++        ns_send_appdefined (value);
++      else
++        {
++          deferred_select_gen = gen;
++          deferred_select_value = value;
++        }
++    }
++}
++#endif
++
++static void
++ns_send_appdefined_for_generation (int value, uint64_t gen)
++{
++#ifdef NS_IMPL_COCOA
++  struct ns_appdefined_gen_msg *msg = malloc (sizeof *msg);
++  if (msg)
++    {
++      msg->value = value;
++      msg->generation = gen;
++      dispatch_async_f (dispatch_get_main_queue (),
++                        msg,
++                        ns_send_appdefined_gen_main);
++      CFRunLoopWakeUp (CFRunLoopGetMain ());
++      return;
++    }
++  ns_send_appdefined (-1);
++#else
++  ns_send_appdefined (value);
++#endif
 +}
 +
 +static void
  ns_send_appdefined (int value)
  /* --------------------------------------------------------------------------
      Internal: post an appdefined event which EmacsApp-sendEvent will
-@@ -5143,6 +5185,21 @@
+@@ -5085,11 +5332,18 @@
+   // Cocoa needs nextEventMatchingMask to happen on the main thread too.
+   if (! [[NSThread currentThread] isMainThread])
+     {
++#ifdef NS_IMPL_COCOA
++      dispatch_async_f (dispatch_get_main_queue (),
++                        (void *) (intptr_t) value,
++                        ns_send_appdefined_main);
++      CFRunLoopWakeUp (CFRunLoopGetMain ());
++#else
+       EmacsApp *app = (EmacsApp *)NSApp;
+       app->nextappdefined = value;
+       [app performSelectorOnMainThread:@selector (sendFromMainThread:)
+                             withObject:nil
+                          waitUntilDone:NO];
++#endif
+       return;
+     }
+ 
+@@ -5098,54 +5352,29 @@
+      this moment.  */
+   if (send_appdefined)
+     {
+-      NSEvent *nxev;
+-      NSWindow *dest;
+-
+       /* We only need one NX_APPDEFINED event to stop NXApp from running.  */
+       send_appdefined = NO;
+ 
+       /* Don't need wakeup timer any more.  */
+-      if (timed_entry)
+-        {
+-          [timed_entry invalidate];
+-          [timed_entry release];
+-          timed_entry = nil;
+-        }
++      ns_cancel_timed_entry ();
+ 
+-      /* Address the event to a window that actually exists.  With no main
+-         window -- miniaturized, or mid handover of key/main status -- the
+-         window number would be 0 and AppKit would silently discard the
+-         event.  That is fatal here: send_appdefined has just been cleared
+-         and timed_entry invalidated, so nothing would ever end [NSApp run]
+-         again, and Emacs would hang forever with its UI unresponsive.  */
+-      dest = [NSApp mainWindow];
+-      if (dest == nil)
+-        dest = [NSApp keyWindow];
+-      if (dest == nil)
+-        for (NSWindow *cand in [NSApp windows])
+-          if ([cand windowNumber] > 0)
+-            {
+-              dest = cand;
+-              break;
+-            }
+-
+-      nxev = [NSEvent otherEventWithType: NSEventTypeApplicationDefined
+-                                location: NSMakePoint (0, 0)
+-                           modifierFlags: 0
+-                               timestamp: 0
+-                            windowNumber: [dest windowNumber]
+-                                 context: [NSApp context]
+-                                 subtype: 0
+-                                   data1: value
+-                                   data2: 0];
++      /* Tag every event and its retries with the current run-loop generation
++         so stale queued events cannot wake a subsequent [NSApp run].  */
++      NSInteger tag = ns_appdefined_gen_tag (run_loop_generation);
+ 
+       /* Post an application defined event on the event queue.  When this is
           received the [NXApp run] will return, thus having processed all
           events which are currently queued.  */
-       [NSApp postEvent: nxev atStart: NO];
+-      [NSApp postEvent: nxev atStart: NO];
++      ns_post_appdefined_event (value, tag, NO);
 +
 +      /* Recovery path if AppKit still drops the event (Bug#72496 follow-up):
 +         retry with -1 (EINTR) in NSRunLoopCommonModes until [NSApp run] exits.
-+         Cancelled immediately on normal delivery (zero idle wakeups).  */
-+      ns_cancel_appdefined_retry ();
-+      appdefined_retry_count = 0;
-+      appdefined_retry_entry
-+        = [[NSTimer timerWithTimeInterval: 0.5
-+                                   target: NSApp
-+                                 selector: @selector (appdefined_retry_handler:)
-+                                 userInfo: nil
-+                                  repeats: YES]
-+            retain];
-+      [[NSRunLoop mainRunLoop] addTimer: appdefined_retry_entry
-+                                forMode: NSRunLoopCommonModes];
++         Cancelled only when [NSApp run] actually returns (zero idle wakeups).  */
++      ns_arm_appdefined_retry (tag);
      }
  }
  
-@@ -5241,6 +5298,8 @@
-           ns_send_appdefined (-1);
- 
-           [NSApp run];
-+          send_appdefined = NO;
-+          ns_cancel_appdefined_retry ();
++
+ #if defined (NS_IMPL_COCOA) && MAC_OS_X_VERSION_MAX_ALLOWED >= 1070
+ static void
+ check_native_fs (void)
+@@ -5237,10 +5466,7 @@
+         {
+           /* Run and wait for events.  We must always send one NX_APPDEFINED event
+              to ourself, otherwise [NXApp run] will never exit.  */
+-          send_appdefined = YES;
+-          ns_send_appdefined (-1);
+-
+-          [NSApp run];
++          ns_run_app_loop_1 (NO, YES);
          }
  
        nevents = n_emacs_events_pending;
-@@ -5379,9 +5438,11 @@
+@@ -5272,6 +5498,7 @@
+ {
+   int result;
+   int t, k, nr = 0;
++  BOOL send_immediate = NO;
+   struct input_event event;
+   char c;
+ 
+@@ -5332,6 +5559,8 @@
+   if (nr > 0)
+     {
+       pthread_mutex_lock (&select_mutex);
++      ++select_generation;
++      select_active = YES;
+       select_nfds = nfds;
+       select_valid = 0;
+       if (readfds)
+@@ -5361,6 +5590,7 @@
+     {
+       /* No file descriptor, just a timeout, no need to wake fd_handler.  */
+       double time = timespectod (*timeout);
++      ns_cancel_timed_entry ();
+       timed_entry = [[NSTimer scheduledTimerWithTimeInterval: time
+                                                       target: NSApp
+                                                     selector:
+@@ -5372,16 +5602,16 @@
+   else /* No timeout and no file descriptors, can this happen?  */
+     {
+       /* Send appdefined so we exit from the loop.  */
+-      ns_send_appdefined (-1);
++      send_immediate = YES;
+     }
+ 
+   block_input ();
    ns_init_events (&event);
  
-   [NSApp run];
-+  send_appdefined = NO;
-+  ns_cancel_appdefined_retry ();
+-  [NSApp run];
++  ns_run_app_loop_1 (nr > 0, send_immediate);
  
    ns_finish_events ();
 -  if (nr > 0 && readfds)
@@ -111,23 +448,37 @@ Companion to the upstream Bug#72496 window-number patch (fix-ns-appdefined-windo
      {
        c = 's';
        emacs_write_sig (selfds[1], &c, 1);
-@@ -6429,6 +6490,7 @@
+@@ -6228,7 +6458,7 @@
+ 
+   NSTRACE_MSG ("Call NSApp run");
+ 
+-  [NSApp run];
++  ns_run_app_loop (NO);
+   ns_do_open_file = YES;
+ 
+ #ifdef NS_IMPL_GNUSTEP
+@@ -6427,6 +6657,9 @@
+          But, if a modal window is up, an appdefined can still come through,
+          (e.g., from a makeKeyWindow event) but stopping self also stops the
           modal loop. Just defer it until later.  */
++      NSInteger tag = [theEvent data2];
++      if (tag < 0 && tag != ns_appdefined_gen_tag (run_loop_generation))
++        return;
        if ([NSApp modalWindow] == nil)
          {
-+          ns_cancel_appdefined_retry ();
            last_appdefined_event_data = [theEvent data1];
-           [self stop: self];
-         }
-@@ -6917,6 +6979,20 @@
- {
-   /* NSTRACE ("timeout_handler"); */
+@@ -6919,6 +7152,25 @@
    ns_send_appdefined (-2);
-+}
-+
+ }
+ 
 +- (void)appdefined_retry_handler: (NSTimer *)timer
 +{
-+  if (! [NSApp isRunning] || [NSApp modalWindow] != nil)
++  if (appdefined_retry_data2 != ns_appdefined_gen_tag (run_loop_generation))
++    {
++      ns_cancel_appdefined_retry ();
++      return;
++    }
++  if (ns_run_loop_depth <= 0 || [NSApp modalWindow] != nil)
 +    return;
 +  if (appdefined_retry_count < 2)
 +    ++appdefined_retry_count;
@@ -136,17 +487,42 @@ Companion to the upstream Bug#72496 window-number patch (fix-ns-appdefined-windo
 +      last_appdefined_event_data = -1;
 +      [NSApp stop: NSApp];
 +    }
-+  ns_post_appdefined_event (-1, appdefined_retry_count >= 2);
- }
- 
++  ns_post_appdefined_event (-1, appdefined_retry_data2, appdefined_retry_count >= 2);
++}
++
  - (void)sendFromMainThread:(id)unused
-@@ -6985,14 +7061,15 @@
+ {
+   ns_send_appdefined (nextappdefined);
+@@ -6931,6 +7183,7 @@
+ {
+   int result;
+   int waiting = 1, nfds;
++  uint64_t gen;
+   char c;
+ 
+   fd_set readfds, writefds, *wfds;
+@@ -6956,6 +7209,13 @@
+       else
+         {
+           pthread_mutex_lock (&select_mutex);
++          if (! select_active)
++            {
++              pthread_mutex_unlock (&select_mutex);
++              waiting = 1;
++              continue;
++            }
++          gen = select_generation;
+           nfds = select_nfds;
+ 
+           if (select_valid & SELECT_HAVE_READ)
+@@ -6985,30 +7245,38 @@
  
            result = pselect (nfds, &readfds, wfds, NULL, tmo, NULL);
  
 +          waiting = 1;
            if (result == 0)
-             ns_send_appdefined (-2);
+-            ns_send_appdefined (-2);
++            ns_send_appdefined_for_generation (-2, gen);
            else if (result > 0)
              {
                if (FD_ISSET (selfds[0], &readfds))
@@ -158,13 +534,54 @@ Companion to the upstream Bug#72496 window-number patch (fix-ns-appdefined-windo
                  }
                else
                  {
-@@ -7008,7 +7085,8 @@
-                   ns_send_appdefined (result);
++                  BOOL match;
+                   pthread_mutex_lock (&select_mutex);
+-                  if (select_valid & SELECT_HAVE_READ)
+-                    select_readfds = readfds;
+-                  if (select_valid & SELECT_HAVE_WRITE)
+-                    select_writefds = writefds;
+-                  if (select_valid & SELECT_HAVE_TMO)
+-                    select_timeout = timeout;
++                  match = (select_active && select_generation == gen);
++                  if (match)
++                    {
++                      if (select_valid & SELECT_HAVE_READ)
++                        select_readfds = readfds;
++                      if (select_valid & SELECT_HAVE_WRITE)
++                        select_writefds = writefds;
++                      if (select_valid & SELECT_HAVE_TMO)
++                        select_timeout = timeout;
++                    }
+                   pthread_mutex_unlock (&select_mutex);
+ 
+-                  ns_send_appdefined (result);
++                  if (match)
++                    ns_send_appdefined_for_generation (result, gen);
                  }
              }
 -          waiting = 1;
 +          else
-+            ns_send_appdefined (-1);
++            ns_send_appdefined_for_generation (-1, gen);
          }
      }
  }
+--- a/src/nsfns.m
++++ b/src/nsfns.m
+@@ -1867,7 +1867,7 @@
+ 
+   [NSApp postEvent: nxev atStart: NO];
+   while (ns_fd_data.panel != nil)
+-    [NSApp run];
++    ns_run_app_loop (NO);
+ 
+   if (ns_fd_data.ret == MODAL_OK_RESPONSE)
+     {
+@@ -2497,7 +2497,7 @@
+      until the script has been handled.  */
+   ns_init_events (&ev);
+   while (! NILP (as_script))
+-    [NSApp run];
++    ns_run_app_loop (NO);
+   ns_finish_events ();
+ 
+   status = as_status;
