@@ -232,7 +232,7 @@ sysup () {
 
   if [ -d "$HOME/Library/Rime" ]; then
     echo "${C_BLUE}==> ⌨️ Updating Rime packages...${C_RESET}"
-    (cd $HOME/Library/Rime/plum/ && bash rime-install ../plum-package.conf)
+    make -C "$HOME/Library/Rime" install
   else
     echo "${C_BOLD}--> ℹ️  Skipping Rime update: Directory $HOME/Library/Rime/ not found.${C_RESET}"
   fi
