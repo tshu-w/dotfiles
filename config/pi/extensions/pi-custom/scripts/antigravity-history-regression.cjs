@@ -1651,7 +1651,7 @@ async function nativeCase(runtime, input, synthetic = false, runRoot, protectedR
   const recordError = (stage, error, data) => {
     if (!diagnosticsEnabled || firstError) return;
     const message = typeof error?.message === "string" ? error.message : "";
-    const known = /^(?:ACP request failed \(-?\d+\)|ACP request timed out: (?:initialize|session\/(?:new|resume|close|prompt))|Unable to start agy ACP; check the agy executable|Antigravity request aborted|Unsupported Antigravity history version or layout|Invalid Antigravity import session ID)$/;
+    const known = /^(?:ACP (?:initialize|session\/(?:new|resume|close|prompt|set_model|set_config_option)) failed \(-?\d+\)|ACP request timed out: (?:initialize|session\/(?:new|resume|close|prompt))|Unable to start agy ACP; check the agy executable|Antigravity request aborted|Unsupported Antigravity history version or layout|Invalid Antigravity import session ID)$/;
     firstError = { stage, name: ["Error", "TypeError", "SyntaxError", "AbortError"].includes(error?.name) ? error.name : "unknown",
       ...(typeof error?.code === "number" || ["ENOENT", "EACCES", "EPERM"].includes(error?.code) ? { code: error.code } : {}),
       ...(known.test(message) ? { message } : { category: "unclassified" }) };

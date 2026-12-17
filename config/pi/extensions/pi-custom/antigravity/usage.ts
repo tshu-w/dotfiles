@@ -8,7 +8,7 @@ export type NativeContextIntegrity = { status: "intact" }
   | { status: "truncated"; generationIndex: number; reason: "max_token_limit" }
   | { status: "over_budget"; generationIndex: number; reason: "estimated_over_max" };
 export type NativeUsageSnapshot = Omit<NativeGenerationUsage, "index"> & {
-  generationIndex: number; totalTokens: number; generations: NativeGenerationUsage[]; contextIntegrity: NativeContextIntegrity;
+  generationIndex: number; totalTokens: number; generations: NativeGenerationUsage[]; contextIntegrity: NativeContextIntegrity; trailingEmpty?: true;
 };
 
 type Fields = Map<number, Array<{ wire: number; value: number | bigint | Buffer }>>;
@@ -190,8 +190,8 @@ export function createNativeUsageReader(profile: string, sessionId: string, serv
     }
   }
 
-  function snapshot(generations: ReturnType<typeof fresh>["generations"], selected: NativeGenerationUsage) {
-    const observed = generations.filter((r) => r.usage.index <= selected.index), present = new Set(observed.map((r) => r.usage.index));
+  function snapshot(generations: ReturnType<typeof fresh>["generations"], selected: NativeGenerationUsage, through = selected.index) {
+    const observed = generations.filter((r) => r.usage.index <= through), present = new Set(observed.map((r) => r.usage.index));
     const missing = missingGeneration ?? [...observedGenerations].find((i) => !present.has(i));
     const contextIntegrity: NativeContextIntegrity = missing !== undefined ? { status: "unknown", generationIndex: missing, reason: "missing_generation" }
       : observed.find((r) => r.context.status === "truncated")?.context ?? observed.find((r) => r.context.status === "over_budget")?.context
@@ -269,9 +269,13 @@ export function createNativeUsageReader(profile: string, sessionId: string, serv
     readCompletion(used: number): NativeUsageSnapshot {
       const res = transaction((db) => {
         if (!Number.isSafeInteger(used) || used < 0) notVerified("invalid ACP usage");
-        const { generations } = fresh(db, false), c = generations.filter((r) => total(r.usage) === used);
-        if (c.length !== 1 || c[0] !== generations.at(-1)) notVerified("no generation matches ACP usage");
-        return snapshot(generations, c[0]!.usage);
+        const { generations } = fresh(db, false), last = generations.at(-1)!;
+        // agy 1.5.31 can end a silent post-tool turn with an empty generation and no new ACP usage update.
+        const trailingEmpty = generations.length > 1 && total(last.usage) === 0 && last.steps.size === 0;
+        const rows = trailingEmpty ? generations.slice(0, -1) : generations, c = rows.filter((r) => total(r.usage) === used);
+        if (c.length !== 1 || c[0] !== rows.at(-1)) notVerified("no generation matches ACP usage");
+        const result = snapshot(generations, c[0]!.usage, last.usage.index);
+        return trailingEmpty ? { ...result, snapshot: { ...result.snapshot, trailingEmpty: true as const } } : result;
       });
       record(res.observed.map((row) => ({ index: row.usage.index, row })));
       return res.snapshot;

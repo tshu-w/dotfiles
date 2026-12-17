@@ -132,7 +132,9 @@ export async function createAcpConnection(cwd: string, callbacks: AcpCallbacks, 
         pending.delete(m.id); clearTimeout(entry.timer); entry.removeAbort?.();
         if (m.error) {
           const rc = m.error.code, code = Number.isSafeInteger(rc) || (typeof rc === "string" && /^-?\d{1,16}$/.test(rc)) ? rc : undefined;
-          entry.reject(Object.assign(new Error(isAuthenticationRequired({ code }) ? "Antigravity is not signed in. Run agy to sign in." : code === undefined ? "ACP request failed" : `ACP request failed (${code})`), { code }));
+          // Upstream text stays out of the message, which error classifiers read; only an invalid-params detail is kept apart.
+          const detail = Number(code) === -32602 && typeof m.error.message === "string" ? m.error.message.replace(/[\s\x00-\x1f\x7f]+/g, " ").trim().slice(0, 200) : "";
+          entry.reject(Object.assign(new Error(isAuthenticationRequired({ code }) ? "Antigravity is not signed in. Run agy to sign in." : `ACP ${entry.method} failed${code === undefined ? "" : ` (${code})`}`), { code, ...(detail ? { detail } : {}) }));
         } else entry.resolve(m.result);
       }
     } catch { close(new Error("Invalid ACP message or update callback failed")); }

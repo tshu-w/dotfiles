@@ -408,6 +408,19 @@ test('completion requires unique arithmetic candidate and that candidate must be
   unknown(()=>f.reader.readCompletion(3055));unknown(()=>f.reader.readCompletion(999));
   f.state.generations[1]=gen(1,2110,935,10);unknown(()=>f.reader.readCompletion(3055));
 });
+test('a trailing zero-usage generation without steps completes on the preceding generation and keeps its own context',()=>{
+  const f=started();seed(f,{context:contextMetadata()});f.reader.readTool('fixture',{fixtureVersion:1},false);
+  f.state.generations.push(gen(1,0,0,0,{steps:[],context:contextMetadata()}));
+  const done=f.reader.readCompletion(3055);
+  assert.equal(done.trailingEmpty,true);assert.equal(done.generationIndex,0);assert.equal(done.contextIntegrity.status,'intact');
+  assert.deepEqual(done.generations.map(g=>g.index),[0,1]);
+  f.state.generations[1]=gen(1,0,0,0,{steps:[],context:contextMetadata({estimated:512927,maximum:512000})});
+  assert.equal(f.reader.readCompletion(3055).contextIntegrity.status,'over_budget');
+  f.state.generations[1]=gen(1,0,0,0,{steps:[],context:field(2,2)});
+  assert.equal(f.reader.readCompletion(3055).contextIntegrity.status,'truncated');
+  f.state.generations[1]=gen(1,0,0,0,{steps:[3],context:contextMetadata()});
+  unknown(()=>f.reader.readCompletion(3055));
+});
 test('prompt baseline excludes old rows and cannot reuse a previous prompt measurement',()=>{
   const f=fixture();f.state.generations=[gen(0)];f.state.steps=tools();const r=f.make();r.beginPrompt();unknown(()=>r.readCompletion(3055));
   f.state.generations.push(gen(1,2214,935,10));assert.equal(r.readCompletion(3159).generations.length,1);

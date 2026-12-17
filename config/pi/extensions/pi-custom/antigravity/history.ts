@@ -12,7 +12,9 @@ const PNG_MAGIC = Buffer.from("89504e470d0a1a0a", "hex");
 
 export function splitPromptText(text: string): string[] {
   if (text.length * 3 <= MAX_PROMPT_TEXT_BYTES || Buffer.byteLength(text, "utf8") <= MAX_PROMPT_TEXT_BYTES) return [text];
-  const bytes = Buffer.from(text, "utf8"), chunks: string[] = [];
+  const bytes = Buffer.from(text, "utf8"), chunks: string[] = [], trimmed = text.trimEnd();
+  // The last chunk is sent as the prompt: it starts no later than the last non-whitespace character.
+  const tail = trimmed ? Buffer.byteLength(trimmed) - Buffer.byteLength([...trimmed.slice(-2)].at(-1)!) : bytes.length;
   for (let start = 0; start < bytes.length;) {
     if (bytes.length - start <= MAX_PROMPT_TEXT_BYTES) { chunks.push(bytes.subarray(start).toString("utf8")); break; }
     let end = start + MAX_PROMPT_TEXT_BYTES;
@@ -22,6 +24,7 @@ export function splitPromptText(text: string): string[] {
       const prev = bytes[p - 1] === 0x0d ? p - 2 : p - 1;
       if (prev >= start && bytes[prev] === 0x0a) { end = p + 1; break; }
     }
+    if (end > tail && tail > start) end = tail;
     chunks.push(bytes.subarray(start, end).toString("utf8")); start = end;
   }
   return chunks;

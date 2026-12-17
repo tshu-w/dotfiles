@@ -84,6 +84,11 @@ function checkedPromptBytes(prompt: any[]): number {
   if (bytes > MAX_PROMPT_TEXT_BYTES) throw new Error(PROMPT_TOO_LONG);
   return bytes;
 }
+const validBase64 = (data: string) => data.length > 0 && data.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(data);
+function requirePromptInput(prompt: any[]) {
+  const image = (b: any) => typeof b.mimeType === "string" && b.mimeType.length > 0 && typeof b.data === "string" && validBase64(b.data.replace(/\s+/g, ""));
+  if (prompt.some((b) => b.type === "image" && !image(b)) || !prompt.some((b) => b.type === "image" || b.text.trim().length > 0)) throw new Error("Antigravity cannot send an empty or invalid prompt.");
+}
 
 type ContextFailure = Exclude<NativeContextIntegrity, { status: "intact" }>;
 export type ContextDiagnostic = { nativeSessionId: string; generationIndex: number; reason: ContextFailure["reason"]; phase: "tool" | "completion" };
@@ -109,7 +114,7 @@ export function createAntigravityBridge(options: {
   let history: any[] = [], historyDigest: string | undefined, stream: AssistantMessageEventStream | undefined, streamRevision = 0, output: AssistantMessage | undefined;
   let request: SimpleStreamOptions = {}, model: Model<any>, prompting = false, toolDelivered = false, handingOver = false, holdingTools = false, steerEpoch = 0;
   let stopping: Promise<void> | undefined, opening: { controller: AbortController; done: Promise<void> } | undefined;
-  let promptUsage: { used?: number; ordinal: number } | undefined, promptResponse: Promise<any> | undefined;
+  let promptUsage: { used?: number; ordinal: number; steerEpoch: number } | undefined, promptResponse: Promise<any> | undefined;
   let usageReader: ReturnType<typeof createNativeUsageReader> | undefined, contextSampler: ReturnType<typeof setInterval> | undefined;
   let publishedGeneration: number | undefined, publishedOrdinal = 0, reportedUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   let generation = 0, queue: Promise<void> = Promise.resolve(), tools: PendingTool[] = [], removeAbort: (() => void) | undefined, openBlock: number | undefined;
@@ -271,7 +276,7 @@ export function createAntigravityBridge(options: {
       if (currentPrompt.some((b) => b.type !== "text")) throw new Error(PROMPT_TOO_LONG);
       const text = currentPrompt.map((b) => b.text).join("");
       if (!text.isWellFormed()) throw new Error("Antigravity cannot import this history. Compact with another model or start a new conversation.");
-      chunks = splitPromptText(text); reset();
+      requirePromptInput(currentPrompt); chunks = splitPromptText(text); requirePromptInput([{ type: "text", text: chunks.at(-1)! }]); reset();
     }
 
     const epoch = generation; model = selected; request = settings; stream = target; streamRevision++; output = outputFor(selected);
@@ -311,6 +316,7 @@ export function createAntigravityBridge(options: {
       const prepared = projection.length && (boundary < messages.length || continuing) ? prepareHistory(projection) : undefined;
       if (!continuing && boundary === messages.length && messages.at(-1)?.role === "toolResult") throw new Error("Antigravity cannot resume from a tool result. Send a new message to continue.");
       if (!prepared) throw new Error("Antigravity cannot import this history. Compact with another model or start a new conversation.");
+      if (!chunks) requirePromptInput(currentPrompt);
       if (!owner) throw new Error("Antigravity history import requires a Pi session ID.");
       if (!root) throw new Error("Antigravity history storage is unavailable.");
       const path = join(root, "antigravity-cli"), conversations = join(path, "conversations"), incompatible = new Error("Antigravity history storage layout is unsupported.");
@@ -358,6 +364,9 @@ export function createAntigravityBridge(options: {
       if (typeof session?.sessionId !== "string" || !session.sessionId || (resumeId && session.sessionId !== resumeId)) throw new Error("Antigravity returned an invalid session ID");
       sessionId = session.sessionId;
       const modelSel = session.configOptions?.find((o: any) => o.category === "model" || o.id === "model");
+      const choices = Array.isArray(modelSel?.options) ? modelSel.options.flatMap((o: any) => Array.isArray(o.options) ? o.options : [o]).map((o: any) => o.value) : [];
+      const advertised = choices.length ? choices : Array.isArray(session.models?.availableModels) ? session.models.availableModels.map((m: any) => m.modelId) : [];
+      if (advertised.length && !advertised.includes(selected.id)) throw new Error(`Antigravity does not support model "${selected.id}"`);
       const selectedModel = modelSel ? await active.request("session/set_config_option", { sessionId, configId: modelSel.id, value: selected.id }) : await active.request("session/set_model", { sessionId, modelId: selected.id });
       if (settings.reasoning) {
         const thinkSel = (selectedModel.configOptions ?? session.configOptions)?.find((o: any) => o.category === "thought_level" || o.id === "thinking_level");
@@ -380,11 +389,11 @@ export function createAntigravityBridge(options: {
     }
     const unseen = steer ? suffix.slice(1) : restored ? messages.slice(restored.historyLength) : importedLength ? messages.slice(importedLength) : fresh ? messages : suffix;
     setHistory(structuredClone(messages)); prompting = true;
-    if (!steer) { toolDelivered = false; promptUsage = { ordinal: 0 }; publishedGeneration = undefined; publishedOrdinal = 0; reportedUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }; }
+    if (!steer) { toolDelivered = false; promptUsage = { ordinal: 0, steerEpoch }; publishedGeneration = undefined; publishedOrdinal = 0; reportedUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }; }
     let response: any, sent: Promise<any> | undefined;
     try {
       const prompt = chunks ? [{ type: "text", text: chunks.at(-1)! }] : continuing ? currentPrompt : promptContent(unseen);
-      checkedPromptBytes(prompt);
+      checkedPromptBytes(prompt); requirePromptInput(prompt);
       if (prompt.some((b) => b.type === "image") && connection!.initialized.agentCapabilities.promptCapabilities?.image !== true) throw new Error("Antigravity ACP does not support image prompts");
       if ((!settings.sessionId || settings.sessionId === owner) && importedLosses && Object.values(importedLosses).some((n) => n > 0)) options.onImport?.(importedLosses);
       if (!steer) { const r = usageReader!; r.beginPrompt(); contextSampler = setInterval(() => r.observeContext(), 250).unref(); }
@@ -410,7 +419,11 @@ export function createAntigravityBridge(options: {
       if (promptUsage?.used === undefined) throw new Error(`${NOT_VERIFIED}: no ACP usage update`);
       const snapshot = usageReader!.readCompletion(promptUsage.used), u = response.usage;
       const acp = u ? Object.fromEntries(["inputTokens", "outputTokens", "cachedReadTokens", "cachedWriteTokens", "thoughtTokens", "totalTokens"].map((k) => [k, Number.isSafeInteger(u[k]) && u[k] >= 0 ? u[k] : null])) : undefined;
-      publishUsage(snapshot, "acp_used", acp); requireIntactContext(snapshot, "completion");
+      if (snapshot.trailingEmpty) {
+        requireIntactContext(snapshot, "completion");
+        if (output.content.length || !toolDelivered || promptUsage.steerEpoch !== steerEpoch || snapshot.generationIndex !== publishedGeneration) throw new Error(`${NOT_VERIFIED}: trailing empty generation`);
+        publishUsage(snapshot, "native_generation", acp);
+      } else { publishUsage(snapshot, "acp_used", acp); requireIntactContext(snapshot, "completion"); }
     } catch (error) { return void await failContext(error); }
     prompting = false; promptUsage = undefined;
     if (response.stopReason === "refusal" || response.stopReason === "max_turn_requests") reset(new Error(`Antigravity stopped: ${response.stopReason}`));

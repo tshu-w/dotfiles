@@ -225,6 +225,7 @@ const importedHistory = () => [user("prior"), assistantText("old answer"), user(
 test("long first prompts preserve ASCII, Chinese, multibyte text and separators in one active request", async (t) => {
   for (const inputs of [
     ["x".repeat(184998) + "FINAL instruction crosses the split"],
+    ["x".repeat(185000) + "\n"],
     ["中文".repeat(40000)],
     ["😀".repeat(50000)],
     ["a".repeat(180000) + "\r\n\r\n", "中".repeat(4000) + "\n\nEND instruction"],
@@ -857,6 +858,58 @@ test("missing or stale used observations cannot publish an occupancy pair or ret
     assert.equal(ai.isRetryableAssistantError(answer), false);
     assert.equal(ai.isContextOverflow(answer, model.contextWindow), false);
     assert.equal(first.connection.prompts.length, 1);
+  }
+});
+
+test("a trailing empty generation ends only a silent post-tool turn, after its context checks", async (t) => {
+  const toolRow = { index: 0, input: 1, output: 0, cacheRead: 0, cacheWrite: 0 }, emptyRow = { index: 1, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  for (const phase of ["silent", "text", "no-tool", "steer", "truncated", "over_budget"]) {
+    const lastIntegrity = phase === "truncated" ? { status: "truncated", generationIndex: 1, reason: "max_token_limit" }
+      : phase === "over_budget" ? { status: "over_budget", generationIndex: 1, reason: "estimated_over_max" } : undefined;
+    const h = harness(t, undefined, {}, { omitUsageUpdate: true, lastIntegrity, usageReader: () => ({
+      beginPrompt() {}, observeContext() {},
+      readTool: () => ({ ...toolRow, generationIndex: 0, totalTokens: 1, generations: [toolRow], contextIntegrity: { status: "intact" } }),
+      readCompletion: () => ({ ...toolRow, generationIndex: 0, totalTokens: 1, generations: [toolRow, emptyRow], contextIntegrity: lastIntegrity ?? { status: "intact" }, trailingEmpty: true }),
+    }) });
+    const messages = [user("tool")], first = await started(h, messages);
+    first.connection.handlers.update({ sessionId: first.connection.sessionId, update: { sessionUpdate: "usage_update", used: 1 } });
+    let stream = first.stream;
+    if (phase !== "no-tool") {
+      const reply = first.connection.handlers.tool("echo", { value: "done" }), answer = await stream.result();
+      stream = h.stream([...messages, answer, toolResult(answer), ...(phase === "steer" ? [user("steer")] : [])]);
+      if (phase === "steer") { await until(() => first.connection.prompts.length === 2); first.connection.prompts[0].resolve({ stopReason: "end_turn" }); }
+      await reply;
+    }
+    if (phase === "text") first.connection.chunk("done");
+    first.connection.finish();
+    const answer = await stream.result();
+    if (phase === "silent") {
+      assert.equal(answer.stopReason, "stop");
+      assert.deepEqual(answer.content, []);
+      assert.equal(answer.usage.totalTokens, 0);
+      assert.deepEqual(answer.usage.antigravity.raw, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+      assert.equal(first.connection.closed, false);
+    } else if (lastIntegrity) {
+      assert.equal(answer.stopReason, "error", phase);
+      assert.equal(ai.isContextOverflow(answer, model.contextWindow), true, phase);
+      assert.equal(first.connection.closed, true, phase);
+    } else {
+      assert.equal(answer.errorMessage, "Antigravity turn not verified: trailing empty generation", phase);
+      assert.equal(ai.isRetryableAssistantError(answer), false, phase);
+      assert.equal(first.connection.closed, true, phase);
+    }
+  }
+});
+
+test("empty or invalid prompts fail before a native history import or prompt", async (t) => {
+  for (const contents of [[""], ["", ""], [" \n"], [[{ type: "image", data: "", mimeType: "image/png" }]], [[{ type: "text", text: "look" }, { type: "image", data: "AAAA" }]],
+    [[{ type: "text", text: "look" }, { type: "image", data: "not base64!", mimeType: "image/png" }]], [" ".repeat(185001)], ["x" + " ".repeat(185000)]]) {
+    const h = importFixture(t), answer = await h.stream([...importedHistory().slice(0, -1), ...contents.map(user)], h.settings).result();
+    assert.equal(answer.errorMessage, "Antigravity cannot send an empty or invalid prompt.");
+    assert.equal(h.databases.length, 0);
+    const live = harness(t), failed = await live.stream(contents.map(user)).result();
+    assert.equal(failed.errorMessage, "Antigravity cannot send an empty or invalid prompt.");
+    assert.equal(live.connections[0]?.prompts.length ?? 0, 0);
   }
 });
 
@@ -2225,7 +2278,7 @@ test("missing system-prompt or HTTP MCP support fails before session creation", 
 });
 
 test("prompt capabilities are required only for the content actually sent", async (t) => {
-  const image = [user([{ type: "image", mimeType: "image/png", data: "IMAGE" }])];
+  const image = [user([{ type: "image", mimeType: "image/png", data: "AA==" }])];
   for (const [messages, promptCapabilities, error] of [
     [image, {}, /image prompts/],
     [image, { image: true }, null],
@@ -2294,6 +2347,21 @@ test("selected catalog IDs reach modern and legacy ACP model selection before pr
       : { method: "session/set_model", params: { sessionId: "session-1", modelId: "advertised-id" } });
     connection.chunk("hello"); connection.finish();
     assert.equal((await stream.result()).stopReason, "stop");
+  }
+  for (const [session, advertised] of [[{ configOptions: [{ id: "model", category: "model", options: [{ group: "Gemini", options: [{ value: "gemini-other" }] }] }] }, false],
+    [{ configOptions: [{ id: "model", category: "model", options: [] }], models: { availableModels: [{ modelId: "gemini-other" }] } }, false],
+    [{ configOptions: [{ id: "model", category: "model", options: [] }], models: { availableModels: [{ modelId: model.id }] } }, true],
+    [{ configOptions: [{ id: "model", category: "model", options: {} }] }, true]]) {
+    const h = harness(t, undefined, session), stream = h.stream([user("hello")]);
+    if (advertised) {
+      await until(() => h.connections[0]?.prompts.length > 0);
+      assert.equal(h.connections[0].calls.find(call => call.method === "session/set_config_option").params.value, model.id);
+      h.connections[0].chunk("hello"); h.connections[0].finish();
+      assert.equal((await stream.result()).stopReason, "stop");
+    } else {
+      assert.equal((await stream.result()).errorMessage, `Antigravity does not support model "${model.id}"`);
+      assert.equal(h.connections[0].calls.some(call => call.method === "session/set_config_option"), false);
+    }
   }
 });
 
@@ -2695,7 +2763,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     send({id:m.id,result:{ok:true}});
   } else if (m.method === 'crash') { process.stderr.write('secret-stderr'); process.exit(9); }
   else if (m.method === 'invalid') process.stdout.write('not-json\\n');
-  else if (m.method === 'error') send({id:m.id,error:{code:m.params.code ?? -32000,message:'secret-upstream'}});
+  else if (m.method === 'error') send({id:m.id,error:{code:m.params.code ?? -32000,message:m.params.message ?? 'secret-upstream'}});
   else if (m.method === 'hang') send({method:'session/update',params:{hanging:true}});
   else send({id:m.id,result:m.params});
 });
@@ -2824,7 +2892,9 @@ test("forwards updates, cancels permissions and denies all filesystem and termin
   assert.deepEqual(replies[0], { jsonrpc: "2.0", id: "agent-0", result: { outcome: { outcome: "cancelled" } } });
   for (const reply of replies.slice(1)) assert.equal(reply.error.code, -32601);
   await assert.rejects(connection.request("error", {}), { code: -32000, message: "Antigravity is not signed in. Run agy to sign in." });
-  await assert.rejects(connection.request("error", { code: -32603 }), { code: -32603, message: "ACP request failed (-32603)" });
+  await assert.rejects(connection.request("error", { code: -32603 }), { code: -32603, message: "ACP error failed (-32603)" });
+  await assert.rejects(connection.request("error", { code: -32602, message: ` Invalid params:\n\tprompt ${"x".repeat(300)}` }),
+    { code: -32602, message: "ACP error failed (-32602)", detail: `Invalid params: prompt ${"x".repeat(177)}` });
   assert.deepEqual(await connection.request("echo", { still: "alive" }), { still: "alive" });
 });
 
@@ -3157,7 +3227,7 @@ test("native refresh failures warn using structured authentication codes without
       id: "catalog-error-test", cwd: process.cwd(), notices,
     });
     const message = code === -32000 ? "Antigravity is not signed in. Run agy to sign in."
-      : expectedCode === undefined ? "ACP request failed" : `ACP request failed (${expectedCode})`;
+      : expectedCode === undefined ? "ACP session/new failed" : `ACP session/new failed (${expectedCode})`;
     await assert.rejects(config.refreshModels(context({ allowNetwork: true })), { code: expectedCode, message });
     assert.deepEqual(notices, [[`Could not refresh Antigravity models (${code === -32000 ? "agy is not signed in" : message}).`, "warning"]]);
     assert.ok(!notices[0][0].includes("secret-upstream"));
