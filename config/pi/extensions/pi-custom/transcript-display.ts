@@ -7,7 +7,7 @@ import type { AssistantMessage, TextContent } from "@earendil-works/pi-ai";
 
 interface DisplayMode {
   chatContainer: Container; toolOutputExpanded: boolean; outputPad: number;
-  session: { isStreaming: boolean; sessionManager?: { getLeafId(): string | null; getBranch(): { type: string; message?: unknown }[] } };
+  session: { isStreaming: boolean; getActiveToolNames?(): string[]; sessionManager?: { getLeafId(): string | null; getBranch(): { type: string; message?: unknown }[] } };
   ui: { requestRender(force?: boolean): void }; setToolsExpanded(expanded: boolean): void; showStatus(message: string): void;
 }
 type DisplayPrototype = { toggleToolOutputExpansion(this: DisplayMode): void; renderInitialMessages(this: DisplayMode): void; rebuildChatFromMessages(this: DisplayMode): void };
@@ -19,6 +19,42 @@ type AssistantView = {
 
 const FAILED = new Set(["error", "aborted", "length"]);
 const VIEWS = Symbol.for("pi-custom.transcript-display.views");
+const CONTROL = Symbol.for("pi-custom.transcript-display.control");
+type View = { render(width: number): readonly string[]; handleMouse(event: unknown): unknown; invalidate(): void };
+type Hook = "render" | "handleMouse" | "invalidate";
+type Control = { view?: View; release(): void };
+
+// Wraps the chat's renderer once and switches views through `view`, so a wrapper another extension installs later
+// stays in the chain across toggles. Each hook is unwound on shutdown only while still outermost, and one that another
+// extension unwound since, by restoring what it wrapped or the prototype's, is wrapped anew.
+function control(chat: Container): Control {
+  const host = chat as Container & { [CONTROL]?: Control & { attach(): void } };
+  const ctl = host[CONTROL] ??= (() => {
+    const hooks = new Map<Hook, { inner: any; wrapper?: (...args: any[]) => any }>();
+    const self: Control & { attach(): void } = {
+      attach() {
+        const proto = Object.getPrototypeOf(chat);
+        for (const key of ["render", "handleMouse", "invalidate"] as const) {
+          const hook = hooks.get(key), current = chat[key];
+          if (hook?.wrapper && Object.hasOwn(chat, key) && current !== hook.inner && current !== proto?.[key]) continue;
+          const inner = current as any;
+          const wrapper = key === "render" ? function (this: Container, width: number) { return self.view ? self.view.render(width) : inner.call(this, width); }
+            : key === "handleMouse" ? function (this: Container, event: unknown) { return self.view ? self.view.handleMouse(event) : inner?.call(this, event); }
+            : function (this: Container) { inner.call(this); self.view?.invalidate(); };
+          hooks.set(key, { inner, wrapper });
+          (chat as any)[key] = wrapper;
+        }
+      },
+      release() {
+        self.view = undefined;
+        for (const [key, hook] of hooks) if (chat[key] === hook.wrapper) { (chat as any)[key] = hook.inner; hook.wrapper = undefined; }
+      },
+    };
+    return self;
+  })();
+  ctl.attach();
+  return ctl;
+}
 
 function elapsed(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000));
@@ -30,13 +66,13 @@ const spokeInEntry = (e: { type: string; message?: any }) => e.type === "message
 
 function compactTranscript(mode: DisplayMode, getTheme: () => Theme): () => void {
   mode.setToolsExpanded(false);
-  const chat = mode.chatContainer, { render, handleMouse, invalidate } = chat, projection = new Container();
+  const chat = mode.chatContainer, projection = new Container();
   const assistants = new WeakMap<Component, { texts: string[]; stopReason: AssistantMessage["stopReason"]; errorMessage: AssistantMessage["errorMessage"]; isStreaming: boolean; outputPad: number; component: AssistantMessageComponent }>();
   const streamed = new WeakSet<Component>(), finished = new WeakMap<Component, number>();
   let ruleCache = new Map<string, Text>(), ruleCacheWidth = -1, ruleCachePad = -1, ruleCacheTheme: Theme | undefined;
   let spokeInBranch = false, read = 0, lastRead: unknown, leaf: string | null | undefined;
 
-  chat.render = (width) => {
+  const view: View = { render(width) {
     projection.clear();
     const children = chat.children, len = children.length, streaming = mode.session.isStreaming, sessions = mode.session.sessionManager;
     if (sessions && sessions.getLeafId() !== leaf) {
@@ -47,7 +83,7 @@ function compactTranscript(mode: DisplayMode, getTheme: () => Theme): () => void
       read = branch.length; lastRead = branch.at(-1);
     }
     const isRecovered = new Uint8Array(len);
-    let hasLater = 0, spoken = spokeInBranch;
+    let hasLater = 0, spoken = spokeInBranch || !!mode.session.getActiveToolNames?.().includes("message_user");
     for (let i = len - 1; i >= 0; i--) {
       isRecovered[i] = hasLater;
       const c = children[i]!;
@@ -75,7 +111,8 @@ function compactTranscript(mode: DisplayMode, getTheme: () => Theme): () => void
         if (m.content.some((p) => p.type === "text" && p.text.trim()) && (!FAILED.has(m.stopReason) || isRecovered[i])) turn.push(c);
       }
     }
-    if (!streaming) finish();
+    // Once replies go through message_user, plain texts fold while they stream too.
+    if (!streaming || spoken) finish();
 
     const running = streaming ? last : undefined, theme = getTheme(), key = keyText("app.tools.expand"), nextRules = new Map<string, Text>();
     if (width !== ruleCacheWidth || mode.outputPad !== ruleCachePad || theme !== ruleCacheTheme) {
@@ -140,37 +177,43 @@ function compactTranscript(mode: DisplayMode, getTheme: () => Theme): () => void
     fold(true);
     ruleCache = nextRules;
     return projection.render(width);
-  };
-  chat.handleMouse = (e) => projection.handleMouse(e);
-  chat.invalidate = () => { invalidate.call(chat); projection.invalidate(); ruleCache.clear(); };
-  return () => { chat.render = render; chat.handleMouse = handleMouse; chat.invalidate = invalidate; };
+  }, handleMouse: (e) => projection.handleMouse(e as Parameters<Container["handleMouse"]>[0]),
+  invalidate() { projection.invalidate(); ruleCache.clear(); } };
+  const ctl = control(chat);
+  ctl.view = view;
+  return () => { if (ctl.view === view) ctl.view = undefined; };
 }
 
 export function installTranscriptDisplay(prototype: DisplayPrototype, getTheme: () => Theme): () => void {
-  const original = prototype.toggleToolOutputExpansion, compact = new Map<DisplayMode, () => void>(), initialized = new WeakSet<DisplayMode>();
+  // Each mode seen, with how to leave the compact view while it is on; handed to the next install on reload.
+  const original = prototype.toggleToolOutputExpansion, modes = new Map<DisplayMode, (() => void) | undefined>();
   const views = (prototype as { [VIEWS]?: Map<DisplayMode, boolean> })[VIEWS] ??= new Map();
-  for (const [mode, compacted] of views) { initialized.add(mode); if (compacted) compact.set(mode, compactTranscript(mode, getTheme)); }
+  for (const [mode, compacted] of views) modes.set(mode, compacted ? compactTranscript(mode, getTheme) : undefined);
   views.clear();
   const restoreRenderers = (["renderInitialMessages", "rebuildChatFromMessages"] as const).map((name) => {
     const fn = prototype[name];
-    function wrapped(this: DisplayMode) { if (!initialized.has(this)) { initialized.add(this); compact.set(this, compactTranscript(this, getTheme)); } return fn.call(this); }
+    function wrapped(this: DisplayMode) { if (!modes.has(this)) modes.set(this, compactTranscript(this, getTheme)); return fn.call(this); }
     prototype[name] = wrapped;
     return () => { if (prototype[name] === wrapped) prototype[name] = fn; };
   });
   function toggle(this: DisplayMode) {
     const showStatus = this.showStatus; this.showStatus = () => {};
     try {
-      const restore = compact.get(this);
-      if (restore) { restore(); compact.delete(this); this.setToolsExpanded(false); }
-      else if (this.toolOutputExpanded) compact.set(this, compactTranscript(this, getTheme));
+      const restore = modes.get(this);
+      if (restore) { restore(); modes.set(this, undefined); this.setToolsExpanded(false); }
+      else if (this.toolOutputExpanded) modes.set(this, compactTranscript(this, getTheme));
       else original.call(this);
     } finally { this.showStatus = showStatus; }
     this.ui.requestRender(true);
   }
   prototype.toggleToolOutputExpansion = toggle;
   return () => {
-    for (const [mode, restore] of compact) { views.set(mode, true); restore(); }
-    compact.clear();
+    for (const [mode, restore] of modes) {
+      views.set(mode, !!restore);
+      restore?.();
+      (mode.chatContainer as Container & { [CONTROL]?: Control })[CONTROL]?.release();
+    }
+    modes.clear();
     for (const r of restoreRenderers) r();
     if (prototype.toggleToolOutputExpansion === toggle) prototype.toggleToolOutputExpansion = original;
   };

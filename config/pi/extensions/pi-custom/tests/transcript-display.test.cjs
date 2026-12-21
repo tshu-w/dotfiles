@@ -409,3 +409,112 @@ test("compact view keeps errors, supports rebuilt history, and restores on shutd
   mode.toggleToolOutputExpansion();
   assert.equal(mode.toolOutputExpanded, true);
 });
+
+test("Ctrl+O keeps render wrappers installed before and after it in the chain", async (t) => {
+  const { mode, chat, editor, uninstall, reinstall, render, makeTool } = await setup(t);
+  const wrap = (tag) => {
+    const inner = chat.render;
+    const outer = function (width) { return [...inner.call(this, width), tag]; };
+    chat.render = outer;
+    return outer;
+  };
+  const before = wrap("[before]");
+  chat.addChild(makeTool("read", "1"));
+  mode.renderInitialMessages();
+  const after = wrap("[after]");
+  const views = [];
+  for (let i = 0; i < 6; i++) {
+    const text = render();
+    views.push(/1 step: read/.test(text) ? "compact" : mode.toolOutputExpanded ? "expanded" : "collapsed");
+    assert.equal(chat.render, after);
+    // The outer wrapper runs last and the inner one sits under pi-custom in every view.
+    assert.match(text, /\[after\]$/);
+    assert.equal((text.match(/\[before\]/g) || []).length, views.at(-1) === "compact" ? 0 : 1);
+    editor.handleInput("\x0f");
+  }
+  assert.deepEqual(views, ["compact", "collapsed", "expanded", "compact", "collapsed", "expanded"]);
+  // A reload while not outermost leaves the chain intact and does not wrap twice.
+  editor.handleInput("\x0f");
+  uninstall();
+  assert.equal(chat.render, after);
+  assert.match(render(), /\[before\]\n\[after\]$/);
+  reinstall();
+  mode.toolOutputExpanded = true;
+  mode.toggleToolOutputExpansion();
+  assert.match(render(), /1 step: read[^[]*\[after\]$/);
+  assert.equal(chat.render, after);
+  chat.render = before;
+});
+
+test("with message_user, the running turn folds plain texts while they stream", async (t) => {
+  const { mode, chat, render, makeTool, makeUser, AssistantMessageComponent } = await setup(t);
+  const said = makeTool("message_user", "2");
+  said.updateResult({ content: [{ type: "text", text: "Told the user" }], details: { toUser: { text: "Told the user" } } });
+  const failed = message([], "error");
+  failed.errorMessage = "Unrecovered failure";
+  chat.addChild(makeUser("Question", new Date(0).toISOString()));
+  chat.addChild(new AssistantMessageComponent(message([{ type: "text", text: "Thinking aloud" }])));
+  chat.addChild(makeTool("read", "1"));
+  const streaming = new AssistantMessageComponent();
+  streaming.updateContent(message([{ type: "text", text: "Streaming text" }], "pending"), true);
+  chat.addChild(streaming);
+  mode.renderInitialMessages();
+  mode.session.isStreaming = true;
+  // Without message_user, the running turn shows its texts as before.
+  let text = render();
+  assert.match(text, /Thinking aloud[\s\S]*Streaming text/);
+  // An active message_user tool folds them before anything was said through it.
+  let active = ["read", "message_user"];
+  mode.session.getActiveToolNames = () => active;
+  text = render();
+  assert.doesNotMatch(text, /Thinking aloud|Streaming text/);
+  assert.match(text, /1 step: read/);
+  // What was said, and a failure nothing recovered from, still show.
+  active = ["read"];
+  chat.addChild(said);
+  chat.addChild(new AssistantMessageComponent(failed));
+  text = render();
+  assert.doesNotMatch(text, /Thinking aloud|Streaming text/);
+  assert.match(text, /Told the user[\s\S]*Unrecovered failure/);
+});
+
+test("a reload keeps an expanded view expanded and rewraps a chain another extension unwound", async (t) => {
+  const { mode, chat, editor, uninstall, reinstall, render, makeTool } = await setup(t);
+  chat.addChild(makeTool("read", "1"));
+  mode.renderInitialMessages();
+  editor.handleInput("\x0f");
+  assert.doesNotMatch(render(), /1 step: read/);
+  uninstall();
+  reinstall();
+  mode.rebuildChatFromMessages();
+  assert.doesNotMatch(render(), /1 step: read/, "an expanded view stays expanded after a reload");
+  mode.toolOutputExpanded = true;
+  mode.toggleToolOutputExpansion();
+  assert.match(render(), /1 step: read/);
+  // Another extension wraps on top, pi-custom reloads under it, then the other one unwinds to the prototype's renderer.
+  for (const unwind of [() => { delete chat.render; }, (inner) => { chat.render = inner; }]) {
+    const inner = chat.render;
+    chat.render = function (width) { return [...inner.call(this, width), "[outer]"]; };
+    uninstall();
+    unwind(Object.getPrototypeOf(chat).render);
+    reinstall();
+    assert.match(render(), /1 step: read/, "the compact view is back in the chain after a reload");
+    assert.doesNotMatch(render(), /\[outer\]/);
+  }
+  // The same with a wrapper under pi-custom, when all of them are unwound by assigning the prototype's renderer.
+  uninstall();
+  const below = chat.render;
+  chat.render = function (width) { return [...below.call(this, width), "[inner]"]; };
+  reinstall();
+  const top = chat.render;
+  chat.render = function (width) { return [...top.call(this, width), "[outer]"]; };
+  uninstall();
+  chat.render = Object.getPrototypeOf(chat).render;
+  reinstall();
+  assert.match(render(), /1 step: read/);
+  assert.doesNotMatch(render(), /\[inner\]|\[outer\]/);
+  // Hooks the other extensions never wrapped were rewrapped in place, so a shutdown unwinds each to the prototype's.
+  uninstall();
+  const proto = Object.getPrototypeOf(chat);
+  for (const key of ["render", "handleMouse", "invalidate"]) assert.equal(chat[key], proto[key], key);
+});
