@@ -1,0 +1,46 @@
+#!/bin/sh
+# Runs a Node program under a copy of Homebrew's node named after the program, so that
+# tools identifying processes by executable (Activity Monitor, lsof, and proc_pidpath in
+# Surge or Little Snitch) show it by that name instead of node.
+set -e
+
+case "$(basename "$0")" in
+  pi)
+    as=pi
+    script=/opt/homebrew/opt/pi-coding-agent/libexec/bin/pi
+    # As Homebrew's own pi wrapper sets it.
+    export PI_SKIP_VERSION_CHECK=1
+    ;;
+  pd|pi-agents)
+    as=pi-agents
+    script=/opt/homebrew/bin/$(basename "$0")
+    ;;
+  *)
+    echo "node-exec: unsupported command: $(basename "$0")" >&2
+    exit 1
+    ;;
+esac
+
+node=$(realpath /opt/homebrew/bin/node)
+prefix=${node%/bin/node}
+cache_root=${XDG_CACHE_HOME:-$HOME/.cache}/node-bin/$as
+dir=$cache_root/${prefix##*/}
+bin=$dir/bin/$as
+
+if [ ! -x "$bin" ]; then
+  # node loads libnode through @loader_path/../lib. A clone keeps working after brew
+  # cleanup removes the original, until a newer node replaces this copy.
+  mkdir -p "$dir/bin" "$dir/lib"
+  for lib in "$prefix"/lib/libnode.*.dylib; do
+    cp -c "$lib" "$dir/lib/" 2>/dev/null || cp "$lib" "$dir/lib/"
+  done
+  tmp=$(mktemp "$dir/bin/.$as.XXXXXX")
+  cp "$node" "$tmp"
+  chmod 755 "$tmp"
+  mv -f "$tmp" "$bin"
+  for old in "$cache_root"/*; do
+    [ "$old" = "$dir" ] || rm -rf "$old"
+  done
+fi
+
+exec "$bin" "$script" "$@"
