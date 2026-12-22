@@ -29,10 +29,13 @@ bin=$dir/bin/$as
 
 if [ ! -x "$bin" ]; then
   # node loads libnode through @loader_path/../lib. A clone keeps working after brew
-  # cleanup removes the original, until a newer node replaces this copy.
+  # cleanup removes the original, until a newer node replaces this copy. Copies go
+  # in under names of their own, as several first runs may copy at once.
   mkdir -p "$dir/bin" "$dir/lib"
   for lib in "$prefix"/lib/libnode.*.dylib; do
-    cp -c "$lib" "$dir/lib/" 2>/dev/null || cp "$lib" "$dir/lib/"
+    tmp=$dir/lib/.${lib##*/}.$$
+    cp -c "$lib" "$tmp" 2>/dev/null || cp "$lib" "$tmp"
+    mv -f "$tmp" "$dir/lib/${lib##*/}"
   done
   tmp=$(mktemp "$dir/bin/.$as.XXXXXX")
   cp "$node" "$tmp"
