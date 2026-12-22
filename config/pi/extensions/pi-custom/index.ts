@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext, KeybindingsManager } from "@earendil-works/pi-coding-agent";
 import { CustomEditor, DefaultPackageManager, getAgentDir, InteractiveMode } from "@earendil-works/pi-coding-agent";
-import type { Component, EditorTheme, TUI } from "@earendil-works/pi-tui";
+import type { EditorTheme, TUI } from "@earendil-works/pi-tui";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { execFile, spawn } from "node:child_process";
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -164,8 +164,6 @@ export function piOnPath(path = process.env.PATH ?? ""): string | undefined {
   for (const dir of path.split(":")) { const c = join(dir, "pi"); try { if (statSync(c).isFile()) { accessSync(c, constants.X_OK); return c; } } catch {} }
 }
 
-const emptyWidget: Component = { render: () => [], invalidate: () => {} };
-
 export default async function piCustom(pi: ExtensionAPI) {
   if (existsSync(computerUsePaths().client)) pi.registerMcpServer("computer-use", { command: "/bin/sh", args: ["-c", 'exec node "${PI_CODING_AGENT_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/pi}/mcp/chatgpt-computer-use/server.mjs"'], timeout: 130, exposure: "codemode", description: "Control macOS apps through official ChatGPT Computer Use" });
   if (existsSync("/opt/homebrew/bin/pinkyctl")) pi.registerMcpServer("pinky", { command: "/opt/homebrew/bin/pinkyctl", args: ["mcp"], exposure: "codemode", description: "Operate phones through Pinky with human approvals" });
@@ -173,30 +171,14 @@ export default async function piCustom(pi: ExtensionAPI) {
   const runtime: CustomRuntimeState = {}, pkgProto = DefaultPackageManager.prototype as { checkForAvailableUpdates?: () => Promise<unknown[]> };
   if (++bannerUsers === 1 && typeof pkgProto.checkForAvailableUpdates === "function") { bannerOriginal = pkgProto.checkForAvailableUpdates; pkgProto.checkForAvailableUpdates = bannerPatched = async () => []; }
 
-  let restoreHistory: (() => void) | undefined, restoreDisplay: (() => void) | undefined, restorePerf: (() => void) | undefined;
-  let memoNew = new Map<string, string>(), memoOld = new Map<string, string>();
-  const teardownUi = () => { restoreDisplay?.(); restoreHistory?.(); restorePerf?.(); restoreDisplay = restoreHistory = restorePerf = runtime.activeTui = undefined; };
+  let restoreHistory: (() => void) | undefined, restoreDisplay: (() => void) | undefined;
+  const teardownUi = () => { restoreDisplay?.(); restoreHistory?.(); restoreDisplay = restoreHistory = runtime.activeTui = undefined; };
 
   pi.on("session_start", (event, ctx) => {
     teardownUi(); if (ctx.mode !== "tui") return;
     const proto = InteractiveMode.prototype as unknown as Parameters<typeof installTranscriptHistory>[0] & Parameters<typeof installTranscriptDisplay>[0];
     restoreHistory = installTranscriptHistory(proto); restoreDisplay = installTranscriptDisplay(proto, () => ctx.ui.theme);
     ctx.ui.setEditorComponent((tui, theme, kb) => new TopBorderEditor(pi, ctx, runtime, tui, theme, kb));
-    ctx.ui.setWidget("pi-custom-render-perf", (tui) => {
-      restorePerf?.(); restorePerf = undefined;
-      const target = tui as unknown as { applyLineResets?: (lines: string[]) => string[] }, original = target.applyLineResets;
-      if (typeof original !== "function") { ctx.ui.notify("Transcript rendering optimization unavailable with this Pi version.", "warning"); return emptyWidget; }
-      const patched = (lines: string[]) => {
-        for (let i = 0; i < lines.length; i++) {
-          const line = lines[i]!; let out = memoNew.get(line);
-          if (out === undefined) { out = memoOld.get(line) ?? original.call(tui, [line])[0]!; if (out !== line) { if (memoNew.size >= 65_536) { memoOld = memoNew; memoNew = new Map(); } memoNew.set(line, out); } }
-          lines[i] = out;
-        }
-        return lines;
-      };
-      target.applyLineResets = patched; restorePerf = () => { if (target.applyLineResets === patched) delete target.applyLineResets; };
-      return emptyWidget;
-    });
     if (event.reason === "startup" && !packageUpdateStarted && !process.env.PI_OFFLINE) {
       packageUpdateStarted = true; const cacheDir = join(getAgentDir(), "cache", "pi-custom"); mkdirSync(cacheDir, { recursive: true });
       if (claimPackageUpdate(join(cacheDir, "package-update.json"), join(cacheDir, "package-update.lock"), Date.now())) {
