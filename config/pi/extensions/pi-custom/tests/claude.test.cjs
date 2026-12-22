@@ -1429,3 +1429,28 @@ test("a rejection whose result never comes stands as it was", async (t) => {
   assert.equal(answer.errorMessage, "Claude Code: invalid_request\nRequest failed");
   assert.equal(ai.isRetryableAssistantError(answer), false);
 });
+
+test("output that never matched a strict schema ends at once as an error Pi retries, with its tool calls not run", { timeout: 10000 }, async (t) => {
+  const h = harness(t), history = [user("schema")];
+  const response = h.stream(history);
+  await until(() => h.calls.length === 1);
+  const q = h.calls[0], client = await q.client();
+  q.begin();
+  q.event({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "call-a", name: "mcp__pi__echo", input: {} } });
+  q.event({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: "{}" } });
+  q.event({ type: "content_block_stop", index: 0 });
+  // Claude Code may run a call of the reply before the reply fails; it sends no result then.
+  const pending = callTool(client, "call-a");
+  q.event({ type: "message_delta", delta: { stop_reason: "schema_enforcement_failed" }, usage: { output_tokens: 1 } });
+  const failed = await response.result();
+  assert.equal(failed.stopReason, "error");
+  assert.equal(failed.errorMessage, "Claude's output did not match a strict schema (schema_enforcement_failed); the request can be sent again");
+  assert.equal((await pending).isError, true);
+  await until(() => q.closed);
+  // Pi sends the request again; the failed reply is not where Claude Code resumes.
+  const retry = h.stream(history);
+  await until(() => h.calls.length === 2 && h.calls[1].prompts.length === 1);
+  assert.equal(h.calls[1].options.resumeSessionAt, undefined);
+  h.calls[1].text("done"); h.calls[1].finish();
+  assert.equal((await retry.result()).stopReason, "stop");
+});

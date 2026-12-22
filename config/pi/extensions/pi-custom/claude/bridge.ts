@@ -285,6 +285,10 @@ export function createClaudeBridge(options: {
         const exp = ev.delta.stop_details?.explanation, explained = `Claude declined to answer: ${exp} Rephrase the request or choose another model.`;
         q.stopError = exp && !isRetryableAssistantError({ ...q.output, stopReason: "error", errorMessage: explained }) ? explained : "Claude declined to answer this request. Rephrase the request or choose another model.";
       } else if (r === "sensitive") q.stopError = "Claude stopped because a safety filter flagged the content. Rephrase the request or choose another model.";
+      // Claude 5.6 and later: output that never matched a strict schema, to discard and send again, at once, as Claude Code may
+      // be waiting on one of its tool calls; Pi retries it, in its words.
+      // https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches
+      else if (r === "schema_enforcement_failed") throw new ClaudeStop("Claude's output did not match a strict schema (schema_enforcement_failed); the request can be sent again");
     } else if (ev.type === "message_stop" && q.output.content.some((b) => b.type === "toolCall")) {
       q.historyHashes.push(hashMessage(q.output));
       if (q.main && !q.skipped) { q.expect = { ids: new Set(q.ids), prefix: q.historyHashes.slice(), gap: true }; settle(q); }
