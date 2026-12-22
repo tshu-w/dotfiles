@@ -425,6 +425,7 @@ export async function main() {
 }
 
 if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  process.title = "pi-assistant";
   // A bot that cannot start, as pi-domo's telegram plugin logs it.
   main().catch((error) => { console.error(`[${new Date().toISOString()}] ${redact(logLine("start", error))}`); process.exitCode = 1; });
 }
