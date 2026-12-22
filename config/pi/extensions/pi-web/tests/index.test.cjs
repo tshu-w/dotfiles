@@ -1,11 +1,9 @@
 const assert = require("node:assert/strict");
-const { execFileSync } = require("node:child_process");
-const { readFileSync, realpathSync, rmSync } = require("node:fs");
+const { readFileSync, rmSync } = require("node:fs");
 const { dirname, join } = require("node:path");
 const { after, afterEach, before, beforeEach, test } = require("node:test");
 
-const PI_PREFIX = dirname(dirname(realpathSync(execFileSync("which", ["pi"], { encoding: "utf8" }).trim())));
-const PI_PACKAGE = join(PI_PREFIX, "libexec/lib/node_modules/@earendil-works/pi-coding-agent");
+const PI_PACKAGE = require("../../../scripts/pi-package.cjs").piPackage();
 const { createJiti } = require(join(PI_PACKAGE, "node_modules/jiti/lib/jiti.cjs"));
 
 const KEYS = ["EXA_API_KEY", "PARALLEL_API_KEY", "JINA_API_KEY", "TAVILY_API_KEY"];

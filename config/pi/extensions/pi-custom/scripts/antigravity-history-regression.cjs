@@ -1,6 +1,6 @@
 // Opt-in local regression. Never include this script in the default test suite.
 const { readFileSync, readdirSync, statSync, lstatSync, realpathSync, existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } = require("node:fs");
-const { join, dirname, resolve } = require("node:path");
+const { join, resolve } = require("node:path");
 const { tmpdir, homedir, userInfo } = require("node:os");
 const { pathToFileURL } = require("node:url");
 const { createHash } = require("node:crypto");
@@ -1175,8 +1175,7 @@ function admissionReason(messages) {
 }
 
 async function inspectAdmission() {
-  const pi = realpathSync(execFileSync("/usr/bin/which", ["pi"], { encoding: "utf8" }).trim());
-  const pkg = join(dirname(dirname(pi)), "libexec/lib/node_modules/@earendil-works/pi-coding-agent");
+  const pkg = require("../../../scripts/pi-package.cjs").piPackage();
   const sdk = { ...await import(pathToFileURL(join(pkg, "dist/core/session-manager.js"))), ...await import(pathToFileURL(join(pkg, "dist/core/messages.js"))) };
   const { prepareHistory } = await import(pathToFileURL(join(__dirname, "../antigravity/history.ts")));
   const { getCurrentSystemMessage } = await import(pathToFileURL(join(pkg, "node_modules/@earendil-works/pi-ai/dist/utils/transcript.js")));
@@ -1418,8 +1417,7 @@ async function verifyDefaultProfile() {
 }
 
 async function loadRuntime() {
-  const pi = realpathSync(execFileSync("/usr/bin/which", ["pi"], { encoding: "utf8" }).trim());
-  const pkg = join(dirname(dirname(pi)), "libexec/lib/node_modules/@earendil-works/pi-coding-agent");
+  const pkg = require("../../../scripts/pi-package.cjs").piPackage();
   const { createJiti } = require(join(pkg, "node_modules/jiti/lib/jiti.cjs"));
   const jiti = createJiti(__filename, { alias: {
     "@earendil-works/pi-ai/compat": join(pkg, "node_modules/@earendil-works/pi-ai/dist/compat.js"),

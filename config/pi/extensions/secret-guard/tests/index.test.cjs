@@ -1,11 +1,8 @@
 const assert = require("node:assert/strict");
-const { execFileSync } = require("node:child_process");
-const { realpathSync } = require("node:fs");
 const { dirname, join } = require("node:path");
 
 const EXTENSION_DIR = dirname(__dirname);
-const PI_PREFIX = dirname(dirname(realpathSync(execFileSync("which", ["pi"], { encoding: "utf8" }).trim())));
-const PI_PACKAGE = join(PI_PREFIX, "libexec/lib/node_modules/@earendil-works/pi-coding-agent");
+const PI_PACKAGE = require("../../../scripts/pi-package.cjs").piPackage();
 const { createJiti } = require(join(PI_PACKAGE, "node_modules/jiti/lib/jiti.cjs"));
 
 // Assembled at runtime so this file never carries a literal blocked path.
