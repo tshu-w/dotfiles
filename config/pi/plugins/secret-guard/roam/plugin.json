@@ -1,0 +1,7 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "tshuw.guard",
+	"version": "0.1.0",
+	"title": "Secret Guard",
+	"description": "Keeps agents out of credential files and redacts secrets from what tools return to them."
+}

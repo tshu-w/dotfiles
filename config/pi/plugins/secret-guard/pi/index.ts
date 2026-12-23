@@ -1,33 +1,23 @@
 /** Secret Guard blocks model tool access to credential files and redacts secrets from tool output. */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { isConfigLikePath, scrubOutput } from "./redact.js";
+import { blockReason, REDACTION_MESSAGE, scrubOptions } from "../core/guard.ts";
+import { scrubOutput } from "../core/redact.ts";
 
-const REDACTION_NOTICE = "[Secret Guard redacted sensitive values. Do not copy [REDACTED] back into files.]";
+const REDACTION_NOTICE = `[${REDACTION_MESSAGE}]`;
 const PATH_TOOLS = new Set(["read", "write", "edit", "grep"]);
-const BLOCKED_PATHS = [
-  ".authinfo.gpg", ".authinfo", ".netrc", ".gnupg/", ".ssh/id_", ".aws/credentials",
-  ".config/gh/hosts.yml", ".docker/config.json", ".vault-token", ".password-store/",
-  ".config/git/credentials", ".git-credentials",
-];
 
 export default function (pi: ExtensionAPI) {
   pi.on("tool_call", async (event) => {
     const input = event.input as { path?: string; command?: string };
-    const isBash = event.toolName === "bash";
-    const target = isBash ? input.command : PATH_TOOLS.has(event.toolName) ? input.path : undefined;
+    const target = event.toolName === "bash" ? input.command : PATH_TOOLS.has(event.toolName) ? input.path : undefined;
     if (!target) return;
-    const lower = target.toLowerCase();
-    const norm = isBash
-      ? lower.replace(/\\\r?\n/g, "").replace(/\\(.)/gs, "$1").replace(/\$?['"]/g, "")
-      : lower.replace(/\\/g, "/");
-    const hit = BLOCKED_PATHS.find((pat) => norm.includes(pat));
-    if (hit) return { block: true, reason: `${isBash ? "Sensitive path in command" : "Sensitive file"} (${hit})` };
+    const reason = blockReason(event.toolName === "bash" ? { command: target } : { path: target });
+    if (reason) return { block: true, reason };
   });
 
   pi.on("tool_result", async (event) => {
-    const configLike = event.toolName === "read" && isConfigLikePath((event.input as { path?: string }).path);
-    const options = { envAssignments: event.toolName !== "read" || configLike, genericFields: configLike };
+    const { configLike, ...options } = scrubOptions(event.toolName, (event.input as { path?: string }).path);
     const hasSecret = (value: unknown): boolean =>
       typeof value === "string"
         ? scrubOutput(value, options) !== value

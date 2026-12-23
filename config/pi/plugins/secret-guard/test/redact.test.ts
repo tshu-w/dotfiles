@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { isConfigLikePath, scrubOutput } from "../redact.js";
+import { isConfigLikePath, scrubOutput } from "../core/redact.ts";
 
 const envOptions = { envAssignments: true };
 const configOptions = { envAssignments: true, genericFields: true };
@@ -105,6 +105,41 @@ const fixtures = [
     expected: "token: local",
   },
   {
+    name: "quoted config value holding the other quote kind is redacted",
+    actual: scrubOutput(`{"password": "it's-a-pass"}\npassword: 'say "hi" 123'`, configOptions),
+    expected: `{"password": "[REDACTED]"}\npassword: '[REDACTED]'`,
+  },
+  {
+    name: "an escaped quote stays inside a loosely quoted value",
+    actual: scrubOutput(JSON.stringify({ password: `it's "quoted" too` }), configOptions),
+    expected: `{"password":"[REDACTED]"}`,
+  },
+  {
+    name: "unquoted env value with spaces is redacted whole, a trailing comment kept",
+    actual: scrubOutput("API_PASSWORD=correct horse battery\r\nDB_PASSWORD=two words # note\nSAFE=a b", envOptions),
+    expected: "API_PASSWORD=[REDACTED]\r\nDB_PASSWORD=[REDACTED] # note\nSAFE=a b",
+  },
+  {
+    name: "a quoted value ends at its line, U+2028 included",
+    actual: scrubOutput('password: "it\'s\u2028token: "abcdef123456"', configOptions),
+    expected: 'password: "it\'s\u2028token: "[REDACTED]"',
+  },
+  {
+    name: "a field nested in a loosely quoted value is redacted",
+    actual: scrubOutput(`'password': 'x"token": 'abcdef123456'`, configOptions).includes("abcdef123456"),
+    expected: false,
+  },
+  {
+    name: "an env value's other spaces count as spaces",
+    actual: scrubOutput("API_PASSWORD=correct\u00a0horse\u3000battery", envOptions),
+    expected: "API_PASSWORD=[REDACTED]",
+  },
+  {
+    name: "an env reference before a command stays visible",
+    actual: scrubOutput("API_TOKEN=${API_TOKEN} npm run check\nAPI_KEY=${API_KEY}# note", envOptions),
+    expected: "API_TOKEN=${API_TOKEN} npm run check\nAPI_KEY=${API_KEY}# note",
+  },
+  {
     name: "Python annotations remain intact",
     actual: scrubOutput("def login(token: str, password: Optional[str], api_key: SecretStr) -> bool:"),
     expected: "def login(token: str, password: Optional[str], api_key: SecretStr) -> bool:",
@@ -119,6 +154,12 @@ const fixtures = [
 for (const fixture of fixtures) {
   assert.equal(fixture.actual, fixture.expected, fixture.name);
 }
+
+// A long run of spaces is scanned once, not again from each of its positions.
+const started = performance.now();
+assert.equal(scrubOutput(`API_PASSWORD=abc${" ".repeat(50_000)}#`, envOptions), `API_PASSWORD=[REDACTED]${" ".repeat(50_000)}#`);
+assert.equal(scrubOutput(`API_PASSWORD=abc${" ".repeat(50_000)}def`, envOptions), "API_PASSWORD=[REDACTED]");
+assert.ok(performance.now() - started < 1000, "spaces after an env value take linear time");
 
 // Config keys carry vendor prefixes and suffixes.
 for (const line of [

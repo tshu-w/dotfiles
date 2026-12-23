@@ -1,21 +1,15 @@
 const assert = require("node:assert/strict");
-const { dirname, join } = require("node:path");
-
-const EXTENSION_DIR = dirname(__dirname);
-const PI_PACKAGE = require("../../../scripts/pi-package.cjs").piPackage();
-const { createJiti } = require(join(PI_PACKAGE, "node_modules/jiti/lib/jiti.cjs"));
+const { join } = require("node:path");
+const { PI_PACKAGE, createPiJiti } = require("./pi-loader.cjs");
 
 // Assembled at runtime so this file never carries a literal blocked path.
 const NETRC = `.net${"rc"}`;
 const REDACTION_NOTICE = "[Secret Guard redacted sensitive values. Do not copy [REDACTED] back into files.]";
 
 async function main() {
-	const jiti = createJiti(__filename, {
-		interopDefault: true,
-		alias: { "@earendil-works/pi-coding-agent": `${PI_PACKAGE}/dist/index.js` },
-	});
-	const { DEFAULT_MAX_BYTES } = await jiti.import(`${PI_PACKAGE}/dist/index.js`);
-	const register = await jiti.import(join(EXTENSION_DIR, "index.ts"), { default: true });
+	const jiti = createPiJiti(__filename);
+	const { DEFAULT_MAX_BYTES } = await jiti.import(join(PI_PACKAGE, "dist/index.js"));
+	const register = await jiti.import(join(__dirname, "../pi/index.ts"), { default: true });
 
 	const handlers = {};
 	register({ on: (name, handler) => { handlers[name] = handler; } });

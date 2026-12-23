@@ -1,0 +1,7 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "tshuw.guardfixture",
+	"version": "0.0.0",
+	"title": "Guard fixture",
+	"description": "A tool with a structured output schema whose results carry a secret, for the guard's tests."
+}
