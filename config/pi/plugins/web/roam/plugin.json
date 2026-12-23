@@ -1,0 +1,9 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "tshuw.web",
+	"version": "0.1.0",
+	"title": "Web",
+	"description": "Web search and page fetch for agents: Exa, Parallel and Jina with your keys, Tavily and Jina Reader without.",
+	"icon": "public",
+	"requires": ["pi.harness", "pi.secrets", "pi.shell-env"]
+}

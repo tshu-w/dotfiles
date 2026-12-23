@@ -1,10 +1,10 @@
 const assert = require("node:assert/strict");
 const { readFileSync, rmSync } = require("node:fs");
-const { dirname, join } = require("node:path");
+const { dirname } = require("node:path");
 const { after, afterEach, before, beforeEach, test } = require("node:test");
 
-const PI_PACKAGE = require("../../../scripts/pi-package.cjs").piPackage();
-const { createJiti } = require(join(PI_PACKAGE, "node_modules/jiti/lib/jiti.cjs"));
+// The Pi extension's tests, as dotfiles' pi-web has them, on the extension built over the core.
+const { PI_PACKAGE, createPiJiti } = require("./pi-loader.cjs");
 
 const KEYS = ["EXA_API_KEY", "PARALLEL_API_KEY", "JINA_API_KEY", "TAVILY_API_KEY"];
 const savedKeys = Object.fromEntries(KEYS.map((key) => [key, process.env[key]]));
@@ -14,17 +14,9 @@ let MAX_BYTES;
 let MAX_LINES;
 
 before(async () => {
-	const jiti = createJiti(__filename, {
-		interopDefault: true,
-		alias: {
-			"@earendil-works/pi-coding-agent": `${PI_PACKAGE}/dist/index.js`,
-			"@earendil-works/pi-ai/compat": `${PI_PACKAGE}/node_modules/@earendil-works/pi-ai/dist/compat.js`,
-			"@earendil-works/pi-tui": `${PI_PACKAGE}/node_modules/@earendil-works/pi-tui/dist/index.js`,
-			typebox: `${PI_PACKAGE}/node_modules/typebox/build/index.mjs`,
-		},
-	});
+	const jiti = createPiJiti(__filename);
 	({ DEFAULT_MAX_BYTES: MAX_BYTES, DEFAULT_MAX_LINES: MAX_LINES } = await jiti.import(`${PI_PACKAGE}/dist/index.js`));
-	extension = await jiti.import("../index.ts");
+	extension = await jiti.import("../pi/index.ts");
 });
 beforeEach(() => {
 	for (const key of KEYS) delete process.env[key];
