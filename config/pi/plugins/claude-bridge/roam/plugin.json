@@ -1,0 +1,7 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "tshuw.claude",
+	"version": "0.1.0",
+	"title": "Claude Code",
+	"description": "Claude models through Claude Code on this Mac, signed in with your own Claude plan."
+}
