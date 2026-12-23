@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, openSync, readdirSync, readSync, rmSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readdirSync, readSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { getModels } from "@earendil-works/pi-ai/compat";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -35,7 +35,9 @@ export function removeOrphanedStates(stateDir = STATE_DIR, now = Date.now()) {
 function parentSessionId(file: string): string | undefined {
   let fd: number | undefined;
   try {
-    fd = openSync(file, "r");
+    // Without blocking on a FIFO a header might name, and only from a file.
+    fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
+    if (!fstatSync(fd).isFile()) return;
     const buf = Buffer.alloc(4096), len = readSync(fd, buf, 0, buf.length, 0);
     const h = JSON.parse(buf.subarray(0, len).toString("utf8").split("\n", 1)[0]!);
     return h.type === "session" && typeof h.id === "string" ? h.id : undefined;
@@ -43,12 +45,12 @@ function parentSessionId(file: string): string | undefined {
 }
 
 /**
- * The resume points a starting Session takes from its parent: a fork keeps them as its own; a new Session linked to a
- * parent, as a Side Chat started from what its parent's model sees, may fork from them but keeps none, so its state
- * holds no Claude Code session of another.
+ * The resume points a starting Session takes from its parent: a fork keeps them as its own; any other Session whose
+ * header names a parent, as a Side Chat written from what its parent's model sees and then opened, may fork from them
+ * but keeps none, so its state holds no Claude Code session of another. They serve only history that matches them.
  */
 export function parentPoints(event: { reason: string; previousSessionFile?: string }, sid: string, header: { parentSession?: string } | null | undefined) {
-  const file = event.reason === "fork" ? event.previousSessionFile : event.reason === "new" ? header?.parentSession : undefined;
+  const file = event.reason === "fork" ? event.previousSessionFile : header?.parentSession;
   const parent = file ? parentSessionId(file) : undefined;
   const stored = parent && parent !== sid ? loadState(parent)?.points : undefined;
   const points = Array.isArray(stored) ? stored.filter((p) => p && typeof p === "object") : [];
@@ -87,7 +89,7 @@ export function registerClaude(pi: ExtensionAPI, { query }: { query?: Parameters
     void router.release(); context = ctx;
     const sid = ctx.sessionManager.getSessionId(); router.bind(sid, ctx);
     pi.registerProvider(PROVIDER_ID, { api: PROVIDER_ID, streamSimple: router.streamSimple });
-    const from = parentPoints(event, sid, event.reason === "new" ? ctx.sessionManager.getHeader() : undefined);
+    const from = parentPoints(event, sid, event.reason === "fork" ? undefined : ctx.sessionManager.getHeader?.());
     linked = from.linked;
     bridge.restore(loadState(sid), from.inherited);
   });

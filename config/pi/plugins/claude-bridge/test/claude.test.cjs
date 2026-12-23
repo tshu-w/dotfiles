@@ -853,7 +853,13 @@ test("a new Session linked to a parent may fork from the parent's resume points 
   assert.deepEqual(ids(parentPoints({ reason: "new" }, "child", { parentSession: parentFile })), { inherited: [], linked: ["parent-cc"] });
   assert.deepEqual(ids(parentPoints({ reason: "fork", previousSessionFile: parentFile }, "child", undefined)), { inherited: ["parent-cc", "pending-cc"], linked: [] });
   assert.deepEqual(ids(parentPoints({ reason: "new" }, "child", {})), { inherited: [], linked: [] });
-  assert.deepEqual(ids(parentPoints({ reason: "resume" }, "child", { parentSession: parentFile })), { inherited: [], linked: [] });
+  assert.deepEqual(ids(parentPoints({ reason: "resume" }, "child", { parentSession: parentFile })), { inherited: [], linked: ["parent-cc"] });
+  // A FIFO with no writer, read in a process of its own so that a blocking open fails the test instead of hanging it.
+  const fifo = join(directory, "parent.fifo"), { execFileSync, spawnSync } = require("node:child_process");
+  execFileSync("mkfifo", [fifo]);
+  const probe = spawnSync(process.execPath, ["-e", `const { createPiJiti } = require(${JSON.stringify(join(__dirname, "pi-loader.cjs"))}); createPiJiti(${JSON.stringify(__filename)}).import(${JSON.stringify(join(CUSTOM, "pi/index.ts"))}).then(({ parentPoints }) => process.stdout.write(JSON.stringify(parentPoints({ reason: "new" }, "child", { parentSession: ${JSON.stringify(fifo)} }))));`], { env: process.env, timeout: 30000, encoding: "utf8" });
+  assert.equal(probe.signal, null, "the FIFO did not block");
+  assert.deepEqual(JSON.parse(probe.stdout), { inherited: [], linked: [] });
   for (const missing of [join(directory, "missing.jsonl"), directory]) assert.deepEqual(ids(parentPoints({ reason: "new" }, "child", { parentSession: missing })), { inherited: [], linked: [] });
   for (const points of [{}, [null, 1]]) {
     writeFileSync(statePath(parentId), JSON.stringify({ piSessionId: parentId, points }));
@@ -879,18 +885,22 @@ test("a Side Chat's first request forks the parent's Claude Code session when it
   const parentFile = join(directory, "side-parent.jsonl");
   writeFileSync(parentFile, `${JSON.stringify({ type: "session", version: 3, id: "side-parent", timestamp: "2026-01-01T00:00:00.000Z", cwd: directory })}\n`);
   writeFileSync(statePath("side-parent"), JSON.stringify({ ...parentState, piSessionId: "side-parent" }));
-  const open = (id) => {
+  const open = (id, reason = "new") => {
     const handlers = new Map(), providers = [];
     registerClaude({ registerProvider: (_name, config) => providers.push(config), on: (name, handler) => handlers.set(name, handler) }, { query: h.query });
     const file = join(directory, `${id}.jsonl`);
     const ctx = { cwd: directory, modelRegistry: {}, sessionManager: { getSessionId: () => id, getSessionFile: () => file, getHeader: () => ({ type: "session", id, parentSession: parentFile }) } };
-    handlers.get("session_start")({ reason: "new" }, ctx);
+    // A resumed Session names the session it leaves, never its parent.
+    const startup = join(directory, `${id}-startup.jsonl`);
+    writeFileSync(startup, `${JSON.stringify({ type: "session", version: 3, id: `${id}-startup`, timestamp: "2026-01-01T00:00:00.000Z", cwd: directory })}\n`);
+    handlers.get("session_start")({ reason, previousSessionFile: startup }, ctx);
     t.after(() => handlers.get("session_shutdown")());
     const stream = providers.findLast((config) => config.streamSimple).streamSimple;
     return (messages) => stream(model, ai.normalizeContext({ systemPrompt: "Use Pi tools only.", tools: [tool], messages }), { sessionId: id });
   };
-  for (const [id, messages, forks] of [["side-match", [u1, a1, user("aside")], true], ["side-other", [user("unrelated"), a1, user("aside")], false]]) {
-    const index = h.calls.length, active = open(id)(messages);
+  // Opened as a new Session, or written first and opened as a resumed one.
+  for (const [id, messages, forks, reason] of [["side-match", [u1, a1, user("aside")], true], ["side-resumed", [u1, a1, user("aside")], true, "resume"], ["side-other", [user("unrelated"), a1, user("aside")], false]]) {
+    const index = h.calls.length, active = open(id, reason)(messages);
     await until(() => h.calls.length === index + 1);
     const { options } = h.calls[index];
     assert.equal(options.forkSession === true && options.resume === parentState.sessionId, forks, id);
