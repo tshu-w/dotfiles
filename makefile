@@ -85,5 +85,6 @@ node-packages:
 	cd $(XDG_CONFIG_HOME)/pi && npm ci
 	cd $(XDG_CONFIG_HOME)/pi/plugins/claude-bridge && npm ci --ignore-scripts && npm run link:roam
 	cd $(XDG_CONFIG_HOME)/pi/plugins/antigravity-bridge && npm ci --ignore-scripts && npm run link:roam
+	cd $(XDG_CONFIG_HOME)/pi/plugins/secret-guard && npm ci --ignore-scripts && npm run link:roam
 	pi update --extensions
 	npm install -g $(XDG_CONFIG_HOME)/pi/git/github.com/tshu-w/pi-agents

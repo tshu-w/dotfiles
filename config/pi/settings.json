@@ -68,7 +68,7 @@
     "extensions": [
       "extensions/pi-web/index.ts",
       "git/github.com/tshu-w/pi-exec/src/index.ts",
-      "extensions/secret-guard/index.ts",
+      "plugins/secret-guard/pi/index.ts",
       "plugins/claude-bridge/pi/index.ts",
       "plugins/antigravity-bridge/pi/index.ts",
       "extensions/pi-custom/index.ts"
