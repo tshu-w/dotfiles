@@ -1,7 +1,5 @@
 const assert = require("node:assert/strict");
 const { createPiJiti } = require("./pi-loader.cjs");
-// Keep the once-per-process orphan cleanup away from the real state directory.
-globalThis[Symbol.for("pi-custom:claude-orphans-removed")] = true;
 
 function extensionHarness() {
   const handlers = new Map();
@@ -119,10 +117,8 @@ async function main() {
     await emit(first, "agent_settled", {}, firstCtx);
     assert.equal(notificationOutput, "", "print/RPC mode must not write terminal escape sequences");
     const settledHandlers = first.handlers.get("agent_settled") ?? [];
-    assert.equal(settledHandlers.length, 2);
+    assert.equal(settledHandlers.length, 1);
     await settledHandlers[0]({}, { ...firstCtx, mode: "tui" });
-    assert.equal(notificationOutput, "", "Antigravity settle must run before ready notification");
-    await settledHandlers[1]({}, { ...firstCtx, mode: "tui" });
     assert.match(notificationOutput, /Ready for input/);
   } finally {
     process.stdout.write = originalWrite;

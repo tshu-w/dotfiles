@@ -1,7 +1,5 @@
 const assert = require("node:assert/strict");
 const { PI_PACKAGE, createPiJiti } = require("./pi-loader.cjs");
-// Keep the once-per-process orphan cleanup away from the real state directory.
-globalThis[Symbol.for("pi-custom:claude-orphans-removed")] = true;
 
 async function main() {
   const jiti = createPiJiti(__filename);

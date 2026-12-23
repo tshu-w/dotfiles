@@ -4,8 +4,6 @@ const { execFileSync } = require("node:child_process");
 const { chmodSync, mkdirSync, mkdtempSync, utimesSync, writeFileSync, existsSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
-// Keep the once-per-process orphan cleanup away from the real state directory.
-globalThis[Symbol.for("pi-custom:claude-orphans-removed")] = true;
 
 const { createPiJiti } = require("./pi-loader.cjs");
 let custom;

@@ -2,8 +2,6 @@ const assert = require("node:assert/strict");
 const { join } = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { PI_PACKAGE } = require("./pi-loader.cjs");
-// Keep the once-per-process orphan cleanup away from the real state directory.
-globalThis[Symbol.for("pi-custom:claude-orphans-removed")] = true;
 const EXTENSIONS = [join(__dirname, "../index.ts"), join(__dirname, "../title-status.ts")];
 
 async function main() {

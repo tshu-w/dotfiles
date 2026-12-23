@@ -1177,7 +1177,7 @@ function admissionReason(messages) {
 async function inspectAdmission() {
   const pkg = require("../../../scripts/pi-package.cjs").piPackage();
   const sdk = { ...await import(pathToFileURL(join(pkg, "dist/core/session-manager.js"))), ...await import(pathToFileURL(join(pkg, "dist/core/messages.js"))) };
-  const { prepareHistory } = await import(pathToFileURL(join(__dirname, "../antigravity/history.ts")));
+  const { prepareHistory } = await import(pathToFileURL(join(__dirname, "../core/history.ts")));
   const { getCurrentSystemMessage } = await import(pathToFileURL(join(pkg, "node_modules/@earendil-works/pi-ai/dist/utils/transcript.js")));
   const { getSystemMessageText } = await import(pathToFileURL(join(pkg, "node_modules/@earendil-works/pi-ai/dist/utils/text.js")));
   const counts = { newSnapshot: 1, nativeStarted: 0, requested: 30, scanned: 0, invalid: 0, selected: 0, accepted: 0, rejected: 0,
@@ -1429,8 +1429,8 @@ async function loadRuntime() {
   return {
     ...manager, ...messages,
     ai: await jiti.import("@earendil-works/pi-ai"),
-    ...await jiti.import(join(__dirname, "../antigravity/bridge.ts")),
-    ...await jiti.import(join(__dirname, "../antigravity/transport.ts")),
+    ...await jiti.import(join(__dirname, "../core/bridge.ts")),
+    ...await jiti.import(join(__dirname, "../core/transport.ts")),
   };
 }
 

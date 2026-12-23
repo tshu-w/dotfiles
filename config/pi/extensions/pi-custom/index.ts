@@ -8,8 +8,6 @@ import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { registerCodex } from "./codex.ts";
-import { registerClaude } from "./claude.ts";
-import { registerAntigravity } from "./antigravity.ts";
 import { installTranscriptHistory } from "./full-transcript.ts";
 import { registerUvGuard, registerJjHint } from "./guards.ts";
 import { registerClampedOutput } from "./clamped-output.ts";
@@ -198,7 +196,7 @@ export default async function piCustom(pi: ExtensionAPI) {
     teardownUi();
     if (bannerUsers > 0 && --bannerUsers === 0) { if (pkgProto.checkForAvailableUpdates === bannerPatched && bannerOriginal) pkgProto.checkForAvailableUpdates = bannerOriginal; bannerOriginal = bannerPatched = undefined; }
   });
-  registerFooter(pi, runtime); registerCodex(pi); registerClaude(pi); registerAntigravity(pi); registerClampedOutput(pi);
+  registerFooter(pi, runtime); registerCodex(pi); registerClampedOutput(pi);
   pi.registerCommand("restart", {
     description: "Restart pi, optionally sending a message after restart",
     handler: async (rawArgs, ctx) => {
