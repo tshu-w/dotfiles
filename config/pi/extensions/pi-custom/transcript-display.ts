@@ -61,8 +61,8 @@ function elapsed(ms: number): string {
   return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s` : `${Math.floor(s / 3600)}h ${String(Math.floor(s / 60) % 60).padStart(2, "0")}m`;
 }
 const isUserInput = (c: Component) => c instanceof UserMessageComponent || (c instanceof CustomMessageComponent && (c as any).message.details?.user === true);
-const spokenToUser = (c: Component) => c instanceof ToolExecutionComponent && (c as any).toolName === "message_user" && typeof (c as any).result?.details?.toUser?.text === "string";
-const spokeInEntry = (e: { type: string; message?: any }) => e.type === "message" && e.message?.role === "toolResult" && e.message.toolName === "message_user" && typeof e.message.details?.toUser?.text === "string";
+const spokenToUser = (c: Component) => c instanceof ToolExecutionComponent && (c as any).toolName === "message_user" && typeof (c as any).result?.details?.toUser?.text === "string" && !(c as any).result?.isError;
+const spokeInEntry = (e: { type: string; message?: any }) => e.type === "message" && e.message?.role === "toolResult" && e.message.toolName === "message_user" && typeof e.message.details?.toUser?.text === "string" && !e.message.isError;
 
 function compactTranscript(mode: DisplayMode, getTheme: () => Theme): () => void {
   mode.setToolsExpanded(false);
@@ -118,7 +118,7 @@ function compactTranscript(mode: DisplayMode, getTheme: () => Theme): () => void
     if (width !== ruleCacheWidth || mode.outputPad !== ruleCachePad || theme !== ruleCacheTheme) {
       ruleCache.clear(); ruleCacheWidth = width; ruleCachePad = mode.outputPad; ruleCacheTheme = theme;
     }
-    let current = starts.get(0) ?? first, timed = false, steps = 0, retries = 0, notes = false, messages = false;
+    let current = starts.get(0) ?? first, timed = false, steps = 0, retries = 0, failures = 0, notes = false, messages = false;
     let tools: string[] = [], kept: Component[] = [];
     const rule = (head: string, retry = "", names: string[] = []) => {
       const gap = projection.children.at(-1) instanceof Spacer ? "" : "\n";
@@ -143,14 +143,16 @@ function compactTranscript(mode: DisplayMode, getTheme: () => Theme): () => void
       if (!timed && current !== running && current.start !== undefined && current.end !== undefined) head = [`Worked for ${elapsed(current.end - current.start)}`, head].filter(Boolean).join(", ");
       timed = true;
       const retry = retries ? theme.fg("muted", head ? ", " : "") + theme.fg("warning", `${retries} ${retries > 1 ? "retries" : "retry"}`) : "";
-      rule(head, retry, [...new Set(tools), ...(messages ? ["messages"] : [])]);
-      steps = retries = 0; notes = messages = false; tools = []; show();
+      // Steps whose tool returned an error, as retries are shown; one form for any number.
+      const failed = failures ? theme.fg("muted", head || retries ? ", " : "") + theme.fg("warning", `${failures} failed`) : "";
+      rule(head, retry + failed, [...new Set(tools), ...(messages ? ["messages"] : [])]);
+      steps = retries = failures = 0; notes = messages = false; tools = []; show();
     };
     for (let i = 0; i < len; i++) {
       const child = children[i]!, next = starts.get(i);
       if (next) { fold(); current = next; timed = false; }
       if (spokenToUser(child)) { if (current === running) { fold(); projection.addChild(child); } else kept.push(child); }
-      else if (child instanceof ToolExecutionComponent) { steps++; tools.push((child as any).toolName); }
+      else if (child instanceof ToolExecutionComponent) { steps++; tools.push((child as any).toolName); if ((child as any).result?.isError && !(child as any).isPartial) failures++; }
       else if (child instanceof BranchSummaryMessageComponent || child instanceof CompactionSummaryMessageComponent) { fold(true); rule(child instanceof BranchSummaryMessageComponent ? "Branch summary" : "Compaction summary"); }
       else if (child instanceof CustomMessageComponent && !isUserInput(child)) { steps++; messages = true; }
       else if (child instanceof AssistantMessageComponent) {

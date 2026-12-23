@@ -389,6 +389,32 @@ test("compact view keeps errors, supports rebuilt history, and restores on shutd
   chat.addChild(new AssistantMessageComponent(message([{ type: "text", text: "Done" }], "stop")));
   const text = render();
   assert.match(text, /─── Worked for 0s, 1 step, 2 retries: bash, ctrl\+o to expand ───\s+Done/);
+  // Steps whose tool failed are counted after the retries, in the same warning color, one form for any number; a
+  // result counts once it is final, and the next turn starts over.
+  chat.clear();
+  const failing = (name, id) => { const tool = makeTool(name, id); tool.updateResult({ content: [{ type: "text", text: "boom" }], isError: true }); return tool; };
+  const later = makeTool("bash", "f2");
+  later.updateResult({ content: [{ type: "text", text: "…" }], isError: true }, true);
+  chat.addChild(new AssistantMessageComponent(failed));
+  chat.addChild(failing("bash", "f1"));
+  chat.addChild(later);
+  chat.addChild(makeTool("bash", "ok1"));
+  chat.addChild(new AssistantMessageComponent(message([{ type: "text", text: "Done" }], "stop")));
+  assert.match(render(), /─── Worked for 0s, 3 steps, 1 retry, 1 failed: bash, ctrl\+o to expand ───\s+Done/);
+  later.updateResult({ content: [{ type: "text", text: "boom" }], isError: true });
+  assert.match(render(), /─── Worked for 0s, 3 steps, 1 retry, 2 failed: bash, ctrl\+o to expand ───\s+Done/);
+  const raw = mode.chatContainer.render(80).join("\n");
+  const colorOf = label => raw.match(new RegExp(`(\x1b\\[[0-9;]*m)${label}`))?.[1];
+  assert.ok(colorOf("2 failed"));
+  assert.equal(colorOf("2 failed"), colorOf("1 retry"), "in the warning color, as retries");
+  // A message_user that failed is a failed step, not speech.
+  const unsent = makeTool("message_user", "m1");
+  unsent.updateResult({ content: [{ type: "text", text: "not sent" }], details: { toUser: { text: "hi" } }, isError: true });
+  chat.addChild(makeUser("Next question"));
+  chat.addChild(failing("bash", "f3"));
+  chat.addChild(unsent);
+  chat.addChild(new AssistantMessageComponent(message([{ type: "text", text: "Again" }], "stop")));
+  assert.match(render(), /─── Worked for 0s, 2 steps, 2 failed: bash, message_user, ctrl\+o to expand ───\s+Again/);
   assert.doesNotMatch(text, /Request failed|Stream cut|Partial answer/);
   chat.addChild(makeUser("Next question"));
   chat.addChild(new AssistantMessageComponent(failed));
