@@ -15,7 +15,8 @@
     "plugins/antigravity-bridge/pi/index.ts",
     "extensions/pi-custom/index.ts",
     "extensions/pi-custom/title-status.ts",
-    "plugins/web/pi/index.ts"
+    "plugins/web/pi/index.ts",
+    "plugins/secret-guard/pi/index.ts"
   ],
   "packages": [
     {
