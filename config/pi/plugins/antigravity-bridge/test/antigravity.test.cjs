@@ -2642,6 +2642,7 @@ exports.discoverModels = async cwd => { exports.cwds.push(cwd); throw new Error(
   };
   const shared = await createTestModelRuntime(), separate = await createTestModelRuntime();
   const config = () => shared.getRegisteredProviderConfig("antigravity");
+  for (const name of ["main", "loading", "other", "later", "child"]) mkdirSync(join(root, name));
   const main = load(join(root, "main"), shared).start();
   // A request selects the callback while a child loads; more Sessions load and start before it runs.
   load(join(root, "loading"), shared);

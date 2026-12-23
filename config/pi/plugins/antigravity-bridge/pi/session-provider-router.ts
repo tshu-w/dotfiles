@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import type { AssistantMessageEventStream, Model, SimpleStreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
@@ -13,6 +15,8 @@ export const getSessionProviderRegistry = <B>(key: symbol): Map<string, B> =>
   ((globalThis as Record<symbol, Map<string, B>>)[key] ??= new Map());
 
 const live = (ctx: ExtensionContext) => { try { void ctx.cwd; return true; } catch { return false; } };
+const isFolder = (path: string) => { try { return statSync(path).isDirectory(); } catch { return false; } };
+const processCwd = () => { try { const cwd = process.cwd(); return isFolder(cwd) ? cwd : tmpdir(); } catch { return tmpdir(); } };
 
 export function createSessionProviderRouter<B extends SessionProviderBridge>(options: {
   providerId: string; bridges: Map<string, B>; bridge: B;
@@ -49,7 +53,9 @@ export function createSessionProviderRouter<B extends SessionProviderBridge>(opt
       const id = request?.sessionId;
       const registered = id === undefined || (options.isolateDisableContinuation && request?.disableContinuation) ? undefined : bridges.get(id);
       if (registered) return registered.streamSimple(model, transcript, request);
-      const temporary = options.createTemporary(id ?? randomUUID(), session(id)?.ctx.cwd ?? process.cwd());
+      // The borrowed cwd is another Session's, which may have been removed since: Claude Code and agy can't start there.
+      const borrowed = session(id)?.ctx.cwd, cwd = borrowed !== undefined && isFolder(borrowed) ? borrowed : processCwd();
+      const temporary = options.createTemporary(id ?? randomUUID(), cwd);
       const stream = temporary.streamSimple(model, transcript, request);
       void stream.result().finally(() => temporary.reset());
       return stream;
