@@ -62,10 +62,9 @@ Where the bridge on Roam differs from the bridge on Pi (Sol's audit, 12-23), and
 - **Same as Pi, kept:** tool names (`mcp__pi__*`; code mode's script names untouched), Roam's `<sender/>`, `<chat>`,
   subagent reports and summaries passed as text, thinking replay, retries, resume and fork, warming, the dollar
   cost (API prices, also on a subscription), a subagent's tool allowlist (only its tools reach Claude Code).
-- **Identity** (`roam/identity.ts`): Roam's prompt has no Pi `preamble` to drop; its `identity` section opens with
-  "You are Pi, the agent of Pi Roam, …". As on Pi, where the core drops the host's identity line, that sentence is
-  left out (the next one, "Pi also names …", becomes "Pi names …") and the facts after it stay; a section of another
-  shape is kept whole.
+- **Identity** (`roam/identity.ts`): Roam's `identity` section ("You are Pi, the agent of Pi Roam, …", where it runs and
+  where its docs are) is left out whole, as on Pi, where the core drops the host's default preamble and docs; a section
+  of another shape is kept whole. The docs tools stay in the tool list.
 - **Open:** Prompt updates sent as
   `<system-reminder>` (models with mid-conversation system messages) keep Pi's tool names (a gap on Pi too). A context
   window stop is an answer cut at `length`, which Roam commits as it is (Pi recovers it). Pi gives each request a

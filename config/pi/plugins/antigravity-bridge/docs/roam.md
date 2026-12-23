@@ -15,10 +15,9 @@ How `roam/` sits on Pi Roam 1.10.0 and 1.11.0, and what was found out about it.
   its `agy` processes.
 - **`agy`'s folder**: the main conversation's location when its machine is This device, else the worker's directory.
   Antigravity's own folder is `$GEMINI_HOME`, else `~/.gemini`, of the worker's environment.
-- **Identity** (`roam/identity.ts`): Roam's prompt has no Pi `preamble` to drop; its `identity` section opens with
-  "You are Pi, the agent of Pi Roam, …". As on Pi, where the core drops the host's identity line, that sentence is
-  left out (the next one, "Pi also names …", becomes "Pi names …") and the facts after it stay; a section of another
-  shape is kept whole. It is left out before the provider compares a conversation's prompt with its last request's.
+- **Identity** (`roam/identity.ts`): Roam's `identity` section ("You are Pi, the agent of Pi Roam, …", where it runs and
+  where its docs are) is left out whole, as on Pi, where the core drops the host's default preamble and docs; a section
+  of another shape is kept whole. The docs tools stay in the tool list. It is left out before the provider compares a conversation's prompt with its last request's.
 
 ## The Pi extension's hooks on Roam
 
