@@ -33,25 +33,42 @@ export function removeOrphanedStates(stateDir = STATE_DIR, now = Date.now()) {
 }
 
 function parentSessionId(file: string): string | undefined {
+  let fd: number | undefined;
   try {
-    const fd = openSync(file, "r"), buf = Buffer.alloc(4096), len = readSync(fd, buf, 0, buf.length, 0); closeSync(fd);
+    fd = openSync(file, "r");
+    const buf = Buffer.alloc(4096), len = readSync(fd, buf, 0, buf.length, 0);
     const h = JSON.parse(buf.subarray(0, len).toString("utf8").split("\n", 1)[0]!);
     return h.type === "session" && typeof h.id === "string" ? h.id : undefined;
-  } catch { return; }
+  } catch { return; } finally { if (fd !== undefined) try { closeSync(fd); } catch {} }
+}
+
+/**
+ * The resume points a starting Session takes from its parent: a fork keeps them as its own; a new Session linked to a
+ * parent, as a Side Chat started from what its parent's model sees, may fork from them but keeps none, so its state
+ * holds no Claude Code session of another.
+ */
+export function parentPoints(event: { reason: string; previousSessionFile?: string }, sid: string, header: { parentSession?: string } | null | undefined) {
+  const file = event.reason === "fork" ? event.previousSessionFile : event.reason === "new" ? header?.parentSession : undefined;
+  const parent = file ? parentSessionId(file) : undefined;
+  const stored = parent && parent !== sid ? loadState(parent)?.points : undefined;
+  const points = Array.isArray(stored) ? stored.filter((p) => p && typeof p === "object") : [];
+  return event.reason === "fork" ? { inherited: points, linked: [] } : { inherited: [], linked: points.filter((p) => !p.pending) };
 }
 
 type Bridge = ReturnType<typeof createClaudeBridge>;
 const ORPHANS_REMOVED = Symbol.for("pi-custom:claude-orphans-removed");
 const bridges = getSessionProviderRegistry<Bridge>(Symbol.for("pi-custom:claude-bridges"));
 
-export function registerClaude(pi: ExtensionAPI) {
-  let context: ExtensionContext | undefined;
+/** `query` stands in for the Claude Agent SDK in tests. */
+export function registerClaude(pi: ExtensionAPI, { query }: { query?: Parameters<typeof createClaudeBridge>[0]["query"] } = {}) {
+  let context: ExtensionContext | undefined, linked: NonNullable<BridgeState["points"]> = [];
   const billing: { error?: string } = {};
   const bridge: Bridge = createClaudeBridge({
     cwd: () => context!.cwd, sessionId: () => context!.sessionManager.getSessionId(), billing,
     save: (s) => { const f = context!.sessionManager.getSessionFile(); atomicWriteJson(statePath(s.piSessionId), { ...s, piSessionFile: f ? resolve(f) : undefined }); },
     clear: () => rmSync(statePath(context!.sessionManager.getSessionId()), { force: true }),
-    forkSources: () => [...bridges.values()].filter((o) => o !== bridge).flatMap((o) => o.points()),
+    forkSources: () => [...bridges.values()].filter((o) => o !== bridge).flatMap((o) => o.points()).concat(linked),
+    ...(query ? { query } : {}),
   });
   const router = createSessionProviderRouter<Bridge>({
     providerId: PROVIDER_ID, bridges, bridge,
@@ -70,8 +87,9 @@ export function registerClaude(pi: ExtensionAPI) {
     void router.release(); context = ctx;
     const sid = ctx.sessionManager.getSessionId(); router.bind(sid, ctx);
     pi.registerProvider(PROVIDER_ID, { api: PROVIDER_ID, streamSimple: router.streamSimple });
-    const parent = event.reason === "fork" && event.previousSessionFile ? parentSessionId(event.previousSessionFile) : undefined;
-    bridge.restore(loadState(sid), parent && parent !== sid ? loadState(parent)?.points ?? [] : []);
+    const from = parentPoints(event, sid, event.reason === "new" ? ctx.sessionManager.getHeader() : undefined);
+    linked = from.linked;
+    bridge.restore(loadState(sid), from.inherited);
   });
   pi.on("session_tree", () => bridge.navigate());
   pi.on("session_compact", () => bridge.compact());

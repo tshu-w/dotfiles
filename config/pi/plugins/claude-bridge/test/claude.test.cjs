@@ -840,6 +840,67 @@ test("restoring legacy state records the absolute Pi session file path", async (
   handlers.get("session_shutdown")();
 });
 
+test("a new Session linked to a parent may fork from the parent's resume points but keeps none, and an unreadable parent gives none", async () => {
+  const { registerClaude, parentPoints } = await jiti.import(join(CUSTOM, "pi/index.ts"));
+  const stateDir = join(process.env.XDG_STATE_HOME, "pi", "claude-bridge");
+  mkdirSync(stateDir, { recursive: true });
+  const statePath = (id) => join(stateDir, `${createHash("sha256").update(id).digest("hex")}.json`);
+  const parentId = "linked-parent", parentFile = join(directory, "linked-parent.jsonl");
+  writeFileSync(parentFile, `${JSON.stringify({ type: "session", version: 3, id: parentId, timestamp: "2026-01-01T00:00:00.000Z", cwd: directory })}\n`);
+  const point = { sessionId: "parent-cc", cwd: directory, size: 2, tip: "t", lastUuid: "u" };
+  writeFileSync(statePath(parentId), JSON.stringify({ piSessionId: parentId, sessionId: "parent-cc", cwd: directory, size: 2, tip: "t", lastUuid: "u", points: [point, { ...point, sessionId: "pending-cc", pending: ["c"] }] }));
+  const ids = (r) => ({ inherited: r.inherited.map((p) => p.sessionId), linked: r.linked.map((p) => p.sessionId) });
+  assert.deepEqual(ids(parentPoints({ reason: "new" }, "child", { parentSession: parentFile })), { inherited: [], linked: ["parent-cc"] });
+  assert.deepEqual(ids(parentPoints({ reason: "fork", previousSessionFile: parentFile }, "child", undefined)), { inherited: ["parent-cc", "pending-cc"], linked: [] });
+  assert.deepEqual(ids(parentPoints({ reason: "new" }, "child", {})), { inherited: [], linked: [] });
+  assert.deepEqual(ids(parentPoints({ reason: "resume" }, "child", { parentSession: parentFile })), { inherited: [], linked: [] });
+  for (const missing of [join(directory, "missing.jsonl"), directory]) assert.deepEqual(ids(parentPoints({ reason: "new" }, "child", { parentSession: missing })), { inherited: [], linked: [] });
+  for (const points of [{}, [null, 1]]) {
+    writeFileSync(statePath(parentId), JSON.stringify({ piSessionId: parentId, points }));
+    assert.deepEqual(ids(parentPoints({ reason: "new" }, "child", { parentSession: parentFile })), { inherited: [], linked: [] });
+  }
+  writeFileSync(statePath(parentId), JSON.stringify({ piSessionId: parentId, sessionId: "parent-cc", cwd: directory, size: 2, tip: "t", lastUuid: "u", points: [point] }));
+  // The linked Session starts without the parent's points as its own, so its state never names them.
+  const handlers = new Map();
+  registerClaude({ registerProvider() {}, on: (name, handler) => handlers.set(name, handler) });
+  const ctx = { cwd: directory, sessionManager: { getSessionId: () => "linked-child", getSessionFile: () => undefined, getHeader: () => ({ type: "session", id: "linked-child", parentSession: parentFile }) } };
+  handlers.get("session_start")({ reason: "new" }, ctx);
+  assert.deepEqual(globalThis[Symbol.for("pi-custom:claude-bridges")].get("linked-child").points(), []);
+  handlers.get("session_shutdown")();
+});
+
+test("a Side Chat's first request forks the parent's Claude Code session when its history matches, and keeps only its own", { timeout: 10000 }, async (t) => {
+  const { registerClaude } = await jiti.import(join(CUSTOM, "pi/index.ts"));
+  const h = harness(t);
+  const u1 = user("first"), a1 = await h.turn([u1], "answer 0");
+  const parentState = h.saved.at(-1), stateDir = join(process.env.XDG_STATE_HOME, "pi", "claude-bridge");
+  mkdirSync(stateDir, { recursive: true });
+  const statePath = (id) => join(stateDir, `${createHash("sha256").update(id).digest("hex")}.json`);
+  const parentFile = join(directory, "side-parent.jsonl");
+  writeFileSync(parentFile, `${JSON.stringify({ type: "session", version: 3, id: "side-parent", timestamp: "2026-01-01T00:00:00.000Z", cwd: directory })}\n`);
+  writeFileSync(statePath("side-parent"), JSON.stringify({ ...parentState, piSessionId: "side-parent" }));
+  const open = (id) => {
+    const handlers = new Map(), providers = [];
+    registerClaude({ registerProvider: (_name, config) => providers.push(config), on: (name, handler) => handlers.set(name, handler) }, { query: h.query });
+    const file = join(directory, `${id}.jsonl`);
+    const ctx = { cwd: directory, modelRegistry: {}, sessionManager: { getSessionId: () => id, getSessionFile: () => file, getHeader: () => ({ type: "session", id, parentSession: parentFile }) } };
+    handlers.get("session_start")({ reason: "new" }, ctx);
+    t.after(() => handlers.get("session_shutdown")());
+    const stream = providers.findLast((config) => config.streamSimple).streamSimple;
+    return (messages) => stream(model, ai.normalizeContext({ systemPrompt: "Use Pi tools only.", tools: [tool], messages }), { sessionId: id });
+  };
+  for (const [id, messages, forks] of [["side-match", [u1, a1, user("aside")], true], ["side-other", [user("unrelated"), a1, user("aside")], false]]) {
+    const index = h.calls.length, active = open(id)(messages);
+    await until(() => h.calls.length === index + 1);
+    const { options } = h.calls[index];
+    assert.equal(options.forkSession === true && options.resume === parentState.sessionId, forks, id);
+    h.calls[index].text("ok"); h.calls[index].finish();
+    await active.result();
+    const saved = JSON.parse(readFileSync(statePath(id), "utf8"));
+    assert.equal([saved, ...saved.points].some((point) => point.sessionId === parentState.sessionId), false, id);
+  }
+});
+
 test("state of deleted Pi sessions is removed with a Claude Code session no other state uses", async () => {
   const { removeOrphanedStates } = await jiti.import(join(CUSTOM, "pi/index.ts"));
   const root = mkdtempSync(join(tmpdir(), "pi-claude-orphans-")), stateDir = join(root, "state");
