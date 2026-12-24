@@ -24,7 +24,7 @@ after(() => bot.stop());
 
 async function daemon() {
 	mkdirSync(p.state, { recursive: true, mode: 0o700 });
-	const each = new Daemon({ paths: p, entry: "telegram", apiBase: bot.base, pd: "pd", env: hostEnv(), hostArgs: HOST_ARGS, idleMs: 60000, checkMs: 1000, log: () => undefined });
+	const each = new Daemon({ paths: p, entry: "telegram", apiBase: bot.base, pd: "pd", env: hostEnv(), hostArgs: HOST_ARGS, idleMs: 60000, checkMs: 1000, connectAttempts: 1, retryMs: 0, log: () => undefined });
 	each.exit = (code) => void exits.push(code);
 	await each.start();
 	return each;

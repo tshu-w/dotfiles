@@ -41,6 +41,31 @@ test("a message reaches the chat's main Agent, which replies with the telegram t
 	assert.ok(world.mains()["telegram:42"]);
 });
 
+test("Milo's Session goes on, even when pd gives up on the host it starts for it", async () => {
+	world = new World();
+	// Milo's way: `pd main --mode json` per message, which leaves the entry's Session, with no host once it idles out.
+	const { execFileSync } = await import("node:child_process");
+	execFileSync("pd", ["main", "--name", "telegram:42", "--mode", "json", "from Milo"], { cwd: world.env.HOME, env: world.env, stdio: "ignore" });
+	const milo = world.mains()["telegram:42"];
+	for (const pid of world.hosts()) if (pid > 1) process.kill(pid, "SIGTERM");
+	await until(() => world!.hosts().length === 0, "Milo's host's exit");
+	// pd, the first time, starts the host but gives up on it, as when the host answers its status late.
+	const pd = join(world.base, "pd-once");
+	const runtime = join(world.base, "agents", "runtime");
+	const first = join(world.base, "first-host");
+	writeFileSync(pd, `#!/bin/sh\nif [ ! -e '${first}' ]; then pd "$@" </dev/null >/dev/null 2>&1 & i=0; while [ $i -lt 400 ] && ! ls '${runtime}'/h-*.sock >/dev/null 2>&1; do sleep 0.05; i=$((i+1)); done; ls '${runtime}' | sed -n 's/^h-\\([0-9]*\\)\\.sock$/\\1/p' > '${first}'; kill $! 2>/dev/null; echo 'Host status timed out' >&2; exit 1; fi\nexec pd "$@"\n`, { mode: 0o755 });
+	await world.start({ pd });
+	world.bot.send(call("telegram", { method: "sendMessage", params: { text: "back" } }));
+	await until(() => world!.bot.sent("back").length, "the reply");
+	assert.equal(world.mains()["telegram:42"], milo);
+	assert.match(userTexts(world)[0]!, /^from Milo/);
+	assert.ok(world.log.some((line) => line.includes("telegram: connect chat 42: ") && line.includes("Host status timed out")));
+	assert.equal(world.bot.sent("🔴 处理失败。请重新发送，或用 /logs 查看错误。").length, 0);
+	// The host the first pd started, and the message once.
+	assert.deepEqual(world.hosts(), [Number(readFileSync(first, "utf8").trim())]);
+	assert.equal(userTexts(world).filter((text) => text.startsWith("<user-message")).length, 1);
+});
+
 test("a message while a turn runs goes into that turn; typing and the progress message show meanwhile", async () => {
 	world = new World();
 	await world.start();

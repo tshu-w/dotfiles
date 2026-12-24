@@ -13,7 +13,7 @@ import { type Api, apiOf, type Download, downloader, type Request, reason, redac
 import { promptFor } from "../core/format.ts";
 import { allowed as allowedMethod, routed } from "../core/methods.ts";
 import { ProgressReporter, ProgressState } from "../core/progress.ts";
-import { codeVersion, paths, root } from "./control.ts";
+import { codeVersion, hasMain, paths, root } from "./control.ts";
 import { Rpc } from "./rpc.ts";
 
 const run = promisify(execFile);
@@ -102,6 +102,9 @@ export type Options = {
 	idleMs: number;
 	/** How often a running turn's Session is asked whether it still runs, as when its host went away. */
 	checkMs: number;
+	/** How many times pd is started for a connection, and how long apart. */
+	connectAttempts: number;
+	retryMs: number;
 	progressDelay?: number;
 	log?: (line: string) => void;
 };
@@ -306,7 +309,7 @@ export class Daemon {
 			if (link.worker || !this.permitted(chat)) continue;
 			let failed = false;
 			link.worker = this.work(chat)
-				.catch((error) => ((failed = true), this.log("chat", error, chat)))
+				.catch((error) => ((failed = true), this.log("work", error, chat)))
 				.finally(() => {
 					link.worker = undefined;
 					this.idleLater(chat);
@@ -360,7 +363,7 @@ export class Daemon {
 			// One the Session may have taken stays in flight, to be looked for in it: by the next daemon after a stop.
 			if (this.stopping.signal.aborted) return;
 			if (error.unanswered) return this.reconcile(chat);
-			this.log("chat", error, chat);
+			this.log("deliver", error, chat);
 			await this.notify(chat, TEXTS.failed);
 		}
 		this.commit((state) => delete state.chats[chat]?.inflight);
@@ -427,13 +430,27 @@ export class Daemon {
 		if (link.connecting && !fresh) return link.connecting;
 		const connecting = (async () => {
 			const { pd, env, hostArgs, entry } = this.options;
-			const rpc: Rpc = new Rpc(pd, ["main", "--name", `${entry}:${chat}`, ...(fresh ? ["--new"] : []), "--mode", "rpc", ...hostArgs], { cwd: env.HOME ?? homedir(), env }, (event) => this.event(chat, rpc, event));
+			let rpc!: Rpc;
 			let state: any;
-			try {
-				state = await rpc.request("get_state", {}, 120000);
-			} catch (error) {
-				await rpc.close();
-				throw new Error(`${reason(error)}${rpc.stderr.trim() ? `: ${rpc.stderr.trim().split("\n").at(-1)}` : ""}`);
+			// pd can give up on a host that is slow to start, which then runs: tried again, it connects to that host. Only for
+			// an entry's Session that exists: a new one, as of /new or a first message, could be made twice.
+			const retries = fresh || !hasMain(`${entry}:${chat}`, env) ? 1 : this.options.connectAttempts;
+			for (let attempt = 1; ; attempt++) {
+				if (this.stopping.signal.aborted) throw new Error("The daemon is stopping.");
+				const each: Rpc = new Rpc(pd, ["main", "--name", `${entry}:${chat}`, ...(fresh ? ["--new"] : []), "--mode", "rpc", ...hostArgs], { cwd: env.HOME ?? homedir(), env }, (event) => this.event(chat, each, event));
+				rpc = each;
+				try {
+					state = await rpc.request("get_state", {}, 120000);
+					break;
+				} catch (error) {
+					const exited = rpc.ended;
+					await rpc.close();
+					const failure = new Error(`${reason(error)}${rpc.stderr.trim() ? `: ${rpc.stderr.trim().split("\n").at(-1)}` : ""}`);
+					// Only pd's exit: not a refusal, nor a Session that does not answer.
+					if (attempt >= retries || !exited || !(error as any).unanswered || this.stopping.signal.aborted) throw failure;
+					this.log("connect", failure, chat);
+					await delay(this.options.retryMs, undefined, { signal: this.stopping.signal }).catch(() => undefined);
+				}
 			}
 			if (this.stopping.signal.aborted) {
 				await rpc.close();
@@ -856,6 +873,8 @@ if (import.meta.main && !process.argv.includes("--check")) {
 		hostArgs: HOST_ARGS,
 		idleMs: Number(env.PI_TELEGRAM_IDLE_MS) || 5 * 60_000,
 		checkMs: 30_000,
+		connectAttempts: 4,
+		retryMs: 3000,
 	});
 	for (const signal of ["SIGTERM", "SIGINT"] as const) process.once(signal, () => void daemon.shutdown(0));
 	daemon.start().then(

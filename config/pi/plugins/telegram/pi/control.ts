@@ -92,6 +92,12 @@ const readJson = (file: string) => {
 /** pi-agents' record of each entry's main Agent (`main.json`), found as pi-agents finds it. */
 const mainsFile = (env = process.env) => join(env.PI_AGENTS_STATE_DIR ? resolve(env.PI_AGENTS_STATE_DIR) : join(env.XDG_STATE_HOME || join(homedir(), ".local/state"), "pi/agents"), "main.json");
 
+/** Whether pi-agents has a main Agent for the entry `name`, whose Session file exists. */
+export const hasMain = (name: string, env = process.env) => {
+	const file: unknown = readJson(mainsFile(env))?.[name];
+	return typeof file === "string" && existsSync(file);
+};
+
 const canonical = (file: string) => {
 	try {
 		return realpathSync(file);
