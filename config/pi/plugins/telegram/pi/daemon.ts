@@ -29,7 +29,7 @@ export type State = { bot?: string; entry: string; offset: number; pending: Upda
 
 /** The chat commands answered at once; `/new` and messages go in the chat's order. */
 const COMMANDS = new Set(["/ping", "/status", "/stop", "/help", "/start", "/logs", "/restart"]);
-const HELP = "/ping — 检查状态\n/status — 运行与会话信息\n/new — 手动开启新会话（当前任务结束后按顺序执行）\n/stop — 停止当前任务，并取消本聊天排队消息\n/logs — 最近服务日志\n/restart — 重启服务，保留会话\n/help — 帮助";
+const HELP = "/ping — 检查状态\n/status — 运行与会话信息\n/new — 手动开启新会话（当前任务结束后按顺序执行）\n/stop — 停止当前任务，并取消本聊天排队消息；任务卡住时用它\n/logs — 最近服务日志\n/restart — 重启收发消息的服务，任务照常进行\n/help — 帮助";
 const TEXTS = {
 	failed: "🔴 处理失败。请重新发送，或用 /logs 查看错误。",
 	interrupted: "⚠️ 上次任务已中断。需要继续时请重新发送。",

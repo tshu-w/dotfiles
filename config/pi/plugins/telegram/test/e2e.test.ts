@@ -226,7 +226,7 @@ test("commands are answered at once, and only allowed users are heard", async ()
 	world.bot.send("a stranger in a group", { from: 7, chat: { id: -100, type: "group" } });
 	await until(() => world!.bot.sent().length >= 4, "the answers");
 	const texts = world.bot.sent().map((each) => each.body.text);
-	assert.deepEqual(texts.slice(0, 3), ["🏓 Pong!", "/ping — 检查状态\n/status — 运行与会话信息\n/new — 手动开启新会话（当前任务结束后按顺序执行）\n/stop — 停止当前任务，并取消本聊天排队消息\n/logs — 最近服务日志\n/restart — 重启服务，保留会话\n/help — 帮助", "line one\nline two\n"]);
+	assert.deepEqual(texts.slice(0, 3), ["🏓 Pong!", "/ping — 检查状态\n/status — 运行与会话信息\n/new — 手动开启新会话（当前任务结束后按顺序执行）\n/stop — 停止当前任务，并取消本聊天排队消息；任务卡住时用它\n/logs — 最近服务日志\n/restart — 重启收发消息的服务，任务照常进行\n/help — 帮助", "line one\nline two\n"]);
 	assert.equal(texts[3], "状态: 空闲\n会话: 尚未开始\n排队消息: 0");
 	await new Promise((resolve) => setTimeout(resolve, 500));
 	assert.equal(world.bot.sent().length, 4);
