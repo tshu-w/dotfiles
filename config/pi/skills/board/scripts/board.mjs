@@ -3,7 +3,7 @@
 import { realpathSync } from 'node:fs';
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
@@ -15,6 +15,9 @@ export const TABS = [
   ['等我', '等我', 'light-dark(#d97706,#fbbf24)'],
   ['今天做完', '今天做完', 'light-dark(#059669,#34d399)'],
 ];
+const HISTORY_COLOR = 'light-dark(#7c3aed,#a78bfa)';
+// Latest archive days embedded in the picture, keeping it well under visualize's 5 MB.
+const HISTORY_DAYS = 30;
 
 const cells = line => line.trim().replace(/^\|/, '').replace(/(?<!\\)\|$/, '').split(/(?<!\\)\|/).map(c => c.trim().replaceAll('\\|', '|').replaceAll('`', ''));
 
@@ -36,6 +39,12 @@ export function parseBoard(md) {
   return { updated, sections };
 }
 
+/** Returns `[day, rows]` per `## YYYY-MM-DD` archive section, in file order, with the rows of its `### 做完` table. */
+export const parseArchive = md => md.split(/^##\s+(?=\d{4}-\d{2}-\d{2})/m).slice(1).map(chunk => {
+  const [day, ...rest] = chunk.split('\n');
+  return [day.trim(), parseBoard(rest.join('\n').replace(/^###/gm, '##')).sections['做完'] ?? []];
+});
+
 export const escapeHtml = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
 // JSON inside <script>: escaping `<` keeps `</script>` and `<!--` in cells from ending or confusing it.
@@ -45,12 +54,18 @@ export function defaultTab(data) {
   return data['等你']?.length ? '等你' : '在做';
 }
 
-export function renderBoard(md) {
+export function renderBoard(md, archive = '') {
   const { updated, sections } = parseBoard(md);
   const data = {}, colors = {};
+  const twoCols = rows => rows.map(r => [r[0], r[1] ?? '']);
   for (const [section, tab, color] of TABS) {
-    data[tab] = (sections[section] ?? []).map(r => [r[0], r[1] ?? '']);
+    data[tab] = twoCols(sections[section] ?? []);
     colors[tab] = color;
+  }
+  const days = parseArchive(archive).slice(0, HISTORY_DAYS);
+  if (days.length) {
+    data['历史'] = days.map(([day, rows]) => [day, twoCols(rows)]);
+    colors['历史'] = HISTORY_COLOR;
   }
   const shown = updated.replace(/^\d{4}-/, '');
   return `<style>
@@ -61,6 +76,13 @@ export function renderBoard(md) {
   .bd .sub{margin-top:2px;font-size:13px;color:var(--muted-foreground,light-dark(#4b5563,#9ca3af))}
   .bd button{padding:5px 11px;border-radius:999px;cursor:pointer;font-size:13px;background:transparent;border:1px solid currentColor}
   .bd button.on{color:var(--background,light-dark(#fff,#111827)) !important}
+  .bd summary{cursor:pointer;padding:6px 2px;font-weight:600}
+  .bd summary span{font-weight:400;font-size:13px}
+  .bd .it{margin:0 0 3px 6px;padding:3px 8px;border-left:3px solid;font-size:13px}
+  .bd .it summary{padding:0;font-weight:400;list-style:none}
+  .bd .it summary::-webkit-details-marker{display:none}
+  .bd .it>:first-child{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .bd .it[open]>summary{white-space:normal}
 </style>
 <div class="bd" id="board-root">
   <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:10px">
@@ -78,20 +100,41 @@ export function renderBoard(md) {
       tabs.innerHTML='';
       Object.keys(data).forEach(function(k){
         var b=document.createElement('button');
-        b.textContent=k+' '+data[k].length;
+        b.textContent=k==='历史'?k:k+' '+data[k].length;
         b.style.color=colors[k];
         if(k===cur){b.className='on';b.style.background=colors[k];b.style.borderColor=colors[k];}
         b.onclick=function(){cur=k;draw();};
         tabs.appendChild(b);
       });
       list.innerHTML='';
-      data[cur].forEach(function(r){
-        var d=document.createElement('div');d.className='card';d.style.borderLeftColor=colors[cur];
-        var t=document.createElement('div');t.style.fontWeight='600';t.textContent=r[0];
-        d.appendChild(t);
-        if(r[1]){var s=document.createElement('div');s.className='sub';s.textContent=r[1];d.appendChild(s);}
-        list.appendChild(d);
+      if(cur!=='历史'){data[cur].forEach(function(r){list.appendChild(card(r,colors[cur]));});return;}
+      // One collapsed line per day, then one per item that opens to its status; days past the first 7 wait behind 更多.
+      var dets=data[cur].map(function(d,i){
+        var det=document.createElement('details');det.hidden=i>=7;
+        var s=document.createElement('summary');s.textContent=d[0]+' ';
+        var n=document.createElement('span');n.className='mut';n.textContent='做完 '+d[1].length+' 件';
+        s.appendChild(n);det.appendChild(s);
+        d[1].forEach(function(r){
+          var it=document.createElement(r[1]?'details':'div');it.className='it';it.style.borderLeftColor=colors['今天做完'];
+          var t=document.createElement(r[1]?'summary':'div');t.textContent=r[0];it.appendChild(t);
+          if(r[1]){var s=document.createElement('div');s.className='sub';s.textContent=r[1];it.appendChild(s);}
+          det.appendChild(it);
+        });
+        list.appendChild(det);
+        return det;
       });
+      if(dets.length>7){
+        var more=document.createElement('button');more.textContent='更多 '+(dets.length-7)+' 天';more.className='mut';more.style.marginTop='6px';
+        more.onclick=function(){dets.forEach(function(det){det.hidden=false;});more.remove();};
+        list.appendChild(more);
+      }
+    }
+    function card(r,color){
+      var d=document.createElement('div');d.className='card';d.style.borderLeftColor=color;
+      var t=document.createElement('div');t.style.fontWeight='600';t.textContent=r[0];
+      d.appendChild(t);
+      if(r[1]){var s=document.createElement('div');s.className='sub';s.textContent=r[1];d.appendChild(s);}
+      return d;
     }
     draw();
   })();
@@ -107,7 +150,8 @@ async function main() {
       out: { type: 'string' },
     },
   });
-  const html = renderBoard(await readFile(values.board, 'utf8'));
+  const archive = await readFile(join(dirname(values.board), 'board-archive.md'), 'utf8').catch(e => { if (e.code === 'ENOENT') return ''; throw e; });
+  const html = renderBoard(await readFile(values.board, 'utf8'), archive);
   const out = values.out ? resolve(values.out) : join(await mkdtemp(join(tmpdir(), 'board-')), 'board.html');
   await writeFile(out, html);
   console.log(out);

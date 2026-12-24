@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { defaultTab, escapeHtml, parseBoard, renderBoard } from './board.mjs';
+import { defaultTab, escapeHtml, parseArchive, parseBoard, renderBoard } from './board.mjs';
 
 const BOARD = `# 看板
 
@@ -33,6 +33,32 @@ const BOARD = `# 看板
 | 不进图 | 秘密 | |
 `;
 
+const ARCHIVE = `# 看板归档
+
+## 2026-12-24
+
+### 做完
+
+| 事 | 状态 | 备注 |
+|---|---|---|
+| 迁移 | 删了 | \`eeed2922\` |
+| 出图 | 好了 | |
+
+### 已定
+
+| 事 | 定了什么 | 备注 |
+|---|---|---|
+| 定了 | 不进历史 | |
+
+## 2026-12-23
+
+### 已定
+
+| 事 | 定了什么 | 备注 |
+|---|---|---|
+| 只有已定 | x | |
+`;
+
 const dataOf = html => JSON.parse(html.match(/var data=(.*);/)[1]);
 
 test('parses the time and each section table, dropping header, rule, and backticks, unescaping \\|', () => {
@@ -50,6 +76,27 @@ test('renders five tabs of two columns, notes and other sections left out', () =
   assert.deepEqual(data['在做'][0], ['桥补 显示', '写完，a | b']);
   assert.doesNotMatch(html, /128f5559|内部|秘密|<html|<body|<head/);
   assert.match(html, />12-24 19:50</);
+});
+
+test('parses each archive day, newest first, keeping only its 做完 rows', () => {
+  assert.deepEqual(parseArchive(ARCHIVE), [
+    ['2026-12-24', [['迁移', '删了', 'eeed2922'], ['出图', '好了', '']]],
+    ['2026-12-23', []],
+  ]);
+  assert.deepEqual(parseArchive(''), []);
+});
+
+test('adds a 历史 tab of days with done counts, and notes left out', () => {
+  const html = renderBoard(BOARD, ARCHIVE);
+  const data = dataOf(html);
+  assert.deepEqual(Object.keys(data), ['等你', '在做', '排队', '等我', '今天做完', '历史']);
+  assert.deepEqual(data['历史'], [['2026-12-24', [['迁移', '删了'], ['出图', '好了']]], ['2026-12-23', []]]);
+  assert.doesNotMatch(html, /eeed2922|不进历史|只有已定/);
+  assert.equal(Object.keys(dataOf(renderBoard(BOARD, '# 看板归档\n'))).length, 5);
+  assert.equal(dataOf(renderBoard(BOARD, ARCHIVE.repeat(20)))['历史'].length, 30);
+  const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
+  assert.doesNotThrow(() => new Function(script));
+  assert.doesNotMatch(script, /\.open=/);
 });
 
 test('escapes cells so they cannot leave the script', () => {
@@ -78,10 +125,13 @@ test('CLI writes the HTML to --out, resolved, or a temporary file, and prints it
     const out = join(dir, 'out.html');
     assert.equal(run('--out', 'out.html'), `${realpathSync(dir)}/out.html\n`);
     assert.equal(readFileSync(out, 'utf8'), renderBoard(BOARD));
+    writeFileSync(join(dir, 'board-archive.md'), ARCHIVE);
+    run('--out', 'out.html');
+    assert.equal(readFileSync(out, 'utf8'), renderBoard(BOARD, ARCHIVE));
     const temp = run().trim();
     try {
       assert.match(temp, /^\/.*board-.*\/board\.html$/);
-      assert.equal(readFileSync(temp, 'utf8'), renderBoard(BOARD));
+      assert.equal(readFileSync(temp, 'utf8'), renderBoard(BOARD, ARCHIVE));
     } finally {
       rmSync(join(temp, '..'), { recursive: true, force: true });
     }
