@@ -19,7 +19,7 @@ import { Rpc } from "./rpc.ts";
 const run = promisify(execFile);
 
 type Update = { update_id: number; message: any };
-type ChatState = { running?: true; inflight?: Update; members?: number[] };
+type ChatState = { running?: true; typingUntil?: number; inflight?: Update; members?: number[] };
 /**
  * The offset, of the bot it is for; the accepted updates not handled yet; and of each chat, whether a turn ran when it was
  * last seen, the message sent to its Session that pd had not confirmed, and of a group, the allowed users who wrote in
@@ -102,6 +102,8 @@ export type Options = {
 	idleMs: number;
 	/** How often a running turn's Session is asked whether it still runs, as when its host went away. */
 	checkMs: number;
+	/** How long typing shows at most for one turn. */
+	typingMaxMs: number;
 	/** How many times pd is started for a connection, and how long apart. */
 	connectAttempts: number;
 	retryMs: number;
@@ -125,6 +127,8 @@ export class Daemon {
 	stoppedWith?: Promise<number>;
 	server?: Server;
 	retiring = false;
+	/** Why polling fails, while it does. */
+	problem?: "unauthorized" | "conflict" | "unreachable";
 	/** Login, logout, and stopping, one at a time. */
 	lifecycle: Promise<unknown> = Promise.resolve();
 	sockets = new Set<Socket>();
@@ -248,6 +252,7 @@ export class Daemon {
 		// Another bot's update IDs are its own.
 		if (this.state.bot !== bot) this.commit((state) => ((state.offset = 0), (state.bot = bot), (state.pending = [])));
 		const controller = new AbortController();
+		this.problem = undefined;
 		this.polling = { controller, done: this.poll(controller.signal) };
 	}
 
@@ -256,19 +261,33 @@ export class Daemon {
 		this.polling = undefined;
 		polling?.controller.abort();
 		await polling?.done;
-		this.token = this.request = this.download = this.api = undefined;
+		this.token = this.request = this.download = this.api = this.problem = undefined;
 	}
 
+	/**
+	 * Polls until stopped. A token Telegram rejects (401) stops it until the next login; other failures, as another
+	 * process polling the bot (409) or no network, are tried again after a wait that doubles up to a minute. `problem`
+	 * says which, for `/telegram`.
+	 */
 	async poll(signal: AbortSignal) {
 		const api = this.api!;
+		let wait = 2000;
 		while (!signal.aborted) {
 			try {
 				const updates = await api("getUpdates", { offset: this.state.offset + 1, timeout: 50, allowed_updates: ["message"] }, signal);
+				this.problem = undefined;
+				wait = 2000;
 				if (!signal.aborted) this.accept(updates);
-			} catch (error) {
+			} catch (error: any) {
 				if (signal.aborted) break;
-				this.log("poll", error);
-				await delay(2000, undefined, { signal }).catch(() => undefined);
+				if (error?.code === 401) {
+					this.problem = "unauthorized";
+					return this.log("poll", `${reason(error)}; stopped until /telegram login`);
+				}
+				this.problem = error?.code === 409 ? "conflict" : "unreachable";
+				this.log("poll", `${reason(error)}; again in ${wait / 1000} s`);
+				await delay(wait, undefined, { signal }).catch(() => undefined);
+				wait = Math.min(wait * 2, 60000);
 			}
 		}
 	}
@@ -523,12 +542,17 @@ export class Daemon {
 		link.stopped = false;
 		link.quiet = 0;
 		clearTimeout(link.idle);
-		if (!this.state.chats[chat]?.running) this.commit((state) => ((state.chats[chat] ??= {}).running = true));
+		// The typing deadline of the turn, kept across daemons and connections.
+		if (!this.state.chats[chat]?.running || !this.state.chats[chat]?.typingUntil) this.commit((state) => Object.assign((state.chats[chat] ??= {}), { running: true, typingUntil: Date.now() + this.options.typingMaxMs }));
 		if (this.api && this.permitted(chat)) {
 			const api = this.api;
 			const typing = () => void api("sendChatAction", { chat_id: chat, action: "typing" }).catch((error) => this.log("typing", error, chat));
-			typing();
-			link.typing = setInterval(typing, 4500);
+			// Not for ever, as for a turn whose end the daemon does not hear of: the progress message stays.
+			const until = this.state.chats[chat]!.typingUntil!;
+			if (Date.now() < until) {
+				typing();
+				link.typing = setInterval(() => (Date.now() < until ? typing() : clearInterval(link.typing)), 4500);
+			}
 			link.status = new ProgressState();
 			link.progress = new ProgressReporter(api, chat, (error) => this.log("progress", error, chat), this.options.progressDelay);
 		}
@@ -579,7 +603,7 @@ export class Daemon {
 		if (!link.running) return;
 		const { last, stopped } = link;
 		this.stopShowing(chat);
-		this.commit((state) => delete state.chats[chat]?.running);
+		this.commit((state) => (delete state.chats[chat]?.running, delete state.chats[chat]?.typingUntil));
 		if (last) void this.tell(chat, last, stopped);
 		this.idleLater(chat);
 	}
@@ -589,7 +613,7 @@ export class Daemon {
 		const { messages } = await rpc.request("get_messages", {}, 60000);
 		const last = [...messages].reverse().find((message: any) => ["assistant", "user", "toolResult"].includes(message.role));
 		const { stopped } = this.link(chat);
-		this.commit((state) => delete state.chats[chat]?.running);
+		this.commit((state) => (delete state.chats[chat]?.running, delete state.chats[chat]?.typingUntil));
 		return this.tell(chat, last, stopped);
 	}
 
@@ -748,7 +772,7 @@ export class Daemon {
 		const { socket } = this.options.paths;
 		rmSync(socket, { force: true });
 		const actions: Record<string, (params: any, signal: AbortSignal) => unknown> = {
-			status: () => ({ pid: process.pid, version: this.version, loggedIn: this.token !== undefined, allowed: [...this.allowedUsers], entry: this.options.entry, running: [...this.links].filter(([, link]) => link.running).map(([chat]) => chat) }),
+			status: () => ({ pid: process.pid, version: this.version, loggedIn: this.token !== undefined, problem: this.problem, allowed: [...this.allowedUsers], entry: this.options.entry, running: [...this.links].filter(([, link]) => link.running).map(([chat]) => chat) }),
 			retire: () => ({ retiring: this.retire() }),
 			stop: () => ({ stopping: true }),
 			login: ({ token }) => {
@@ -873,6 +897,7 @@ if (import.meta.main && !process.argv.includes("--check")) {
 		hostArgs: HOST_ARGS,
 		idleMs: Number(env.PI_TELEGRAM_IDLE_MS) || 5 * 60_000,
 		checkMs: 30_000,
+		typingMaxMs: 6 * 60 * 60_000,
 		connectAttempts: 4,
 		retryMs: 3000,
 	});

@@ -8,8 +8,17 @@ export type Download = (filePath: string, signal?: AbortSignal) => Promise<Uint8
 /** A Bot API call's result; rejects with Telegram's description when it refused. */
 export type Api = (method: string, payload: object, signal?: AbortSignal) => Promise<any>;
 
-/** An error whose message is the bot's own: a Telegram method and a status, without the token or what was sent. */
-export class TelegramError extends Error {}
+/**
+ * An error whose message is the bot's own: a Telegram method and a status, without the token or what was sent; `code`,
+ * Telegram's `error_code` when it refused.
+ */
+export class TelegramError extends Error {
+	code?: number;
+	constructor(message: string, code?: number) {
+		super(message);
+		this.code = code;
+	}
+}
 
 /** What the log says of an error: Telegram's description, or the error's own message. */
 export const reason = (error: any) => String(error?.message ?? error);
@@ -45,7 +54,7 @@ export const apiOf =
 	async (method, payload, signal) => {
 		const result = await request(method, payload, signal);
 		// Telegram's description, as Milo said it, or its status.
-		if (!result.ok) throw new TelegramError(`Telegram ${method}: ${result.description || result.error_code}`);
+		if (!result.ok) throw new TelegramError(`Telegram ${method}: ${result.description || result.error_code}`, result.error_code);
 		return result.result;
 	};
 

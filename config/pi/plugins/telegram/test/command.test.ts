@@ -24,7 +24,7 @@ after(() => bot.stop());
 
 async function daemon() {
 	mkdirSync(p.state, { recursive: true, mode: 0o700 });
-	const each = new Daemon({ paths: p, entry: "telegram", apiBase: bot.base, pd: "pd", env: hostEnv(), hostArgs: HOST_ARGS, idleMs: 60000, checkMs: 1000, connectAttempts: 1, retryMs: 0, log: () => undefined });
+	const each = new Daemon({ paths: p, entry: "telegram", apiBase: bot.base, pd: "pd", env: hostEnv(), hostArgs: HOST_ARGS, idleMs: 60000, checkMs: 1000, typingMaxMs: 60000, connectAttempts: 1, retryMs: 0, log: () => undefined });
 	each.exit = (code) => void exits.push(code);
 	await each.start();
 	return each;
@@ -76,8 +76,14 @@ test("/telegram manages the daemon's token and allowed users, and says so when i
 	assert.deepEqual(await pi.run("allow 42"), [["info", "已允许 Telegram 用户 42。"]]);
 	assert.deepEqual(await pi.run("remove 7"), [["info", "Telegram 用户 7 不在允许列表中。"]]);
 	assert.deepEqual(await pi.run(""), [["info", "Telegram：已登录。允许的用户：42。"]]);
+	// A token Telegram rejects: polling stops, and /telegram says why.
+	bot.pollRefusal = 401;
+	await until(() => first.problem === "unauthorized", "the rejection", 70000);
+	assert.deepEqual(await pi.run(""), [["warning", "Telegram：已登录。令牌已失效，已停止接收消息，请用 /telegram login 重新登录。允许的用户：42。"]]);
+	bot.pollRefusal = undefined;
 	assert.deepEqual(await pi.run("allow x"), [["error", "Usage: /telegram [login|logout|allow <user id>|remove <user id>|start|stop]"]]);
 	assert.deepEqual(await pi.run("logout"), [["info", "已退出 Telegram。"]]);
+	assert.deepEqual(await pi.run(""), [["info", "Telegram：未登录。允许的用户：42。"]]);
 	assert.ok(!existsSync(p.token));
 	assert.deepEqual(await pi.run("remove 42"), [["info", "已移除 Telegram 用户 42。"]]);
 	assert.deepEqual(await pi.run("stop"), [["info", "Telegram 服务已停止。"]]);

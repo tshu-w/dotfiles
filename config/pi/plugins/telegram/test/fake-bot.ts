@@ -16,6 +16,9 @@ export class FakeBot {
 	refuse = new Set<string>();
 	/** Methods that get no answer, as when Telegram cannot be reached. */
 	silent = new Set<string>();
+	/** getUpdates' refusal, as of a revoked token (401) or another poller (409), and how many polls came. */
+	pollRefusal?: number;
+	polls = 0;
 
 	constructor(token: string) {
 		this.token = token;
@@ -70,6 +73,8 @@ export class FakeBot {
 			}
 		} else if (raw.length) body = JSON.parse(raw.toString("utf8"));
 		if (method === "getUpdates") {
+			this.polls++;
+			if (this.pollRefusal) return { status: this.pollRefusal, body: JSON.stringify({ ok: false, error_code: this.pollRefusal, description: this.pollRefusal === 401 ? "Unauthorized" : "Conflict: terminated by other getUpdates request" }) };
 			this.updates = this.updates.filter((update) => update.update_id >= (body.offset ?? 0));
 			if (!this.updates.length) {
 				await new Promise<void>((resolve) => {

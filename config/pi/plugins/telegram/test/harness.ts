@@ -81,7 +81,7 @@ export class World {
 	}
 
 	options(): Options {
-		return { paths: this.paths, entry: "telegram", apiBase: this.bot.base, pd: "pd", env: hostEnv(this.env), hostArgs: HOST_ARGS, idleMs: 60000, checkMs: 500, connectAttempts: 3, retryMs: 300, progressDelay: 200, log: (line) => this.log.push(line) };
+		return { paths: this.paths, entry: "telegram", apiBase: this.bot.base, pd: "pd", env: hostEnv(this.env), hostArgs: HOST_ARGS, idleMs: 60000, checkMs: 500, typingMaxMs: 60000, connectAttempts: 3, retryMs: 300, progressDelay: 200, log: (line) => this.log.push(line) };
 	}
 
 	log: string[] = [];

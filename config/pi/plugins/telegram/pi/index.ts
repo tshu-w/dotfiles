@@ -19,6 +19,12 @@ const LABEL = "dev.pi-telegram.bot";
 const ACTIONS = ["login", "logout", "allow", "remove", "start", "stop"];
 const USAGE = "Usage: /telegram [login|logout|allow <user id>|remove <user id>|start|stop]";
 const NOT_RUNNING = "Telegram 服务未运行。请先用 /telegram start 启动。";
+/** Why the daemon does not get messages, as its status says. */
+const PROBLEMS = {
+	unauthorized: "令牌已失效，已停止接收消息，请用 /telegram login 重新登录。",
+	conflict: "另有程序在接收这个 bot 的消息，正在等待重试。",
+	unreachable: "暂时连不上 Telegram，正在等待重试。",
+};
 
 export default function telegram(pi: ExtensionAPI) {
 	/** The chat of the current Session, as its main Agent's entry names it. */
@@ -83,8 +89,8 @@ export default function telegram(pi: ExtensionAPI) {
 			const [action = "", id, ...rest] = args.trim().split(/\s+/);
 			try {
 				if (action === "" && id === undefined) {
-					const { loggedIn, allowed } = await control("status");
-					ctx.ui.notify(`Telegram：${loggedIn ? "已登录" : "未登录"}。允许的用户：${allowed.length ? allowed.join("、") : "无"}。`, "info");
+					const { loggedIn, allowed, problem } = await control("status");
+					ctx.ui.notify(`Telegram：${loggedIn ? "已登录" : "未登录"}。${PROBLEMS[problem as keyof typeof PROBLEMS] ?? ""}允许的用户：${allowed.length ? allowed.join("、") : "无"}。`, problem ? "warning" : "info");
 				} else if (action === "login" && id === undefined) {
 					await control("status");
 					const token = (await ctx.ui.input("请输入 Telegram Bot 令牌"))?.trim();

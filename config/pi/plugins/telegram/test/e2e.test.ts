@@ -262,6 +262,41 @@ test("an allowed user's message in a group goes to the group's main Agent, with 
 	assert.equal(world.entries("42").length, 0);
 });
 
+test("polling: a rejected token stops it, another poller makes it wait longer each time", async () => {
+	world = new World();
+	await world.bot.start();
+	world.bot.pollRefusal = 409;
+	const daemon = await world.start();
+	await until(() => daemon.problem === "conflict", "the conflict");
+	const start = world.bot.polls;
+	await new Promise((resolve) => setTimeout(resolve, 3500));
+	// Waits of 2 s, then 4 s: one poll more in 3.5 s, not one each 2 s.
+	assert.ok(world.bot.polls - start <= 1, `${world.bot.polls - start} polls`);
+	assert.ok(world.log.some((line) => line.includes("telegram: poll: Telegram getUpdates: Conflict: terminated by other getUpdates request; again in 2 s")));
+	await until(() => world!.log.some((line) => line.endsWith("request; again in 4 s")), "the longer wait", 10000);
+	world.bot.pollRefusal = undefined;
+	await until(() => daemon.problem === undefined, "the recovery", 15000);
+	world.bot.pollRefusal = 401;
+	await until(() => daemon.problem === "unauthorized", "the rejection", 70000);
+	const stopped = world.bot.polls;
+	await new Promise((resolve) => setTimeout(resolve, 3000));
+	assert.equal(world.bot.polls, stopped);
+	assert.ok(world.log.some((line) => line.endsWith("telegram: poll: Telegram getUpdates: Unauthorized; stopped until /telegram login")));
+});
+
+test("typing stops after its longest time, the progress message stays", async () => {
+	world = new World();
+	const daemon = await world.start({ typingMaxMs: 300 });
+	world.bot.send("hold long");
+	await until(() => daemon.links.get("42")?.running, "the turn");
+	await new Promise((resolve) => setTimeout(resolve, 5500));
+	assert.equal(world.bot.of("sendChatAction").length, 1);
+	assert.ok(world.bot.sent().some((each) => each.body.text.startsWith("✨")));
+	assert.equal(world.bot.of("deleteMessage").length, 0);
+	world.release();
+	await until(() => world!.bot.of("deleteMessage").length, "the progress message's removal");
+});
+
 test("the tool uploads files from the Session's directory and downloads attachments", async () => {
 	world = new World();
 	await world.start();

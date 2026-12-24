@@ -30,6 +30,9 @@ Milo, the user's assistant on Telegram, as a Pi plugin: each chat an allowed use
   Session once it is idle and sent again only when it is not there.
 - On `session_start` the extension asks the daemon to retire; when the plugin's code on disk differs from its own and
   loads, the daemon exits with 75 once nothing is being sent, and launchd starts the new code.
+- Polling: a token Telegram rejects (401) stops it until `/telegram login`; other failures, as another process
+  polling the bot (409), are tried again after a wait that doubles up to a minute. `/telegram` says which.
+- Typing shows for at most 6 hours of a turn; the progress message stays until the turn ends.
 - Chats: allowed users' messages, in their private chats and in groups, as Milo took them; a group's message carries
   `<sender …/>`. A group is served while one of the allowed users who wrote there is still allowed.
 - Trust: the user's account. The token file and the control socket are private to it, so any process of the user,
