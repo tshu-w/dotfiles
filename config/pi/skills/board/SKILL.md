@@ -20,5 +20,4 @@ description: "Maintains the user's global board (`~/.config/pi/tape/memory/board
 
 1. Verify first: `agent list state=running`, the latest commits of the repos involved, and daemon log lines about items in progress; update the file and `更新：`.
 2. Render: `node ~/.config/pi/skills/board/scripts/board.mjs` builds the HTML fragment with tabs 等你, 在做, 排队, 等我, 今天做完 (opens 等你 when the user has items, else 在做), writes it to `--out <file>` or a temporary file, and prints the path.
-3. Show it. Transitional, until `visualize` takes a path: run the script with `--thread "$PI_SESSION_ID"` (a UUIDv7) instead; it writes `board.html` into this thread's visualization folder and prints `::codex-inline-vis{file="board.html"}`. Send one `message_user`: one or two sentences on what matters most (key changes, anything waiting on the user), ending with that marker line in the same message.
-   Once `visualize` takes a path, replace this step with: `message_user` with the one or two sentences, then call `visualize(name: "board", path: <printed path>)`.
+3. Send one `message_user` with one or two sentences on what matters most (key changes, anything waiting on the user), then call `visualize(name: "board", path: <printed path>)` directly, not inside `program`, so the picture lands below the text.

@@ -1,17 +1,11 @@
 #!/usr/bin/env node
-// Renders the board Markdown as an HTML fragment and prints the file's path.
-// Transitional, until `visualize` takes a path: `--thread <id>` writes it into that thread's pi-codex-remote
-// visualization folder instead and prints the App marker that shows it.
-import { randomUUID } from 'node:crypto';
+// Renders the board Markdown as an HTML fragment and prints the path of the file it wrote.
 import { realpathSync } from 'node:fs';
-import { mkdir, mkdtemp, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
-
-const uuidV7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const htmlName = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
 // Board section → tab, in tab order. Other sections stay out of the picture.
 export const TABS = [
@@ -106,52 +100,15 @@ export function renderBoard(md) {
 `;
 }
 
-/** The App's date folders for a thread, from the time in its UUIDv7 ID (UTC). */
-export function visualizationDir(stateDir, threadId) {
-  if (typeof threadId !== 'string' || !uuidV7.test(threadId)) {
-    throw new Error(`Thread ID ${JSON.stringify(threadId ?? '')} is not a UUIDv7, so it has no visualization folder; pass --thread <v7 id>.`);
-  }
-  const d = new Date(Number.parseInt(`${threadId.slice(0, 8)}${threadId.slice(9, 13)}`, 16));
-  const date = [String(d.getUTCFullYear()), String(d.getUTCMonth() + 1).padStart(2, '0'), String(d.getUTCDate()).padStart(2, '0')];
-  return join(stateDir, 'visualizations', ...date, threadId);
-}
-
-/** Writes `<name>.html` into the thread's folder by rename, replacing one of that name; returns its path. */
-export async function writeVisualization(stateDir, threadId, name, html) {
-  if (!htmlName.test(name)) throw new Error('Name must be lowercase letters, digits, and hyphens.');
-  const dir = visualizationDir(stateDir, threadId);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const path = join(dir, `${name}.html`), temp = join(dir, `.${randomUUID()}.tmp`);
-  const file = await open(temp, 'wx', 0o600);
-  try {
-    await file.writeFile(html);
-    await file.close();
-    await rename(temp, path);
-  } catch (e) {
-    await file.close().catch(() => {});
-    await rm(temp, { force: true });
-    throw e;
-  }
-  return path;
-}
-
 async function main() {
   const { values } = parseArgs({
     options: {
       board: { type: 'string', default: join(homedir(), '.config/pi/tape/memory/board.md') },
       out: { type: 'string' },
-      thread: { type: 'string' },
-      'state-dir': { type: 'string', default: join(homedir(), '.local/state/pi/codex-remote') },
-      name: { type: 'string', default: 'board' },
     },
   });
   const html = renderBoard(await readFile(values.board, 'utf8'));
-  if (values.thread !== undefined) {
-    await writeVisualization(values['state-dir'], values.thread, values.name, html);
-    console.log(`::codex-inline-vis{file="${values.name}.html"}`);
-    return;
-  }
-  const out = values.out ?? join(await mkdtemp(join(tmpdir(), 'board-')), `${values.name}.html`);
+  const out = values.out ? resolve(values.out) : join(await mkdtemp(join(tmpdir(), 'board-')), 'board.html');
   await writeFile(out, html);
   console.log(out);
 }

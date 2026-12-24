@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { defaultTab, escapeHtml, parseBoard, renderBoard, visualizationDir, writeVisualization } from './board.mjs';
+import { defaultTab, escapeHtml, parseBoard, renderBoard } from './board.mjs';
 
 const BOARD = `# 看板
 
@@ -33,8 +33,6 @@ const BOARD = `# 看板
 | 不进图 | 秘密 | |
 `;
 
-// 2026-11-04T... UTC, as the thread the board was first drawn in.
-const V7 = '01a1a514-c53a-75ff-9e6d-9962d45e18c1';
 const dataOf = html => JSON.parse(html.match(/var data=(.*);/)[1]);
 
 test('parses the time and each section table, dropping header, rule, and backticks, unescaping \\|', () => {
@@ -70,47 +68,24 @@ test('opens 等你 when the user has something to do, else 在做', () => {
   assert.match(renderBoard(BOARD.replace(/## 等用户[\s\S]*?(?=## 今天)/, '')), /cur="在做"/);
 });
 
-test('files under the UTC date of a v7 ID and refuses other IDs', () => {
-  assert.equal(visualizationDir('/s', V7), `/s/visualizations/2026/11/04/${V7}`);
-  for (const id of [undefined, '', 'b061217c', '0e5c2a3e-1b2c-4d5e-8f90-123456789abc']) {
-    assert.throws(() => visualizationDir('/s', id), /not a UUIDv7/);
-  }
-});
-
-test('writes and replaces the file, leaving no temporary file', async () => {
-  const stateDir = mkdtempSync(join(tmpdir(), 'board-'));
-  try {
-    const path = await writeVisualization(stateDir, V7, 'board', 'one');
-    await writeVisualization(stateDir, V7, 'board', 'two');
-    assert.equal(readFileSync(path, 'utf8'), 'two');
-    assert.deepEqual(readdirSync(visualizationDir(stateDir, V7)), ['board.html']);
-    await assert.rejects(writeVisualization(stateDir, V7, 'Board', 'x'), /lowercase/);
-  } finally {
-    rmSync(stateDir, { recursive: true, force: true });
-  }
-});
-
-test('CLI writes the HTML to --out or a temporary file and prints its path, or with --thread into the thread folder and prints the marker', () => {
+test('CLI writes the HTML to --out, resolved, or a temporary file, and prints its absolute path', () => {
   const dir = mkdtempSync(join(tmpdir(), 'board-'));
   const script = fileURLToPath(new URL('./board.mjs', import.meta.url));
   try {
-    const board = join(dir, 'board.md'), stateDir = join(dir, 'state');
+    const board = join(dir, 'board.md');
     writeFileSync(board, BOARD);
-    const run = (...args) => execFileSync(process.execPath, [script, '--board', board, '--state-dir', stateDir, ...args], { encoding: 'utf8', stdio: 'pipe' });
+    const run = (...args) => execFileSync(process.execPath, [script, '--board', board, ...args], { cwd: dir, encoding: 'utf8', stdio: 'pipe' });
     const out = join(dir, 'out.html');
-    assert.equal(run('--out', out), `${out}\n`);
+    assert.equal(run('--out', 'out.html'), `${realpathSync(dir)}/out.html\n`);
     assert.equal(readFileSync(out, 'utf8'), renderBoard(BOARD));
     const temp = run().trim();
     try {
-      assert.match(temp, /board-.*[/\\]board\.html$/);
+      assert.match(temp, /^\/.*board-.*\/board\.html$/);
       assert.equal(readFileSync(temp, 'utf8'), renderBoard(BOARD));
     } finally {
       rmSync(join(temp, '..'), { recursive: true, force: true });
     }
-    assert.throws(() => readdirSync(stateDir));
-    assert.equal(run('--thread', V7), '::codex-inline-vis{file="board.html"}\n');
-    assert.equal(readFileSync(join(visualizationDir(stateDir, V7), 'board.html'), 'utf8'), renderBoard(BOARD));
-    for (const id of ['b061217c', '']) assert.throws(() => run('--thread', id), e => /not a UUIDv7/.test(e.stderr));
+    assert.throws(() => run('--thread', 'x'), e => /thread/.test(e.stderr));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
