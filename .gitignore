@@ -5,6 +5,10 @@
 !**/gnupg/gpg-agent.conf
 !**/gnupg/public.asc
 
+### Pi ###
+# Milo's bot token, left beside its removed code until the user deletes it.
+config/pi-assistant/pi-assistant.env
+
 ### Node.js ###
 node_modules/
 

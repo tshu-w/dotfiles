@@ -64,15 +64,14 @@ A host keeps the options of what started it: a chat's Session first opened from 
 and `model-fallback.ts`. pi-agents counts only `message_user` in "You have sent the user N messages", so a chat's
 Session never gets that half of its note.
 
-### Replacing Milo, and back
+### Milo, before this
 
-The plugin takes over Milo's bot and its main Agents `telegram:<chat>` (`PI_TELEGRAM_ENTRY` in the plist), whose
-Sessions go on. Two pollers of one token get 409 from Telegram, so only one of the two launchd jobs runs, the other
-disabled. A host keeps the options of what started it, so at each change the `telegram:*` hosts are ended first,
-once idle, for the new side to open the Sessions again with its own; a disabled bot (`enabled` missing) makes no
-Session a chat's, so that Milo's Sessions lose nothing when it comes back. Switch: stop Milo once idle, move its
-token, allowed users, and offset (no update comes twice), then `enabled` and `bootstrap`. Back: remove `enabled`,
-`bootout` and disable this job, end the `telegram:*` hosts, enable and `bootstrap` Milo's.
+The plugin replaced Milo, the standalone bot in `config/pi-assistant/`, now only in git history (the parent of the
+commit that removed it). It took over Milo's bot and its main Agents `telegram:<chat>` (`PI_TELEGRAM_ENTRY` in the
+plist), whose Sessions went on. To go back: `/telegram stop`, `bootout` and disable this job, end the
+`telegram:*` hosts (a host keeps the options of what started it), restore `config/pi-assistant/` from history with
+its env file and `~/.config/pi-assistant` link, give it this bot's offset, then link and `bootstrap` its plist.
+Only one of the two may poll: two pollers of one token get 409.
 
 ## Develop
 
