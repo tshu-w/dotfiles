@@ -2,8 +2,8 @@
   "name": "pi-local",
   "private": true,
   "scripts": {
-    "typecheck": "tsc --noEmit && npm run check --prefix plugins/claude-bridge && npm run check --prefix plugins/antigravity-bridge && npm run check --prefix plugins/secret-guard && npm run check --prefix plugins/web",
-    "test": "npm run typecheck && node scripts/isolated-test.mjs --test \"extensions/*/tests/*.test.{cjs,js,ts}\" && npm test --workspace=chatgpt-computer-use-mcp && npm test --prefix plugins/claude-bridge && npm test --prefix plugins/antigravity-bridge && npm test --prefix plugins/secret-guard && npm test --prefix plugins/web"
+    "typecheck": "tsc --noEmit && npm run check --prefix plugins/claude-bridge && npm run check --prefix plugins/antigravity-bridge && npm run check --prefix plugins/secret-guard && npm run check --prefix plugins/web && npm run check --prefix plugins/telegram",
+    "test": "npm run typecheck && node scripts/isolated-test.mjs --test \"extensions/*/tests/*.test.{cjs,js,ts}\" && npm test --workspace=chatgpt-computer-use-mcp && npm test --prefix plugins/claude-bridge && npm test --prefix plugins/antigravity-bridge && npm test --prefix plugins/secret-guard && npm test --prefix plugins/web && npm test --prefix plugins/telegram"
   },
   "workspaces": [
     "extensions/pi-custom",

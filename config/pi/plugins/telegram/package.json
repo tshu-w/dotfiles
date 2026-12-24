@@ -1,0 +1,23 @@
+{
+	"name": "telegram",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"engines": {
+		"node": ">=26.15.1"
+	},
+	"pi": {
+		"extensions": [
+			"pi/index.ts"
+		]
+	},
+	"devDependencies": {
+		"@types/node": "26.6.11",
+		"typescript": "7.1.1-rc"
+	},
+	"scripts": {
+		"check": "tsc -p pi",
+		"test": "node ../../scripts/isolated-test.mjs --test --test-timeout=120000 \"test/*.test.ts\"",
+		"test:min-pi": "node test/min-pi.mjs"
+	}
+}
