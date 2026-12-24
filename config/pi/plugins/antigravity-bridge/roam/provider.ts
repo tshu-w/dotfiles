@@ -91,15 +91,17 @@ export type AntigravityRequests = { readonly provider: Provider<Api>; close(): P
 
 /**
  * The provider over bridges whose state is in `dir` and whose `agy` runs in `cwd()`; `connect` and `usageReader` stand
- * in for `agy`'s connection and its native usage in tests.
+ * in for `agy`'s connection and its native usage in tests; a conversation's `agy` stops after it sat idle `idleMs`
+ * (the core's default when not given), and its next request resumes the session.
  */
 export function antigravityRequests(options: {
 	readonly dir: string;
 	readonly cwd: () => string;
 	readonly connect?: Parameters<typeof createAntigravityBridge>[0]["connect"];
 	readonly usageReader?: Parameters<typeof createAntigravityBridge>[0]["usageReader"];
+	readonly idleMs?: number;
 }): AntigravityRequests {
-	const { dir, cwd, connect, usageReader } = options;
+	const { dir, cwd, connect, usageReader, idleMs } = options;
 	const bridges = new Map<string, Bridge>();
 	/** The bridges of requests run once, while they run. */
 	const once = new Set<Bridge>();
@@ -125,6 +127,7 @@ export function antigravityRequests(options: {
 			onContextFailure,
 			connect,
 			usageReader,
+			idleMs,
 			// The saved checkpoint is taken once: a second taker of the same file starts over.
 			claim: (state) => {
 				const path = statePath(sessionId);

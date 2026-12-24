@@ -109,7 +109,13 @@ export function createAntigravityBridge(options: {
   onImport?(losses: ImportLosses): void; onContextFailure?(message: string, diagnostic?: ContextDiagnostic): void;
   save?(state: BridgeState): boolean | void; claim?(state: BridgeState): boolean;
   connect?: typeof createAcpConnection; usageReader?: typeof createNativeUsageReader;
+  // How long agy may sit idle after a turn before its process is stopped; the next turn resumes the native session.
+  idleMs?: number;
 }) {
+  const idleMs = options.idleMs ?? 10 * 60_000;
+  let idle: ReturnType<typeof setTimeout> | undefined;
+  // Requests of this native session not yet past their setup; a reset forgets those it made stale.
+  const starting = new Set<object>();
   let checkpoint: BridgeState | undefined, checkpointShared = false, interruptedTool: { id: string; error: Error } | undefined, rebasedTool: string | undefined;
   let selection: string | undefined, connection: Connection | undefined, sessionId: string | undefined, imported = false, configuration: string | undefined;
   let history: any[] = [], historyDigest: string | undefined, stream: AssistantMessageEventStream | undefined, streamRevision = 0, output: AssistantMessage | undefined;
@@ -138,8 +144,22 @@ export function createAntigravityBridge(options: {
     }
     finishStream(target, message, reason, reason === "error" || reason === "aborted" ? (error?.message ?? "Antigravity request aborted") : undefined);
   }
+  // An idle agy process stops after a while, once no request is starting or running; its checkpoint stays for the next turn.
+  // A request settling while the time runs, such as one a reset left stale, does not restart it.
+  const stopIdle = () => { clearTimeout(idle); idle = undefined; };
+  function wait() {
+    if (idle || stream || prompting || starting.size || !connection) return;
+    idle = setTimeout(() => {
+      idle = undefined;
+      if (stream || prompting || starting.size || !connection) return;
+      const saved = checkpoint, shared = checkpointShared;
+      reset();
+      checkpoint = saved; checkpointShared = shared;
+    }, idleMs);
+    idle.unref?.();
+  }
   function reset(error = new Error("Antigravity session context changed"), rawError = error) {
-    clearInterval(contextSampler); contextSampler = undefined;
+    stopIdle(); starting.clear(); clearInterval(contextSampler); contextSampler = undefined;
     if (error.message.startsWith(NOT_VERIFIED) || error.message === MCP_LIMIT_EXCEEDED) options.onContextFailure?.(error.message);
     const userAborted = !!request.signal?.aborted, cw = model?.contextWindow ?? 0, overflow = !userAborted && toolDelivered && isOverflow(error.message, cw);
     let surfaced = error;
@@ -442,7 +462,8 @@ export function createAntigravityBridge(options: {
     },
     streamSimple(selected: Model<any>, context: TranscriptContext, settings: SimpleStreamOptions = {}) {
       const target = createAssistantMessageEventStream(), origPrompt = promptUsage, origRev = streamRevision, followsTool = prompting && toolDelivered;
-      void start(target, selected, context, settings).catch((error) => {
+      const token = {}; stopIdle(); starting.add(token);
+      void start(target, selected, context, settings).finally(() => { starting.delete(token); wait(); }).catch((error) => {
         if (ended.has(target)) return;
         const raw = error instanceof Error ? error : new Error(String(error)), userAborted = !!settings.signal?.aborted;
         const unsafe = followsTool || (stream === target && prompting && toolDelivered);

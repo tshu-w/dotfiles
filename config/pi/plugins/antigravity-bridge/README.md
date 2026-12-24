@@ -3,7 +3,8 @@
 Gemini models through Antigravity (`agy acp`), signed in with your own Google account: one core, two hosts.
 
 - `core/`: the bridge (no host's API): Pi's requests run by `agy acp` with Pi's tools over MCP, its history imported
-  into Antigravity's native sessions and resumed from saved checkpoints.
+  into Antigravity's native sessions and resumed from saved checkpoints. A session's `agy` stops after ten minutes
+  idle (no request starting, running, or waiting for a tool result); its next turn resumes from the checkpoint.
 - `pi/`: the Pi extension (`pi.extensions`).
 - `roam/`: the Pi Roam plugin `tshuw.antigravity` (`chord.plugins`), its docs in `roam/README.md`.
 

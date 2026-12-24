@@ -18,11 +18,11 @@ function logContextFailure(message: string, diagnostic?: ContextDiagnostic) {
   try { mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 }); appendFileSync(join(STATE_DIR, "native-errors.log"), `${new Date().toISOString()} ${message}${diagnostic ? ` ${JSON.stringify(diagnostic)}` : ""}\n`, { mode: 0o600 }); } catch {}
 }
 
-export function registerAntigravity(pi: ExtensionAPI) {
+export function registerAntigravity(pi: ExtensionAPI, options: { idleMs?: number } = {}) {
   let context: ExtensionContext | undefined, sessionId: string | undefined;
   const clear = () => { if (sessionId) rmSync(statePath(sessionId), { force: true }); };
   const bridge = createAntigravityBridge({
-    cwd: () => context!.cwd, piSessionId: () => sessionId, onContextFailure: logContextFailure,
+    cwd: () => context!.cwd, piSessionId: () => sessionId, onContextFailure: logContextFailure, idleMs: options.idleMs,
     onImport(losses) {
       if (!context?.hasUI) return;
       const items = ([[losses.toolResultsTruncated, "tool result", "shortened"], [losses.toolImagesOmitted, "image", "omitted"]] as const)

@@ -12,7 +12,7 @@ How `roam/` sits on Pi Roam 1.10.0 and 1.11.0, and what was found out about it.
 - **Worker** (`roam/worker.ts`, `roam/provider.ts`): `ModelProviderCode` loads a pi-ai provider with one bridge per
   conversation, keyed by Durable's provider session id. Checkpoints and `native-errors.log` are in the worker's
   directory (`<worker dir>/antigravity/`). The part's close (the worker's stop, a reload) resets every bridge, ending
-  its `agy` processes.
+  its `agy` processes; a conversation's `agy` also stops after ten minutes idle (the core's, as on Pi).
 - **`agy`'s folder**: the main conversation's location when its machine is This device, else the worker's directory.
   Antigravity's own folder is `$GEMINI_HOME`, else `~/.gemini`, of the worker's environment.
 - **Identity** (`roam/identity.ts`): Roam's `identity` section ("You are Pi, the agent of Pi Roam, …", where it runs and

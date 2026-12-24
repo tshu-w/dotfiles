@@ -2467,6 +2467,150 @@ test("reset settles only after the native process stops", async (t) => {
   await Promise.all(closing);
 });
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("an idle agy process stops after a while, and the next turn resumes its native session", async (t) => {
+  let saved, claims = 0;
+  const h = harness(t, undefined, {}, { idleMs: 20, save: state => { saved = structuredClone(state); return true; }, claim: state => { claims++; const ok = JSON.stringify(saved) === JSON.stringify(state); saved = undefined; return ok; } });
+  const history = [user("first")];
+  const first = await started(h, history);
+  history.push(await finishTurn(first, "answer"));
+  h.bridge.settle();
+  assert.equal(first.connection.closed, false);
+  await sleep(60);
+  assert.equal(first.connection.closed, true);
+  assert.ok(saved, "the saved checkpoint stays for the next turn");
+  const next = await started(h, [...history, user("second")], 1);
+  assert.deepEqual([claims, saved], [1, undefined], "the next turn takes the saved checkpoint");
+  assert.deepEqual([next.connection.calls[0].method, next.connection.calls[0].params.sessionId], ["session/resume", first.connection.sessionId]);
+  assert.deepEqual(next.connection.prompts[0].params.prompt, [{ type: "text", text: "second" }]);
+  await finishTurn(next);
+  assert.equal(h.connections.length, 2);
+});
+
+test("agy sits idle for ten minutes by default", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const h = harness(t);
+  const first = await started(h, [user("first")]);
+  await finishTurn(first);
+  t.mock.timers.tick(10 * 60_000 - 1);
+  assert.equal(first.connection.closed, false);
+  t.mock.timers.tick(1);
+  assert.equal(first.connection.closed, true);
+});
+
+test("an unsaved checkpoint also resumes after the idle stop", async (t) => {
+  const h = harness(t, undefined, {}, { idleMs: 20 });
+  const history = [user("first")];
+  const first = await started(h, history);
+  history.push(await finishTurn(first));
+  await sleep(60);
+  assert.equal(first.connection.closed, true);
+  const next = await started(h, [...history, user("second")], 1);
+  assert.deepEqual([next.connection.calls[0].method, next.connection.calls[0].params.sessionId], ["session/resume", first.connection.sessionId]);
+  await finishTurn(next);
+});
+
+test("agy is not stopped as idle while a prompt runs or waits for a tool result", async (t) => {
+  const h = harness(t, undefined, {}, { idleMs: 20 });
+  const running = await started(h, [user("slow")]);
+  await sleep(60);
+  assert.equal(running.connection.closed, false, "a running prompt");
+  const history = [user("slow"), await finishTurn(running), user("use echo")];
+  const gap = await enterToolGap(h, { history });
+  await sleep(60);
+  assert.equal(gap.connection.closed, false, "a tool gap");
+  const next = h.stream([...history, gap.answer, gap.result]);
+  assert.deepEqual(await gap.pending, { content: gap.result.content, isError: false });
+  gap.connection.chunk("done"); gap.connection.finish();
+  assert.equal((await next.result()).stopReason, "stop");
+  assert.equal(h.connections.length, 1);
+  await sleep(60);
+  assert.equal(gap.connection.closed, true, "idle once the turn ended");
+});
+
+test("a request starting while idle keeps agy, also when its payload hook outlasts the idle time", async (t) => {
+  const h = harness(t, undefined, {}, { idleMs: 30 });
+  const history = [user("first")];
+  const first = await started(h, history);
+  history.push(await finishTurn(first));
+  await sleep(15);
+  const hook = deferred();
+  const next = h.stream([...history, user("second")], { onPayload: () => hook.promise });
+  // A request that fails before it starts restarts the idle time, not ending the waiting one.
+  assert.equal((await h.stream([...history, user("x")], { maxTokens: 1 }).result()).stopReason, "error");
+  await sleep(80);
+  assert.equal(first.connection.closed, false);
+  hook.resolve(undefined);
+  await until(() => first.connection.prompts.length === 2);
+  assert.equal(h.connections.length, 1);
+  first.connection.chunk("again"); first.connection.finish();
+  assert.equal((await next.result()).stopReason, "stop");
+});
+
+test("a request left stale by a reset while its payload hook runs does not keep the next agy from stopping", async (t) => {
+  const h = harness(t, undefined, {}, { idleMs: 20 });
+  const hook = deferred();
+  t.after(() => hook.resolve(undefined));
+  const stale = h.stream([user("stale")], { onPayload: () => hook.promise });
+  await tick();
+  h.bridge.reset();
+  const history = [user("first")];
+  const first = await started(h, history);
+  await finishTurn(first);
+  await sleep(60);
+  assert.equal(first.connection.closed, true);
+  hook.resolve(undefined);
+  assert.equal((await stale.result()).stopReason, "error");
+});
+
+test("a stale request settling while agy sits idle keeps the idle deadline", async (t) => {
+  const h = harness(t, undefined, {}, { idleMs: 40 });
+  const hook = deferred();
+  t.after(() => hook.resolve(undefined));
+  const stale = h.stream([user("stale")], { onPayload: () => hook.promise });
+  await tick();
+  h.bridge.reset();
+  const first = await started(h, [user("first")]);
+  await finishTurn(first);
+  await sleep(25);
+  hook.resolve(undefined);
+  assert.equal((await stale.result()).stopReason, "error");
+  await sleep(30);
+  assert.equal(first.connection.closed, true);
+});
+
+test("a request failing before it starts leaves agy to stop as idle", async (t) => {
+  const h = harness(t, undefined, {}, { idleMs: 20 });
+  const history = [user("first")];
+  const first = await started(h, history);
+  history.push(await finishTurn(first));
+  await sleep(10);
+  assert.equal((await h.stream([...history, user("x")], { maxTokens: 1 }).result()).stopReason, "error");
+  await sleep(60);
+  assert.equal(first.connection.closed, true);
+});
+
+test("a request arriving as idle agy stops resumes only after the old process exited", async (t) => {
+  const stopped = deferred();
+  t.after(() => stopped.resolve());
+  const h = harness(t, undefined, {}, { idleMs: 20, stopped: () => stopped.promise });
+  const history = [user("first")];
+  const first = await started(h, history);
+  history.push(await finishTurn(first));
+  await sleep(60);
+  assert.equal(first.connection.closed, true);
+  const next = h.stream([...history, user("second")]);
+  await sleep(40);
+  assert.equal(h.connections.length, 1, "waits for the old process");
+  stopped.resolve();
+  await until(() => h.connections[1]?.prompts.length);
+  assert.equal(h.connections.length, 2);
+  assert.deepEqual([h.connections[1].calls[0].method, h.connections[1].calls[0].params.sessionId], ["session/resume", first.connection.sessionId]);
+  h.connections[1].chunk("again"); h.connections[1].finish();
+  assert.equal((await next.result()).stopReason, "stop");
+});
+
 test("reset waits for a late startup process even if closing it fails", async (t) => {
   const ready = deferred(), stopped = deferred();
   t.after(() => stopped.resolve());
@@ -2585,6 +2729,29 @@ for (const disableContinuation of [false, true]) test(`${disableContinuation ? "
   assert.equal((await pending.result()).stopReason, "aborted");
   await tick();
   assert.equal(temporary.connections[0].closed, true);
+});
+
+test("a Pi session's idle agy stops, and its next turn resumes the native session", async (t) => {
+  const { stub, register } = await withStubbedAntigravity(t, "pi-agy-idle-",
+    "exports.PROVIDER_ID='antigravity'; exports.createAntigravityBridge=options=>exports.factory(options);");
+  const instances = [];
+  require(stub).factory = options => { const h = harness(t, undefined, {}, options); instances.push({ ...h, options }); return h.bridge; };
+  const { id, handlers, provider } = registerAntigravitySession(t, pi => register(pi, { idleMs: 20 }), {
+    sessionManager: { getSessionFile: () => undefined, getLeafId: () => undefined },
+  });
+  const request = messages => provider.streamSimple(model, ai.normalizeContext({ systemPrompt: "Use Pi tools only.", tools: [tool], messages }), { sessionId: id });
+  const main = instances[0], history = [user("first")];
+  assert.equal(main.options.idleMs, 20);
+  const first = request(history);
+  await until(() => main.connections[0]?.prompts.length);
+  history.push(await finishTurn({ stream: first, connection: main.connections[0] }));
+  handlers.get("agent_settled")();
+  await sleep(60);
+  assert.equal(main.connections[0].closed, true);
+  const next = request([...history, user("second")]);
+  await until(() => main.connections[1]?.prompts.length);
+  assert.deepEqual([main.connections[1].calls[0].method, main.connections[1].calls[0].params.sessionId], ["session/resume", main.connections[0].sessionId]);
+  await finishTurn({ stream: next, connection: main.connections[1] });
 });
 
 test("independent requests without a routing ID can import history without continuation persistence", async (t) => {

@@ -217,8 +217,14 @@ afterEach(async () => {
 });
 
 /** A worker's provider over `dir`, closed after the case. */
-function open(agy: ReturnType<typeof standIn>): AntigravityRequests {
-	const requests = antigravityRequests({ dir, cwd: () => cwd, connect: agy.connect, usageReader: agy.usageReader });
+function open(agy: ReturnType<typeof standIn>, idleMs?: number): AntigravityRequests {
+	const requests = antigravityRequests({
+		dir,
+		cwd: () => cwd,
+		connect: agy.connect,
+		usageReader: agy.usageReader,
+		idleMs,
+	});
 	opened.push(requests);
 	return requests;
 }
@@ -268,6 +274,31 @@ describe("a conversation's requests", () => {
 			sessionId: "conv-1",
 		});
 		const resumed = await prompted(agy.connections, 2);
+		assert.deepEqual(
+			resumed.calls.find(({ method }) => method.startsWith("session/")),
+			{
+				method: "session/resume",
+				params: { ...resumed.calls[0]!.params, sessionId: agy.connections[0]!.sessionId },
+			},
+		);
+		assert.deepEqual(resumed.prompts[0]!.params.prompt, [{ type: "text", text: "again" }]);
+		resumed.answer("hello again");
+		assert.equal((await again.result()).stopReason, "stop");
+	});
+
+	it("stops agy once its conversation sat idle, and resumes the session with the next request", async () => {
+		const agy = standIn();
+		const requests = open(agy, 20);
+		const { asked, answer } = await hello(requests, agy);
+		assert.equal(agy.connections[0]!.closed, false);
+		await new Promise((resolve) => setTimeout(resolve, 60));
+		assert.equal(agy.connections[0]!.closed, true);
+		assert.equal(readdirSync(dir).length, 1, "its checkpoint kept");
+		const again = requests.provider.streamSimple(MODEL, transcript([...asked, answer, user("again")]), {
+			sessionId: "conv-1",
+		});
+		const resumed = await prompted(agy.connections, 2);
+		assert.equal(readdirSync(dir).length, 0, "the saved checkpoint taken");
 		assert.deepEqual(
 			resumed.calls.find(({ method }) => method.startsWith("session/")),
 			{
