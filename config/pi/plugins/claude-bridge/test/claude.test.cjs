@@ -79,18 +79,24 @@ function harness(t, accountInfo = async () => ({ apiProvider: "firstParty", subs
         this.begin();
         this.event({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
         this.event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } });
+        // Claude Code records each block it keeps before the block's stop, with the API message's id.
+        this.emit({ type: "assistant", uuid: this.uuid, message: { id: "msg-test", content: [{ type: "text", text }] } });
         this.event({ type: "content_block_stop", index: 0 });
         this.event({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 12 } });
         this.event({ type: "message_stop" });
       },
       // Claude Code's record of the tool uses, which makes the tool gap a resume point.
       record(ids, uuid = "uuid-tools") { this.emit({ type: "assistant", uuid, message: { content: ids.map((id) => ({ type: "tool_use", id })) } }); },
-      tools(specs = ["call-a", "call-b"], outputTokens = 20) {
+      tools(specs = ["call-a", "call-b"], outputTokens = 20, uuid = "uuid-tools") {
         this.begin();
         for (const [index, spec] of specs.entries()) {
-          const { id, name = "mcp__pi__echo", input = {}, partialJson = JSON.stringify({ value: id }) } = typeof spec === "string" ? { id: spec } : spec;
+          const { id, name = "mcp__pi__echo", input = {}, partialJson = JSON.stringify({ value: id }), recorded = true } = typeof spec === "string" ? { id: spec } : spec;
           this.event({ type: "content_block_start", index, content_block: { type: "tool_use", id, name, input } });
           if (partialJson !== null) this.event({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: partialJson } });
+          if (recorded) {
+            let kept = input; try { kept = partialJson === null ? input : JSON.parse(partialJson); } catch {}
+            this.emit({ type: "assistant", uuid, message: { id: "msg-test", content: [{ type: "tool_use", id, name, input: kept }] } });
+          }
           this.event({ type: "content_block_stop", index });
         }
         this.event({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: outputTokens } });
@@ -130,6 +136,8 @@ function harness(t, accountInfo = async () => ({ apiProvider: "firstParty", subs
   return { bridge, calls, saved, traces, stream, start, turn, query, initless: (value = true) => { initless = value; } };
 }
 
+// The bridge's trace of each Claude Code message and block, beside its own decisions.
+const SDK_TRACE = /^(stream|record|user|block|system|result|rate_limit_event) /;
 const callTool = (client, id) => client.callTool({ name: "echo", arguments: { value: id }, _meta: { "claudecode/toolUseId": id } });
 
 test("subscription requests strip API keys and fix the entrypoint without changing the parent environment", async (t) => {
@@ -437,7 +445,8 @@ test("Pi executes parallel tools; MCP pairs out of order and steering is written
   q.text("finished"); q.finish();
   assert.deepEqual((await second.result()).content, [{ type: "text", text: "finished" }]);
   assert.equal(h.calls.length, 1);
-  assert.equal(h.saved.length, 1);
+  // The tool gap's resume point, then the answer's.
+  assert.equal(h.saved.length, 2);
 });
 
 test("an aborted response keeps the resume point and the next turn resumes without it", { timeout: 10000 }, async (t) => {
@@ -628,7 +637,7 @@ test("a side fork whose account check fails removes its fork file", { timeout: 1
 test("requests extending the running main query at its tool gap fork there with the tool results", { timeout: 10000 }, async (t) => {
   const h = harness(t), history = [user("tool")];
   const { stream: first, call: q } = await h.start(history);
-  q.tools(["call-a"]); q.record(["call-a"], "uuid-gap");
+  q.tools(["call-a"], 20, "uuid-gap");
   const answer = await first.result();
   await until(() => h.saved.length === 1);
   assert.equal(h.saved[0].lastUuid, "uuid-gap");
@@ -648,7 +657,7 @@ test("requests extending the running main query at its tool gap fork there with 
 test("diverging history at a tool gap stops the old main query so later turns resume", { timeout: 10000 }, async (t) => {
   const h = harness(t), history = [user("compact me")];
   const { stream: first, call: oldQuery } = await h.start(history);
-  oldQuery.tools(["call-compact"]); oldQuery.record(["call-compact"], "uuid-gap");
+  oldQuery.tools(["call-compact"], 20, "uuid-gap");
   await first.result();
 
   // Compaction replaces history so it no longer extends the paused tool-gap query.
@@ -1044,29 +1053,228 @@ test("a tool gap with an unknown tool name is not a resume point until the resul
   assert.equal(h.saved.length, 0);
 });
 
-test("a tool use Claude Code only recorded, as after its non-streaming fallback, still reaches Pi", { timeout: 10000 }, async (t) => {
+// A streamed attempt Claude Code never records: text, then a call whose input never streamed, up to message_stop.
+function droppedAttempt(q, id = "call-empty") {
+  q.event({ type: "message_start", message: { id: "msg-dropped", model: model.id, usage: { input_tokens: 7 } } });
+  q.event({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+  q.event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "dropped draft" } });
+  q.event({ type: "content_block_stop", index: 0 });
+  q.event({ type: "content_block_start", index: 1, content_block: { type: "tool_use", id, name: "mcp__pi__echo", input: {} } });
+  q.event({ type: "content_block_stop", index: 1 });
+  q.event({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 5 } });
+  q.event({ type: "message_stop" });
+}
+const fallbackRecord = (q, id = "call-b") => q.emit({ type: "assistant", uuid: "uuid-fallback", message: { id: "msg-fallback", model: model.id, usage: { input_tokens: 7, output_tokens: 9 },
+  content: [{ type: "tool_use", id, name: "mcp__pi__echo", input: { value: id } }] } });
+
+test("a streamed attempt Claude Code drops and sends again without streaming reaches Pi once, as sent again", { timeout: 10000 }, async (t) => {
   const h = harness(t), history = [user("run it")];
   const { stream: first, call: q } = await h.start(history);
   const client = await q.client();
-  // A streamed call with no arguments, which Claude Code drops when it retries without streaming.
-  q.tools([{ id: "call-empty", partialJson: null }], 5);
-  const empty = await first.result();
-  assert.deepEqual(empty.content.map((b) => b.arguments), [{}]);
-  const invalid = { ...result("call-empty", "Validation failed"), isError: true };
-  const second = h.stream([...history, empty, invalid]);
-  q.emit({ type: "assistant", uuid: "uuid-fallback", message: { id: "msg-fallback", model: model.id, usage: { input_tokens: 7, output_tokens: 9 },
-    content: [{ type: "tool_use", id: "call-b", name: "mcp__pi__echo", input: { value: "call-b" } }] } });
+  let ended = false; void first.result().then(() => { ended = true; });
+  droppedAttempt(q);
+  for (let i = 0; i < 20; i++) await tick();
+  assert.equal(ended, false, "the unrecorded call is not handed over");
+  fallbackRecord(q);
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const called = callTool(client, "call-b");
   for (let i = 0; i < 20; i++) await tick();
   t.mock.timers.tick(5000);
-  const answer = await second.result();
+  const answer = await first.result();
   assert.equal(answer.stopReason, "toolUse");
   assert.deepEqual(answer.content, [{ type: "toolCall", id: "call-b", name: "echo", arguments: { value: "call-b" } }]);
-  const third = h.stream([...history, empty, invalid, answer, result("call-b", "done")]);
+  const second = h.stream([...history, answer, result("call-b", "done")]);
   assert.equal((await called).content[0].text, "done");
   q.text("finished"); q.finish();
-  assert.deepEqual((await third.result()).content, [{ type: "text", text: "finished" }]);
+  assert.deepEqual((await second.result()).content, [{ type: "text", text: "finished" }]);
+  assert.equal(h.calls.length, 1);
+});
+
+test("a dropped attempt sent again with streaming leaves only the kept one", { timeout: 10000 }, async (t) => {
+  const h = harness(t), { stream, call: q } = await h.start([user("run it")]);
+  droppedAttempt(q);
+  q.tools(["call-b"]);
+  const answer = await stream.result();
+  assert.equal(answer.stopReason, "toolUse");
+  assert.deepEqual(answer.content, [{ type: "toolCall", id: "call-b", name: "echo", arguments: { value: "call-b" } }]);
+  assert.ok(h.traces.some((line) => line.startsWith("discarded msg-dropped")));
+});
+
+test("a dropped text answer is replaced by the one Claude Code kept without streaming", { timeout: 10000 }, async (t) => {
+  const h = harness(t), { stream, call: q } = await h.start([user("say it")]);
+  q.event({ type: "message_start", message: { id: "msg-dropped", model: model.id, usage: { input_tokens: 7 } } });
+  q.event({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+  q.event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "dropped draft" } });
+  q.emit({ type: "assistant", uuid: q.uuid, message: { id: "msg-kept", model: model.id, stop_reason: "end_turn", usage: { input_tokens: 7, output_tokens: 3 }, content: [{ type: "text", text: "kept answer" }] } });
+  q.emit({ type: "result", subtype: "success", is_error: false, result: "done" });
+  const answer = await stream.result();
+  assert.equal(answer.stopReason, "stop");
+  assert.deepEqual(answer.content, [{ type: "text", text: "kept answer" }]);
+});
+
+test("an attempt whose first block Claude Code kept still drops its unrecorded tool call when sent again", { timeout: 10000 }, async (t) => {
+  const h = harness(t), { stream, call: q } = await h.start([user("run it")]);
+  q.event({ type: "message_start", message: { id: "msg-dropped", model: model.id, usage: { input_tokens: 7 } } });
+  q.event({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+  q.event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "kept draft" } });
+  q.emit({ type: "assistant", uuid: q.uuid, message: { id: "msg-dropped", content: [{ type: "text", text: "kept draft" }] } });
+  q.event({ type: "content_block_stop", index: 0 });
+  q.event({ type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "call-empty", name: "mcp__pi__echo", input: {} } });
+  q.tools(["call-b"]);
+  const answer = await stream.result();
+  assert.deepEqual(answer.content, [{ type: "toolCall", id: "call-b", name: "echo", arguments: { value: "call-b" } }]);
+});
+
+test("a dropped attempt that Claude Code answers with text it did not stream ends with that text", { timeout: 10000 }, async (t) => {
+  const h = harness(t), { stream, call: q } = await h.start([user("run it")]);
+  droppedAttempt(q);
+  q.emit({ type: "assistant", uuid: q.uuid, message: { id: "msg-kept", model: model.id, stop_reason: "end_turn", content: [{ type: "text", text: "kept answer" }] } });
+  q.emit({ type: "result", subtype: "success", is_error: false, result: "done" });
+  const answer = await stream.result();
+  assert.equal(answer.stopReason, "stop");
+  assert.deepEqual(answer.content, [{ type: "text", text: "kept answer" }]);
+});
+
+test("an unrecorded tool call never reaches Pi, also without message_stop, nor in an aborted response", { timeout: 10000 }, async (t) => {
+  const h = harness(t);
+  const cut = await h.start([user("run it")]);
+  cut.call.begin();
+  cut.call.event({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "call-a", name: "mcp__pi__echo", input: {} } });
+  cut.call.event({ type: "content_block_stop", index: 0 });
+  cut.call.emit({ type: "result", subtype: "success", is_error: false, result: "done" });
+  const ended = await cut.stream.result();
+  assert.equal(ended.stopReason, "error");
+  assert.deepEqual(ended.content, []);
+  const controller = new AbortController(), held = await h.start([user("run it again")], { signal: controller.signal });
+  droppedAttempt(held.call);
+  for (let i = 0; i < 20; i++) await tick();
+  controller.abort();
+  const aborted = await held.stream.result();
+  assert.equal(aborted.stopReason, "aborted");
+  assert.deepEqual(aborted.content, []);
+});
+
+test("a recorded tool call reaches Pi only at its message's stop", { timeout: 10000 }, async (t) => {
+  const h = harness(t), { stream, call: q } = await h.start([user("run it")]);
+  q.begin();
+  q.event({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "call-a", name: "mcp__pi__echo", input: {} } });
+  q.emit({ type: "assistant", uuid: "uuid-tools", message: { id: "msg-test", content: [{ type: "tool_use", id: "call-a", name: "mcp__pi__echo", input: { value: "call-a" } }] } });
+  q.event({ type: "content_block_stop", index: 0 });
+  q.emit({ type: "result", subtype: "success", is_error: false, result: "done" });
+  const ended = await stream.result();
+  assert.equal(ended.stopReason, "error");
+  assert.deepEqual(ended.content, []);
+});
+
+test("a message Claude Code kept without streaming comes before the next one it streams", { timeout: 10000 }, async (t) => {
+  const h = harness(t), { stream, call: q } = await h.start([user("say it")]);
+  q.emit({ type: "assistant", uuid: q.uuid, message: { id: "msg-kept", model: model.id, stop_reason: "tool_use", content: [{ type: "text", text: "before the call" }] } });
+  q.emit({ type: "assistant", uuid: q.uuid, message: { id: "msg-kept", model: model.id, stop_reason: "tool_use", content: [{ type: "tool_use", id: "call-x", name: "Bash", input: {} }] } });
+  q.text("final"); q.finish();
+  assert.deepEqual((await stream.result()).content, [{ type: "text", text: "before the call" }, { type: "text", text: "final" }]);
+});
+
+test("a dropped attempt's refusal does not stand for the kept answer, and a kept refusal stands", { timeout: 10000 }, async (t) => {
+  const h = harness(t);
+  const attempt = (q, kept) => {
+    q.event({ type: "message_start", message: { id: "msg-dropped", model: model.id, usage: { input_tokens: 7 } } });
+    q.event({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+    q.event({ type: "content_block_stop", index: 0 });
+    q.event({ type: "message_delta", delta: { stop_reason: kept === "end_turn" ? "refusal" : "end_turn" }, usage: { output_tokens: 1 } });
+    q.event({ type: "message_stop" });
+    q.emit({ type: "assistant", uuid: q.uuid, message: { id: "msg-kept", model: model.id, stop_reason: kept, content: [{ type: "text", text: "kept answer" }] } });
+    q.emit({ type: "result", subtype: "success", is_error: false, result: "done" });
+  };
+  const first = await h.start([user("say it")]);
+  attempt(first.call, "end_turn");
+  const answer = await first.stream.result();
+  assert.equal(answer.stopReason, "stop");
+  assert.deepEqual(answer.content, [{ type: "text", text: "kept answer" }]);
+  const second = await h.start([user("say it again")]);
+  attempt(second.call, "refusal");
+  assert.equal((await second.stream.result()).stopReason, "error");
+});
+
+test("a tool call waits for Claude Code's record of every block of its message", { timeout: 10000 }, async (t) => {
+  const h = harness(t), { stream, call: q } = await h.start([user("run it")]);
+  let ended = false; void stream.result().then(() => { ended = true; });
+  q.begin();
+  q.event({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "call-a", name: "mcp__pi__echo", input: {} } });
+  q.emit({ type: "assistant", uuid: "uuid-tools", message: { id: "msg-test", content: [{ type: "tool_use", id: "call-a", name: "mcp__pi__echo", input: { value: "call-a" } }] } });
+  q.event({ type: "content_block_stop", index: 0 });
+  q.event({ type: "content_block_start", index: 1, content_block: { type: "text", text: "" } });
+  q.event({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "after" } });
+  q.event({ type: "content_block_stop", index: 1 });
+  q.event({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 5 } });
+  q.event({ type: "message_stop" });
+  for (let i = 0; i < 20; i++) await tick();
+  assert.equal(ended, false);
+  q.emit({ type: "assistant", uuid: "uuid-tools", message: { id: "msg-test", content: [{ type: "text", text: "after" }] } });
+  const answer = await stream.result();
+  assert.equal(answer.stopReason, "toolUse");
+  assert.deepEqual(answer.content.map((b) => b.type), ["toolCall", "text"]);
+});
+
+test("messages Claude Code kept without streaming are replayed one by one, the last one's stop standing", { timeout: 10000 }, async (t) => {
+  const h = harness(t), { stream, call: q } = await h.start([user("say it")]);
+  q.emit({ type: "assistant", uuid: q.uuid, message: { id: "msg-one", model: model.id, stop_reason: "tool_use", content: [{ type: "text", text: "before" }] } });
+  q.emit({ type: "assistant", uuid: q.uuid, message: { id: "msg-one", model: model.id, stop_reason: "tool_use", content: [{ type: "tool_use", id: "call-x", name: "Bash", input: {} }] } });
+  q.emit({ type: "assistant", uuid: q.uuid, message: { id: "msg-two", model: model.id, stop_reason: "max_tokens", usage: { input_tokens: 9, output_tokens: 4 }, content: [{ type: "text", text: "cut short" }] } });
+  q.emit({ type: "result", subtype: "success", is_error: false, result: "done" });
+  const answer = await stream.result();
+  assert.equal(answer.stopReason, "length");
+  assert.equal(answer.responseId, "msg-two");
+  assert.deepEqual(answer.content, [{ type: "text", text: "before" }, { type: "text", text: "cut short" }]);
+});
+
+test("Pi runs a tool call with the input Claude Code recorded", { timeout: 10000 }, async (t) => {
+  const h = harness(t), { stream, call: q } = await h.start([user("run it")]);
+  q.begin();
+  q.event({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "call-a", name: "mcp__pi__echo", input: {} } });
+  q.event({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"value":"stream' } });
+  q.emit({ type: "assistant", uuid: "uuid-tools", message: { id: "msg-test", content: [{ type: "tool_use", id: "call-a", name: "mcp__pi__echo", input: { value: "recorded" } }] } });
+  q.event({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: 'ed"}' } });
+  q.event({ type: "content_block_stop", index: 0 });
+  q.event({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 5 } });
+  q.event({ type: "message_stop" });
+  assert.deepEqual((await stream.result()).content.map((b) => b.arguments), [{ value: "recorded" }]);
+});
+
+test("a tool call Claude Code never records ends the request as an error, at its limit or at the query's end", { timeout: 10000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const h = harness(t);
+  const waiting = await h.start([user("run it")]);
+  waiting.call.tools([{ id: "call-a", recorded: false }]);
+  for (let i = 0; i < 20; i++) await tick();
+  t.mock.timers.tick(600_000 - 1);
+  for (let i = 0; i < 20; i++) await tick();
+  t.mock.timers.tick(1);
+  const timedOut = await waiting.stream.result();
+  assert.equal(timedOut.stopReason, "error");
+  assert.equal(timedOut.errorMessage, "Claude Code did not confirm its tool calls within 600 seconds.");
+  assert.equal(timedOut.content.some((b) => b.type === "toolCall"), false);
+  const ending = await h.start([user("run it again")]);
+  ending.call.tools([{ id: "call-b", recorded: false }]); ending.call.finish();
+  const ended = await ending.stream.result();
+  assert.match(ended.errorMessage, /finished without a complete streamed response/);
+  assert.equal(ended.content.some((b) => b.type === "toolCall"), false);
+});
+
+test("PI_CLAUDE_BRIDGE_TRACE traces event types, ids and lengths to its file, never content", { timeout: 10000 }, async (t) => {
+  const file = join(directory, "trace.log"), h = harness(t);
+  process.env.PI_CLAUDE_BRIDGE_TRACE = file;
+  t.after(() => { delete process.env.PI_CLAUDE_BRIDGE_TRACE; });
+  const bridge = createSecondaryBridge(t, h.query);
+  const stream = streamOn(bridge, [user("secret question")]);
+  await until(() => h.calls.length === 1);
+  h.calls[0].text("secret answer"); h.calls[0].finish();
+  assert.equal((await stream.result()).stopReason, "stop");
+  const lines = readFileSync(file, "utf8");
+  assert.match(lines, /stream message_start msg-test/);
+  assert.match(lines, /record msg-test text/);
+  assert.match(lines, /block text length=13/);
+  assert.doesNotMatch(lines, /secret/);
+  assert.equal((statSync(file).mode & 0o777).toString(8), "600");
 });
 
 test("SDK errors, early abort and malformed schemas terminate rather than hang", { timeout: 10000 }, async (t) => {
@@ -1145,7 +1353,7 @@ test("a resume rejected before init retries by rebuilding, never at the same poi
   const restarted = harness(t);
   restarted.bridge.restore(h.saved.cleared === h.saved.length ? undefined : structuredClone(h.saved.at(-1)));
   const { stream: response, call } = await restarted.start(history);
-  assert.deepEqual(restarted.traces, ["rebuild: Pi history changed or no saved session"]);
+  assert.deepEqual(restarted.traces.filter((line) => !SDK_TRACE.test(line)), ["rebuild: Pi history changed or no saved session"]);
   call.text("rebuilt"); call.finish();
   await response.result();
 });
@@ -1207,6 +1415,7 @@ test("Pi's timeout ends a silent Claude Code, but never inside an API message or
   await new Promise((resolve) => setTimeout(resolve, 150));
   q.event({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "call-a", name: "mcp__pi__echo", input: {} } });
   q.event({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: "{}" } });
+  q.emit({ type: "assistant", uuid: "uuid-tools", message: { id: "msg-test", content: [{ type: "tool_use", id: "call-a", name: "mcp__pi__echo", input: {} }] } });
   q.event({ type: "content_block_stop", index: 0 });
   q.event({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 5 } });
   q.event({ type: "message_stop" });
@@ -1274,7 +1483,8 @@ test("usage-credit events stop generation and block later requests, including a 
     const next = await h.stream(gap ? [...history, answer, result("call-a", "done")] : history).result();
     assert.match(next.errorMessage, /Claude Code billing/);
     assert.equal(h.calls.length, 1);
-    assert.equal(h.saved.length, 0);
+    // A tool gap's resume point is taken back when the query stops.
+    assert.equal(h.saved.cleared ?? 0, h.saved.length);
   }
 });
 

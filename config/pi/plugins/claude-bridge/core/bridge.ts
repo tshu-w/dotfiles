@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { query, type Query, type Options, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -19,8 +19,15 @@ export interface BridgeState extends Partial<ClaudeSession> { piSessionId: strin
 const USAGE_CREDITS_ERROR = "Claude Code billing: this provider only allows subscription usage. Some requests may already have been charged. Check claude.ai/settings/usage and ensure usage credits are disabled, then reload Pi before retrying.";
 const RESUME_FAILURE = /No conversation found|No message found with message\.uuid|Resume rejected by --resume-drops-turn|Failed to resume session|--resume requires a valid session/;
 const REQUEST_RECORDS = new Set(["api-request", "api-request-shape", "api-request-blob"]);
-const MAX_POINTS = 32, UNSTREAMED_MS = 5000, failedPoints = new WeakSet<ClaudeSession>();
+// CONFIRM_MS: how long streamed tool calls wait for Claude Code's record of them before the request fails.
+const MAX_POINTS = 32, UNSTREAMED_MS = 5000, CONFIRM_MS = 600_000, failedPoints = new WeakSet<ClaudeSession>();
 class ClaudeStop extends Error {}
+
+/** A trace into the file PI_CLAUDE_BRIDGE_TRACE names: event types, ids, times and lengths, never content. */
+function fileTrace(path: string | undefined): ((message: string) => void) | undefined {
+  if (!path) return;
+  return (message) => { try { appendFileSync(path, `${new Date().toISOString()} ${message}\n`, { mode: 0o600 }); } catch {} };
+}
 
 function normalizeClaudeError(error: unknown): string {
   const msg = error instanceof Error ? error.message : String(error);
@@ -167,12 +174,17 @@ type RunningQuery = {
   gap?: { point: ClaudeSession; previous?: ClaudeSession; ids: string[] }; interrupted?: { point: ClaudeSession; previous?: ClaudeSession; ids: string[] };
   configDir?: string; generation: number; mainGeneration: number; point?: ClaudeSession; recorded: { uses: Set<string>; results: Set<string> };
   delivered: Map<string, string>; closing?: string; removeAbort?: () => void;
+  // Claude Code's records, one per block it keeps: how many blocks besides tool calls each API message has kept, and its
+  // tool calls' input. A streamed block it never recorded was dropped, and Claude Code sends the attempt again; `messages`
+  // are the streamed ones, `first` where the current one's blocks start.
+  kept: Map<string, number>; inputs: Map<string, unknown>; messages: Set<string>; first: number; held?: ReturnType<typeof setTimeout>;
 };
 
 export function createClaudeBridge(options: {
   cwd: () => string; sessionId: () => string; save: (state: BridgeState) => void; clear: () => void;
   forkSources: () => ClaudeSession[]; billing?: { error?: string }; query?: typeof query; trace?: (message: string) => void;
 }) {
+  const trace = options.trace ?? fileTrace(process.env.PI_CLAUDE_BRIDGE_TRACE);
   const runQuery = options.query ?? query, running = new Set<RunningQuery>(), closing = new Map<string, number>(), billing = options.billing ?? {};
   let saved: ClaudeSession | undefined, points: ClaudeSession[] = [], generation = 0, mainGeneration = 0;
 
@@ -209,7 +221,7 @@ export function createClaudeBridge(options: {
   function persist() {
     const main = saved && !failedPoints.has(saved) ? saved : undefined, kept = points.filter((p) => !failedPoints.has(p));
     try { if (main || kept.length) options.save({ ...(main ?? { piSessionId: options.sessionId() }), points: kept }); else options.clear(); }
-    catch (e) { options.trace?.(`state not saved: ${e instanceof Error ? e.message : String(e)}`); }
+    catch (e) { trace?.(`state not saved: ${e instanceof Error ? e.message : String(e)}`); }
   }
   function checkpoint(q: RunningQuery, at: { size: number; tip: string }, pending?: string[]) {
     saved = { piSessionId: options.sessionId(), sessionId: q.sessionId!, cwd: q.cwd, ...at, lastUuid: q.lastUuid, ...(pending ? { pending, ...(q.delivered.size ? { delivered: Object.fromEntries(q.delivered) } : {}) } : {}) };
@@ -224,7 +236,7 @@ export function createClaudeBridge(options: {
     q.expect = undefined;
   }
   function stop(q: RunningQuery, error: Error, aborted = false) {
-    if (q.stopped) return; q.stopped = true;
+    if (q.stopped) return; q.stopped = true; if (q.held !== undefined) discard(q);
     if (q.gap && saved === q.gap.point) { points = points.filter((p) => p !== q.gap!.point); q.interrupted = q.gap; saved = q.gap.previous; persist(); }
     const loaded = q.point ?? q.cut;
     if (loaded && !q.responded && (q.failedToLoad || RESUME_FAILURE.test(error.message))) {
@@ -234,7 +246,7 @@ export function createClaudeBridge(options: {
   }
   function attach(q: RunningQuery, stream: AssistantMessageEventStream, signal?: AbortSignal, timeoutMs?: number) {
     q.removeAbort?.(); q.timeoutMs = timeoutMs; q.stopError = undefined; q.output = outputFor(q.model);
-    q.stream = stream; q.blocks.clear(); q.sawMessage = false; q.prior = undefined; q.callOutput = 0;
+    q.stream = stream; q.blocks.clear(); q.first = 0; q.sawMessage = false; q.prior = undefined; q.callOutput = 0;
     stream.push({ type: "start", partial: q.output });
     const abort = () => stop(q, new Error("Claude Code request aborted"), true);
     q.removeAbort = bindAbort(signal, abort); if (signal?.aborted) abort(); watch(q);
@@ -255,6 +267,8 @@ export function createClaudeBridge(options: {
     if (!q.stream) return;
     const push = (e: any) => q.stream!.push({ ...e, partial: q.output });
     if (ev.type === "message_start") {
+      if (unconfirmed(q)) discard(q);
+      q.messages.add(ev.message.id); q.first = q.output.content.length;
       if (q.sawMessage) { q.prior = { output: q.output.usage.output, cost: { ...q.output.usage.cost } }; q.callOutput = 0; }
       q.sawMessage = q.responded = true; q.skipped = false; q.output.responseId = ev.message.id; q.output.responseModel = ev.message.model; usage(q, ev.message.usage);
     } else if (ev.type === "content_block_start") {
@@ -276,6 +290,7 @@ export function createClaudeBridge(options: {
     } else if (ev.type === "content_block_stop") {
       const entry = q.blocks.get(ev.index); if (!entry) return;
       const b = q.output.content[entry.index]!;
+      trace?.(`block ${b.type}${b.type === "toolCall" ? ` ${b.id} json=${entry.json.length}` : ` length=${b.type === "text" ? b.text.length : b.type === "thinking" ? b.thinking.length : 0}`}`);
       if (b.type === "toolCall") { if (entry.json) b.arguments = JSON.parse(entry.json); push({ type: "toolcall_end", contentIndex: entry.index, toolCall: b }); }
       else if (b.type === "text" || b.type === "thinking") push({ type: `${b.type}_end`, contentIndex: entry.index, content: b.type === "text" ? b.text : b.thinking });
     } else if (ev.type === "message_delta") {
@@ -290,9 +305,62 @@ export function createClaudeBridge(options: {
       // https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches
       else if (r === "schema_enforcement_failed") throw new ClaudeStop("Claude's output did not match a strict schema (schema_enforcement_failed); the request can be sent again");
     } else if (ev.type === "message_stop" && q.output.content.some((b) => b.type === "toolCall")) {
-      q.historyHashes.push(hashMessage(q.output));
-      if (q.main && !q.skipped) { q.expect = { ids: new Set(q.ids), prefix: q.historyHashes.slice(), gap: true }; settle(q); }
-      terminal(q, "toolUse"); if (q.replay) stop(q, new Error("Claude Code replay ended at a tool call"), true);
+      if (!missing(q)) return handOff(q);
+      trace?.(`held: no record of ${unrecorded(q).join(",") || "a block"}`);
+      q.held = setTimeout(() => { discard(q); stop(q, new Error(`Claude Code did not confirm its tool calls within ${CONFIRM_MS / 1000} seconds.`)); }, CONFIRM_MS);
+      q.held.unref?.();
+    }
+  }
+  // Pi runs only the tool calls Claude Code recorded, with the input it recorded: what it also sends over MCP and keeps.
+  const unrecorded = (q: RunningQuery) => q.output.content.flatMap((b) => b.type === "toolCall" && !q.recorded.uses.has(b.id) ? [b.id] : []);
+  // Whether a block of the current message has no record of Claude Code's.
+  const missing = (q: RunningQuery) => {
+    const blocks = q.output.content.slice(q.first);
+    return blocks.some((b) => b.type === "toolCall" && !q.recorded.uses.has(b.id)) || blocks.filter((b) => b.type !== "toolCall").length > (q.kept.get(q.output.responseId!) ?? 0);
+  };
+  const unconfirmed = (q: RunningQuery) => q.held !== undefined || missing(q);
+  function handOff(q: RunningQuery) {
+    clearTimeout(q.held); q.held = undefined;
+    for (const b of q.output.content) if (b.type === "toolCall" && q.inputs.has(b.id)) b.arguments = q.inputs.get(b.id) as Record<string, any>;
+    q.historyHashes.push(hashMessage(q.output));
+    if (q.main && !q.skipped) { q.expect = { ids: new Set(q.ids), prefix: q.historyHashes.slice(), gap: true }; settle(q); }
+    terminal(q, "toolUse"); if (q.replay) stop(q, new Error("Claude Code replay ended at a tool call"), true);
+  }
+  // The current message is an attempt Claude Code dropped: its blocks leave the response, which goes on with the next one.
+  function discard(q: RunningQuery) {
+    clearTimeout(q.held); q.held = undefined;
+    const dropped = q.output.content.splice(q.first);
+    for (const b of dropped) if (b.type === "toolCall") q.ids.delete(b.id);
+    q.blocks.clear(); q.stopError = undefined;
+    trace?.(`discarded ${q.output.responseId ?? "message"}: ${dropped.map((b) => b.type === "toolCall" ? b.id : b.type).join(",")}`);
+  }
+  function traceMessage(msg: any) {
+    if (msg.type === "stream_event") {
+      const e = msg.event, b = e.content_block;
+      if (e.type === "content_block_delta" || e.type === "content_block_stop") return;
+      trace!(`stream ${e.type}${e.message?.id ? ` ${e.message.id}` : ""}${b ? ` ${e.index} ${b.type}${b.id ? ` ${b.id}` : ""}` : ""}${e.delta?.stop_reason ? ` ${e.delta.stop_reason}` : ""}${msg.parent_tool_use_id ? " subagent" : ""}`);
+    } else if (msg.type === "assistant") {
+      const blocks = (msg.message?.content ?? []).map((b: any) => b.type === "tool_use" ? `tool_use ${b.id} input=${JSON.stringify(b.input ?? {}).length}` : b.type);
+      trace!(`record ${msg.message?.id ?? "-"} ${blocks.join(",")}${msg.error ? ` error=${msg.error}` : ""}`);
+    } else if (msg.type === "user") {
+      const ids = Array.isArray(msg.message?.content) ? msg.message.content.flatMap((b: any) => b.type === "tool_result" ? [b.tool_use_id] : []) : [];
+      trace!(`user${ids.length ? ` results ${ids.join(",")}` : ""}`);
+    } else trace!(`${msg.type}${msg.subtype ? ` ${msg.subtype}` : ""}`);
+  }
+  // Blocks Claude Code recorded without streaming them, as one message.
+  // Blocks Claude Code recorded without streaming them, one API message after another.
+  function replay(q: RunningQuery, names: Map<string, string>, pending: { message: any; block: any }[], stopReason: string) {
+    const groups: { message: any; blocks: any[] }[] = [];
+    for (const { message, block } of pending) {
+      const last = groups.at(-1);
+      if (last && (last.message === message || (message.id !== undefined && last.message.id === message.id))) last.blocks.push(block); else groups.push({ message, blocks: [block] });
+    }
+    for (const { message, blocks } of groups) {
+      if (!q.stream) return;
+      trace?.(`replay ${message.id ?? "message"}: ${blocks.map((b) => b.type === "tool_use" ? b.id : b.type).join(",")}`);
+      streamEvent(q, { type: "message_start", message }, names);
+      blocks.forEach((block, idx) => { streamEvent(q, { type: "content_block_start", index: idx, content_block: block }, names); streamEvent(q, { type: "content_block_stop", index: idx }, names); });
+      streamEvent(q, { type: "message_delta", delta: { stop_reason: message.stop_reason ?? stopReason }, usage: message.usage }, names); streamEvent(q, { type: "message_stop" }, names);
     }
   }
   async function consume(q: RunningQuery, names: Map<string, string>) {
@@ -301,6 +369,7 @@ export function createClaudeBridge(options: {
         if (q.stopped) return;
         if (q.rejected !== undefined) { const rej = q.rejected; q.rejected = undefined; throw new Error(msg.type === "result" && "api_error_status" in msg ? withApiStatus(rej, msg.api_error_status) : rej); }
         if (msg.type === "stream_event" && !msg.parent_tool_use_id) { if (msg.event.type === "message_start") q.streaming = true; else if (msg.event.type === "message_stop") q.streaming = false; }
+        if (trace) traceMessage(msg);
         watch(q);
         if (msg.type === "rate_limit_event") {
           if (msg.rate_limit_info.isUsingOverage === true || msg.rate_limit_info.errorCode === "credits_required") throw new Error(USAGE_CREDITS_ERROR);
@@ -313,7 +382,14 @@ export function createClaudeBridge(options: {
         }
         if (msg.type === "assistant") {
           q.lastUuid = msg.uuid;
-          for (const b of msg.message?.content ?? []) if (b.type === "tool_use") { q.recorded.uses.add(b.id); if (names.has(b.name) && !q.streamed.has(b.id)) q.unstreamed.push({ message: msg.message, block: b }); }
+          const id = msg.message?.id, streamed = id !== undefined && q.messages.has(id);
+          for (const b of msg.message?.content ?? []) {
+            if (b.type !== "tool_use" && id !== undefined) q.kept.set(id, (q.kept.get(id) ?? 0) + 1);
+            if (b.type === "tool_use") {
+              q.recorded.uses.add(b.id); if (b.input && typeof b.input === "object") q.inputs.set(b.id, b.input);
+              if (names.has(b.name) && !q.streamed.has(b.id)) q.unstreamed.push({ message: msg.message, block: b });
+            } else if (id !== undefined && !streamed) q.unstreamed.push({ message: msg.message, block: b });
+          }
           settle(q);
           if (msg.error) {
             const detail = msg.message.content.filter((b) => b.type === "text").map((b) => b.text).join("\n");
@@ -322,15 +398,33 @@ export function createClaudeBridge(options: {
             if (msg.error !== "invalid_request") throw new Error(err);
             q.rejected = err; continue;
           }
+          if (q.held && !missing(q)) handOff(q);
         }
-        if (msg.type === "stream_event" && !msg.parent_tool_use_id) streamEvent(q, msg.event, names);
+        if (msg.type === "stream_event" && !msg.parent_tool_use_id) {
+          // A message Claude Code kept without streaming it, and without a Pi tool call, comes before the next one it streams.
+          if (msg.event.type === "message_start" && q.stream && q.unstreamed.length && !q.unstreamed.some(({ block }) => block.type === "tool_use" && names.has(block.name))) {
+            const late = q.unstreamed; q.unstreamed = [];
+            if (unconfirmed(q)) discard(q);
+            replay(q, names, late, "end_turn");
+          }
+          streamEvent(q, msg.event, names);
+        }
         if (msg.type === "result") {
           if (msg.subtype !== "success" || msg.is_error) { q.failedToLoad = !q.initialized; throw new Error(msg.subtype === "success" ? withApiStatus(msg.result, msg.api_error_status) : msg.errors.join("\n")); }
+          // What Claude Code kept without streaming it stands in for a streamed attempt it did not keep.
+          const late = q.unstreamed.filter(({ block }) => !q.streamed.has(block.id)); q.unstreamed = [];
+          // A tool call reaches Pi only at its message's stop (handOff): one left here, or one not recorded, does not; text
+          // Claude Code did not record stays only without a replacement.
+          const draft = q.held !== undefined || q.output.content.some((b) => b.type === "toolCall");
+          if (draft || (late.length && unconfirmed(q))) discard(q);
+          if (q.stopError) throw new ClaudeStop(q.stopError);
+          if (late.some(({ block }) => block.type === "tool_use") || (draft && !late.length)) throw new Error("Claude Code finished without a complete streamed response");
+          if (q.stream && late.length) replay(q, names, late, "end_turn");
           if (q.stopError) throw new ClaudeStop(q.stopError);
           if (!q.stream || !q.sawMessage) throw new Error("Claude Code finished without a complete streamed response");
           q.historyHashes.push(hashMessage(q.output));
           if (q.main && q.sessionId) checkpoint(q, anchor(q.historyHashes));
-          options.trace?.(`completed cacheRead=${q.output.usage.cacheRead} cacheWrite=${q.output.usage.cacheWrite} input=${q.output.usage.input}`);
+          trace?.(`completed cacheRead=${q.output.usage.cacheRead} cacheWrite=${q.output.usage.cacheWrite} input=${q.output.usage.input}`);
           q.stopped = true; release(q, "Claude Code query completed"); terminal(q, q.output.stopReason === "length" ? "length" : "stop"); return;
         }
       }
@@ -397,22 +491,22 @@ export function createClaudeBridge(options: {
       const suffix = messages.slice(point.size), firstInput = point.answered ? suffix.findIndex((m) => m.role !== "toolResult") : 0;
       promptMessages = firstInput < 0 ? [] : suffix.slice(firstInput); resume = point.sessionId; resumeSessionAt = point.lastUuid;
       if (fork && !main) temp = { sessionId: randomUUID(), configDir };
-      options.trace?.(fork ? "fork: unchanged main history" : "resume: unchanged history");
+      trace?.(fork ? "fork: unchanged main history" : "resume: unchanged history");
     } else {
       fork = false;
       const split = messages.findLastIndex((m) => !isInput(m)) + 1, history = messages.slice(0, split); promptMessages = messages.slice(split);
       const cut = main ? allPoints().find((c) => { const last = messages[c.size - 1]; return c.size > 0 && c.size < split && !c.answered && !failedPoints.has(c) && c.cwd === cwd && extendsPoint(c, tips) && !(last?.role === "assistant" && last.content.some((b: any) => b.type === "toolCall")); }) : undefined;
       const prefixed = cut && writePrefixSession(cut, history.slice(cut.size), model.id, configDir);
-      if (prefixed) { resume = prefixed; prefixCut = cut; options.trace?.("prefix: Pi history changed after a resume point"); }
-      else if (history.length) { resume = importSession(history, cwd, model.id, configDir); if (!main) temp = { sessionId: resume, configDir }; options.trace?.("rebuild: Pi history changed or no saved session"); }
-      else options.trace?.("start: empty history");
+      if (prefixed) { resume = prefixed; prefixCut = cut; trace?.("prefix: Pi history changed after a resume point"); }
+      else if (history.length) { resume = importSession(history, cwd, model.id, configDir); if (!main) temp = { sessionId: resume, configDir }; trace?.("rebuild: Pi history changed or no saved session"); }
+      else trace?.("start: empty history");
     }
     const { anthropicMessages } = convertPiMessages(promptMessages, model.id);
     if (anthropicMessages.some((m) => m.role !== "user")) throw new Error("Claude Code resume suffix contains non-user history");
     const prompt = anthropicMessages.flatMap((m) => typeof m.content === "string" ? [{ type: "text" as const, text: m.content }] : m.content), input = makePromptStream();
     const q: RunningQuery = {
       input, output: outputFor(model), model, historyHashes: incoming.slice(), configuration,
-      ids: new Set(), streamed: new Set(), unstreamed: [], handlers: new Map(), results: new Map(), blocks: new Map(),
+      ids: new Set(), streamed: new Set(), unstreamed: [], kept: new Map(), inputs: new Map(), messages: new Set(), first: 0, handlers: new Map(), results: new Map(), blocks: new Map(),
       cwd, main, stopped: false, sawMessage: false, callOutput: 0, recorded: { uses: new Set(), results: new Set() }, delivered: new Map(),
       requester: request.sessionId, point, cut: prefixCut, replay: side, sessionId: resume, configDir, generation, mainGeneration, temp,
     };
@@ -433,11 +527,8 @@ export function createClaudeBridge(options: {
         if (!q.stream) return void setTimeout(check, UNSTREAMED_MS).unref?.();
         const pending = q.unstreamed.filter(({ block }) => !q.streamed.has(block.id)); q.unstreamed = [];
         if (pending.length) {
-          const { message } = pending[0]!;
-          if (q.streaming) { q.output.content = []; q.ids.clear(); q.streaming = false; }
-          streamEvent(q, { type: "message_start", message }, names);
-          pending.forEach(({ block }, idx) => { streamEvent(q, { type: "content_block_start", index: idx, content_block: block }, names); streamEvent(q, { type: "content_block_stop", index: idx }, names); });
-          streamEvent(q, { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: message.usage }, names); streamEvent(q, { type: "message_stop" }, names);
+          if (q.streaming || unconfirmed(q)) { discard(q); q.streaming = false; }
+          replay(q, names, pending, "tool_use");
         }
         if (!q.ids.has(id)) stop(q, new Error(`Claude Code called tool ${id}, which it never sent to Pi`));
       };

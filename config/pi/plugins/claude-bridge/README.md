@@ -3,7 +3,9 @@
 Claude models through Claude Code, signed in with your own Claude plan: one core, two hosts.
 
 - `core/`: the bridge (no host's API): Pi's requests run by Claude Code through the Agent SDK, its sessions resumed or
-  forked from saved points.
+  forked from saved points. Pi runs only the tool calls Claude Code recorded, with the input it recorded. For a trace of
+  Claude Code's events (types, ids, times and lengths, no content), on Pi and on Roam, set `PI_CLAUDE_BRIDGE_TRACE` to a
+  file.
 - `pi/`: the Pi extension (`pi.extensions`).
 - `roam/`: the Pi Roam plugin `tshuw.claude` (`chord.plugins`), its docs in `roam/README.md`.
 

@@ -78,6 +78,12 @@ function standIn(cwd: string) {
 					content_block: { type: "tool_use", id, name: "mcp__pi__echo", input: {} },
 				});
 				event({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: "{}" } });
+				// Claude Code records each block it keeps before the block's stop.
+				emit({
+					type: "assistant",
+					uuid,
+					message: { id: "msg", content: [{ type: "tool_use", id, name: "mcp__pi__echo", input: {} }] },
+				});
 				event({ type: "content_block_stop", index: 0 });
 				event({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 2 } });
 				event({ type: "message_stop" });
@@ -86,6 +92,7 @@ function standIn(cwd: string) {
 				event({ type: "message_start", message: { id: "msg", model: MODEL.id, usage: { input_tokens: 3 } } });
 				event({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
 				event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } });
+				emit({ type: "assistant", uuid, message: { id: "msg", content: [{ type: "text", text }] } });
 				event({ type: "content_block_stop", index: 0 });
 				event({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } });
 				event({ type: "message_stop" });
