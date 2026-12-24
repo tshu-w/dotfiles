@@ -57,12 +57,15 @@ A host keeps the options of what started it: a chat's Session first opened from 
 and `model-fallback.ts`. pi-agents counts only `message_user` in "You have sent the user N messages", so a chat's
 Session never gets that half of its note.
 
-### Trial beside Milo, switch, rollback
+### Replacing Milo, and back
 
-Two pollers of one token get 409 from Telegram, and a private chat's ID is its user's: the trial uses another bot and
-the entry `telegram-next` (`PI_TELEGRAM_ENTRY` in the plist), so that it drives other main Agents than Milo's
-`telegram:<chat>`. To switch: `launchctl bootout` Milo, `/telegram login` with Milo's token, `telegram` in the plist,
-and `bootstrap` again. To roll back: `/telegram stop`, `bootout` the plist, `bootstrap` Milo's.
+The plugin takes over Milo's bot and its main Agents `telegram:<chat>` (`PI_TELEGRAM_ENTRY` in the plist), whose
+Sessions go on. Two pollers of one token get 409 from Telegram, so only one of the two launchd jobs runs, the other
+disabled. A host keeps the options of what started it, so at each change the `telegram:*` hosts are ended first,
+once idle, for the new side to open the Sessions again with its own; a disabled bot (`enabled` missing) makes no
+Session a chat's, so that Milo's Sessions lose nothing when it comes back. Switch: stop Milo once idle, move its
+token, allowed users, and offset (no update comes twice), then `enabled` and `bootstrap`. Back: remove `enabled`,
+`bootout` and disable this job, end the `telegram:*` hosts, enable and `bootstrap` Milo's.
 
 ## Develop
 

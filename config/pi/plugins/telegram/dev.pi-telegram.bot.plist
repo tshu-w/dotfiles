@@ -16,8 +16,8 @@
     <key>XDG_CONFIG_HOME</key><string>/Users/wangtianshu/.config</string>
     <key>XDG_DATA_HOME</key><string>/Users/wangtianshu/.local/share</string>
     <key>XDG_STATE_HOME</key><string>/Users/wangtianshu/.local/state</string>
-    <!-- The trial's entry names, beside Milo's telegram:<chat>; telegram once it replaces Milo. -->
-    <key>PI_TELEGRAM_ENTRY</key><string>telegram-next</string>
+    <!-- The entry names' prefix, telegram:<chat>, which Milo's main Agents had; telegram-next for a trial beside Milo. -->
+    <key>PI_TELEGRAM_ENTRY</key><string>telegram</string>
   </dict>
   <key>RunAtLoad</key><true/>
   <!-- Started again after a failure, /restart, or newer code; not after /telegram stop, which exits with 0. -->

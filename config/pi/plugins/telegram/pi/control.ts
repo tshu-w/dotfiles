@@ -1,7 +1,7 @@
 // What the daemon and the Pi extension share: where the bot keeps its files, the daemon's control socket, the plugin's
 // code version, and which chat a Session is.
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -100,9 +100,12 @@ const canonical = (file: string) => {
 	}
 };
 
-/** The chat whose main Agent the Session in `sessionFile` is, under the entry name the daemon uses, if it is one. */
+/**
+ * The chat whose main Agent the Session in `sessionFile` is, under the entry name the daemon uses, if it is one, while
+ * the bot is enabled: once `/telegram stop` (or a switch back to another bot) disables it, no Session is a chat's.
+ */
 export function chatOf(sessionFile: string | undefined, env = process.env): string | undefined {
-	if (!sessionFile) return;
+	if (!sessionFile || !existsSync(paths(env).enabled)) return;
 	const entry: unknown = readJson(paths(env).stateFile)?.entry;
 	const mains: Record<string, string> = readJson(mainsFile(env)) ?? {};
 	if (typeof entry !== "string") return;

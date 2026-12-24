@@ -1,6 +1,6 @@
 // The Pi extension in a stand-in for Pi: `/telegram` against a daemon in this process, and which Sessions get the tool.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
@@ -97,6 +97,7 @@ test("the telegram tool is active in a chat's Session only, which goes without m
 	const session = join(p.state, "..", "session.jsonl");
 	writeFileSync(session, "");
 	writeFileSync(p.stateFile, JSON.stringify({ entry: "telegram", offset: 0, pending: [], chats: {} }));
+	writeFileSync(p.enabled, "");
 	const agents = join(process.env.XDG_STATE_HOME!, "pi", "agents");
 	mkdirSync(agents, { recursive: true });
 	writeFileSync(join(agents, "main.json"), JSON.stringify({ main: "/elsewhere.jsonl", "telegram:42": session, "telegram-next:43": "/other.jsonl" }));
@@ -124,5 +125,11 @@ test("the telegram tool is active in a chat's Session only, which goes without m
 	});
 	assert.equal(tool.promptSnippet, undefined);
 	await pi.emit("session_start", "/other.jsonl");
+	assert.deepEqual(pi.active(), ["read", "bash"]);
+	// Disabled, the chat's Session is no chat's.
+	await pi.emit("before_agent_start", session);
+	assert.deepEqual(pi.active(), ["read", "bash", "telegram"]);
+	rmSync(p.enabled);
+	await pi.emit("before_agent_start", session);
 	assert.deepEqual(pi.active(), ["read", "bash"]);
 });
