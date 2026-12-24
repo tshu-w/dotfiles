@@ -34,7 +34,8 @@ Milo, the user's assistant on Telegram, as a Pi plugin: each chat an allowed use
   polling the bot (409), are tried again after a wait that doubles up to a minute. `/telegram` says which.
 - Typing shows for at most 6 hours of a turn; the progress message stays until the turn ends.
 - Chats: allowed users' messages, in their private chats and in groups, as Milo took them; a group's message carries
-  `<sender …/>`. A group is served while one of the allowed users who wrote there is still allowed.
+  `<sender …/>`. A group is served while one of the allowed users who wrote there is still allowed; it is learned from their
+  messages, so a group from before takes one more message of theirs.
 - Trust: the user's account. The token file and the control socket are private to it, so any process of the user,
   the model's commands too, can read the one and call the other; the token is kept out of environment variables, and
   uploads read any file the user can.
@@ -50,6 +51,9 @@ Files: `~/.local/state/pi/telegram/` (`state.json`, `daemon.log`, `control.sock`
 `~/.local/share/pi/telegram/` (`token`, `allowed.json`), all private.
 
 ## Setup
+
+Requires Node.js 26.15.1+ (it runs the TypeScript itself) and pi-agents' `pd` on PATH. A chat's Session is the main
+Agent `telegram:<chat>`: `pd attach <id>` (`/status` gives the ID) or `pd agents` opens it in a terminal.
 
 1. Load the extension in Pi: `plugins/telegram/pi/index.ts` in `settings.json` `extensions`.
 2. `mkdir -p ~/.local/state/pi/telegram`, link `dev.pi-telegram.bot.plist` into `~/Library/LaunchAgents/`, and

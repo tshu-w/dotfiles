@@ -105,6 +105,37 @@ test("/stop stops the turn and the chat's waiting messages, without telling of a
 	assert.equal(userTexts(world).length, 1);
 });
 
+test("/stop stops a turn whose connection just went away", async () => {
+	world = new World();
+	const daemon = await world.start();
+	world.bot.send("hold on");
+	await until(() => daemon.links.get("42")?.running, "the turn");
+	const rpc = daemon.links.get("42")!.rpc!;
+	rpc.child.kill("SIGKILL");
+	await rpc.closed;
+	world.bot.send("/stop");
+	await until(() => world!.bot.sent("🛑 已停止当前任务，并取消排队消息。").length, "the stop");
+	await until(() => world!.entries().filter((entry) => entry.message?.role === "assistant").at(-1)?.message.stopReason === "aborted", "the abort");
+});
+
+test("/stop says so when it cannot reach the Session to stop its turn", async () => {
+	world = new World();
+	const broken = join(world.base, "pd-broken");
+	const pd = join(world.base, "pd-until-broken");
+	writeFileSync(pd, `#!/bin/sh\nif [ -e '${broken}' ]; then echo 'pd is broken' >&2; exit 1; fi\nexec pd "$@"\n`, { mode: 0o755 });
+	const daemon = await world.start({ pd });
+	world.bot.send("hold on");
+	await until(() => daemon.links.get("42")?.running, "the turn");
+	writeFileSync(broken, "");
+	const rpc = daemon.links.get("42")!.rpc!;
+	rpc.child.kill("SIGKILL");
+	await rpc.closed;
+	world.bot.send("/stop");
+	await until(() => world!.bot.sent("🔴 停止失败。请重试，或用 /logs 查看错误。").length, "the failure");
+	assert.equal(world.bot.sent("🛑 已停止当前任务，并取消排队消息。").length, 0);
+	world.release();
+});
+
 test("a turn that fails after Pi's retries is told of", async () => {
 	world = new World();
 	await world.start();
@@ -129,6 +160,10 @@ test("/new waits for the running turn, then later messages go to a new main Agen
 	await until(() => userTexts(world!).length, "the next message in the new session");
 	assert.notEqual(world.mains()["telegram:42"], before);
 	assert.equal(userTexts(world).length, 1);
+	// The new main Agent's host has the chat's options too.
+	const request = world.requests().find((each) => each.messages.some((message) => message.text.includes("\nafter new\n")))!;
+	assert.ok(request.tools.includes("telegram") && !request.tools.includes("message_user"));
+	assert.match(JSON.stringify(request.sections), /You are Milo, the user's personal assistant/);
 	assert.match(userTexts(world)[0]!, /\nafter new\n/);
 });
 

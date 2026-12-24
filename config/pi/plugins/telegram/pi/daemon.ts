@@ -36,6 +36,7 @@ const TEXTS = {
 	renewed: "🆕 已开启新会话。后续消息会沿用它。",
 	renewFailed: "🔴 开启新会话失败。请重试，或用 /logs 查看错误。",
 	stopped: "🛑 已停止当前任务，并取消排队消息。",
+	stopFailed: "🔴 停止失败。请重试，或用 /logs 查看错误。",
 	restarting: "♻️ 正在重启服务。执行中的任务不受影响。",
 	pong: "🏓 Pong!",
 	noLogs: "暂无日志。",
@@ -419,6 +420,7 @@ export class Daemon {
 			if (!(await this.idle(chat))) return;
 		}
 		let failure: unknown;
+		const stops = link.stops;
 		try {
 			await this.disconnect(chat);
 			// Withdrawn by /stop meanwhile, or of a user removed meanwhile.
@@ -431,6 +433,8 @@ export class Daemon {
 		if (this.stopping.signal.aborted) return;
 		this.commit((state) => (state.pending = state.pending.filter((each) => each.update_id !== update.update_id)));
 		if (failure) this.log("new", failure, chat);
+		// A /stop while the new main Agent was made has said what the chat hears.
+		if (link.stops !== stops) return;
 		await this.notify(chat, failure ? TEXTS.renewFailed : TEXTS.renewed);
 	}
 
@@ -663,12 +667,18 @@ export class Daemon {
 		});
 		link.stops++;
 		await link.connecting?.catch(() => undefined);
+		// A turn that went on while the connection was down is stopped too.
+		if (!link.rpc && this.state.chats[chat]?.running) await this.connect(chat).catch((error) => this.log("stop", error, chat));
+		let stopped = !this.state.chats[chat]?.running;
 		if (link.rpc) {
 			link.stopped = true;
-			await link.rpc.request("clear_queue").catch((error) => this.log("stop", error, chat));
-			await link.rpc.request("abort").catch((error) => this.log("stop", error, chat));
+			const done = (step: string) => (error: unknown) => (this.log("stop", error, chat), (stopped = false), step);
+			stopped = true;
+			await link.rpc.request("clear_queue").catch(done("clear_queue"));
+			await link.rpc.request("abort").catch(done("abort"));
 		}
-		await this.notify(chat, TEXTS.stopped);
+		// Said only when the Session took the stop, or ran nothing to stop.
+		await this.notify(chat, stopped ? TEXTS.stopped : TEXTS.stopFailed);
 	}
 
 	/** A Bot API call of the `telegram` tool in the chat: Telegram's answer, and where `getFile` put the file. */
