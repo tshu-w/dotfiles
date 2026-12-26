@@ -15,7 +15,7 @@ description: "Maintains the user's global board (`~/.config/pi/tape/memory/board
   - `状态` is plain language for the user and goes into the picture; `备注` holds internal details (who, commit IDs, agent IDs, paths) and does not.
   - Write `|` inside a cell as `\|`.
 - Update it on the spot when dispatching, receiving results, or the user decides, and bump `更新：`.
-- On the first update of a day, move the previous day's `今天做完` and `今天已定` rows to `board-archive.md` beside it, newest day on top.
+- On the first update of a day, move the previous day's `今天做完` and `今天已定` rows to `board-archive.md` beside it, newest day on top. Then run `node scripts/user-errors.mjs 2` in `~/.config/pi/git/github.com/tshu-w/pi-codex-remote` (it prints method, error code, message template, and count only); when it prints lines for the previous day, add a `等我` row `远程插件昨日报错` with the counts.
 
 ## Sending the picture (user asks, or sends "2")
 
