@@ -1826,7 +1826,7 @@ test("wait timeouts for agent and program are clamped to 150s, their 300s defaul
   }
 });
 
-const MCP_LIMIT_TEXT = "Antigravity waits 3 minutes for a tool. This one ran on, and its result never reached the model: check its effects before running it again, and split long work or run it in the background.";
+const MCP_LIMIT_TEXT = "Antigravity stopped waiting for this tool after 3 minutes and never saw its result. Check its effects before retrying.";
 
 // agy gives up on an MCP tool call after 3 minutes and goes on without its result: the bridge ends the turn then, and
 // reports it once Pi sends the result of the tool, which ran on; nothing is sent to agy again.
@@ -2298,7 +2298,7 @@ test("an interrupted prompt aborts the tool-result continuation without retrying
     const failure = await next.result();
     assert.equal(failure.stopReason, "error");
     assert.equal(failure.errorMessage, phase === "queued-hook"
-      ? "Antigravity stopped after a tool result was sent. It was not retried, so no tool ran twice; send a message to continue."
+      ? "Antigravity was interrupted after calling a tool and was not retried. Send a new message to continue."
       : "ACP output closed");
     assert.equal(ai.isRetryableAssistantError(failure), false);
     assert.equal(connection.closed, true);
@@ -2309,16 +2309,22 @@ test("an interrupted prompt aborts the tool-result continuation without retrying
   }
 });
 
-test("a retryable failure while Pi runs the tool is not retried and says no result was sent", { timeout: 3000 }, async (t) => {
-  const h = harness(t);
-  const { connection, history, pending, answer, result } = await enterToolGap(h, { catchPending: true });
+test("a retryable failure while Pi runs the tool is not retried, and the next message imports the tool's result", { timeout: 3000 }, async (t) => {
+  const h = importFixture(t);
+  const { connection, history, pending, answer, result } = await enterToolGap(h, { catchPending: true, resultText: "finished output" });
   connection.prompts[0].reject(new Error("503 overloaded"));
   assert.ok(await pending instanceof Error);
-  const failure = await h.stream([...history, answer, result]).result();
-  assert.equal(failure.errorMessage, "Antigravity failed after tool delivery; not retried (see native-errors.log)");
+  const failure = await h.stream([...history, answer, result], h.settings).result();
+  assert.equal(failure.errorMessage, "Antigravity was interrupted after calling a tool and was not retried. Send a new message to continue.");
   assert.equal(ai.isRetryableAssistantError(failure), false);
-  assert.equal(h.connections.length, 1);
-  assert.equal(connection.prompts.length, 1);
+  assert.equal(h.connections.length, 1, "not retried");
+  assert.equal(connection.prompts.length, 1, "nothing sent to agy again");
+  // The next message, as Pi sends it: the failed answer stays in the history, and the core leaves it out.
+  const next = await started(h, [...history, answer, result, failure, user("go on")], 2, h.settings);
+  const rows = importedRows(h.databases[0]);
+  assert.ok(rows.some((row) => row.step_type === 132 && Buffer.from(row.step_payload).includes("finished output")), "the tool's result is imported");
+  assert.deepEqual(next.connection.prompts[0].params.prompt, [{ type: "text", text: "go on" }]);
+  await finishTurn(next, "continued");
 });
 
 // Other failures after tool delivery are not retried, as a retry would rebuild a turn some tools of which ran; an overflow
@@ -2349,7 +2355,7 @@ test("failures after tool delivery are not retried, and an overflow stays an ove
     assert.equal(failure.errorMessage, phase.endsWith("length")
       ? "Antigravity stopped after tool delivery: max_tokens"
       : phase === "tool-gap" ? "prompt is too long" : phase === "payload" ? "503 overloaded: prompt is too long"
-      : "Antigravity stopped after a tool result was sent. It was not retried, so no tool ran twice; send a message to continue.", phase);
+      : "Antigravity was interrupted after calling a tool and was not retried. Send a new message to continue.", phase);
     if (phase === "payload") assert.ok(await pending instanceof Error);
     assert.equal(ai.isRetryableAssistantError(failure), phase === "payload", phase);
     assert.equal(ai.isContextOverflow(failure, model.contextWindow), overflow, phase);

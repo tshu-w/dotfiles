@@ -14,11 +14,10 @@ import { bindAbort, digest, finishStream, outputFor, projectSystemPrompt } from 
 
 export const PROVIDER_ID = "antigravity";
 const NOT_VERIFIED = "Antigravity turn not verified";
-const MCP_LIMIT_EXCEEDED = "Antigravity waits 3 minutes for a tool. This one ran on, and its result never reached the model: check its effects before running it again, and split long work or run it in the background.";
+const MCP_LIMIT_EXCEEDED = "Antigravity stopped waiting for this tool after 3 minutes and never saw its result. Check its effects before retrying.";
 // agy gives up on an MCP tool call 180 seconds after it made it; an abandonment this late is that limit.
 const MCP_LIMIT_MS = 175_000;
-const FAILED_AFTER_TOOL = "Antigravity stopped after a tool result was sent. It was not retried, so no tool ran twice; send a message to continue.";
-const FAILED_AFTER_TOOL_CALL = "Antigravity failed after tool delivery; not retried (see native-errors.log)";
+const FAILED_AFTER_TOOL = "Antigravity was interrupted after calling a tool and was not retried. Send a new message to continue.";
 const routing = (hasTools: boolean, serverName = "pi") => hasTools ? `Use only the Pi tools exposed through MCP. Short tool names in the following instructions refer to their mcp_${serverName}_<name> counterparts.` : "No Pi tools are available for this request.";
 const validSessionId = (id: unknown): id is string => typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
 
@@ -122,7 +121,7 @@ export function createAntigravityBridge(options: {
   let checkpoint: BridgeState | undefined, checkpointShared = false, interruptedTool: { id: string; error: Error } | undefined, rebasedTool: string | undefined;
   let selection: string | undefined, connection: Connection | undefined, sessionId: string | undefined, imported = false, configuration: string | undefined;
   let history: any[] = [], historyDigest: string | undefined, stream: AssistantMessageEventStream | undefined, streamRevision = 0, output: AssistantMessage | undefined;
-  let request: SimpleStreamOptions = {}, model: Model<any>, prompting = false, toolDelivered = false, resultSent = false, handingOver = false, holdingTools = false, steerEpoch = 0;
+  let request: SimpleStreamOptions = {}, model: Model<any>, prompting = false, toolDelivered = false, handingOver = false, holdingTools = false, steerEpoch = 0;
   let stopping: Promise<void> | undefined, opening: { controller: AbortController; done: Promise<void> } | undefined;
   let promptUsage: { used?: number; ordinal: number; steerEpoch: number } | undefined, promptResponse: Promise<any> | undefined;
   let usageReader: ReturnType<typeof createNativeUsageReader> | undefined, contextSampler: ReturnType<typeof setInterval> | undefined;
@@ -166,7 +165,7 @@ export function createAntigravityBridge(options: {
     if (error.message.startsWith(NOT_VERIFIED) || error.message === MCP_LIMIT_EXCEEDED) options.onContextFailure?.(error.message);
     const userAborted = !!request.signal?.aborted, cw = model?.contextWindow ?? 0, overflow = !userAborted && toolDelivered && isOverflow(error.message, cw);
     let surfaced = error;
-    if (!userAborted && toolDelivered && !overflow && isRecoverable(error.message, cw)) { options.onContextFailure?.(error.message); surfaced = new Error(resultSent ? FAILED_AFTER_TOOL : FAILED_AFTER_TOOL_CALL); }
+    if (!userAborted && toolDelivered && !overflow && isRecoverable(error.message, cw)) { options.onContextFailure?.(error.message); surfaced = new Error(FAILED_AFTER_TOOL); }
     const pending = !stream && toolDelivered ? tools.find((t) => t.emitted) : undefined, last = history.at(-1);
     if (overflow && (pending || last?.role === "toolResult")) rebasedTool = pending?.id ?? last.toolCallId;
     interruptedTool = pending ? { id: pending.id, error: surfaced } : undefined;
@@ -176,7 +175,7 @@ export function createAntigravityBridge(options: {
     const closing = connection?.close().catch(() => {});
     if (closing || startup) stopping = Promise.all([stopping, closing, connection?.stopped, startup?.done]).then(() => {});
     connection = sessionId = configuration = selection = checkpoint = promptUsage = promptResponse = usageReader = publishedGeneration = undefined;
-    imported = checkpointShared = prompting = toolDelivered = resultSent = handingOver = holdingTools = false;
+    imported = checkpointShared = prompting = toolDelivered = handingOver = holdingTools = false;
     steerEpoch = publishedOrdinal = 0; setHistory([]); reportedUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }; queue = Promise.resolve();
     return stopping;
   }
@@ -207,7 +206,7 @@ export function createAntigravityBridge(options: {
     if (epoch === generation) { stopping = Promise.all([stopping, closing.catch(() => {}), active.stopped]).then(() => {}); connection = undefined; tools = []; }
     try { await closing; } catch { confirmed = false; }
     if (epoch !== generation) return;
-    if (confirmed) { toolDelivered = resultSent = false; if (resumeFrom) rebasedTool = resumeFrom; }
+    if (confirmed) { toolDelivered = false; if (resumeFrom) rebasedTool = resumeFrom; }
     reset(confirmed ? raw : new Error(overBudget ? "Antigravity ran out of context and could not close the session cleanly." : "Antigravity context was truncated and the session could not be closed cleanly"));
   }
   function publishUsage(snapshot: NativeUsageSnapshot, source: "native_generation" | "acp_used", acp?: Record<string, unknown>) {
@@ -418,14 +417,14 @@ export function createAntigravityBridge(options: {
     let steer: { release(): void; previous: Promise<any> } | undefined;
     if (prompting) {
       const tool = tools.find((e) => e.emitted)!, result = suffix[0];
-      const release = () => { tools = tools.filter((e) => e !== tool); resultSent = true; tool.resolve({ content: result.content, isError: result.isError }); };
+      const release = () => { tools = tools.filter((e) => e !== tool); tool.resolve({ content: result.content, isError: result.isError }); };
       setHistory(structuredClone(messages));
       if (suffix.length > 1) steer = { release, previous: promptResponse! };
       else { connection!.setPromptWatchdog(sessionId!, { timeoutMs: settings.timeoutMs }); release(); try { emitTool(); } catch (e) { await failContext(e); } return; }
     }
     const unseen = steer ? suffix.slice(1) : restored ? messages.slice(restored.historyLength) : importedLength ? messages.slice(importedLength) : fresh ? messages : suffix;
     setHistory(structuredClone(messages)); prompting = true;
-    if (!steer) { toolDelivered = resultSent = false; promptUsage = { ordinal: 0, steerEpoch }; publishedGeneration = undefined; publishedOrdinal = 0; reportedUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }; }
+    if (!steer) { toolDelivered = false; promptUsage = { ordinal: 0, steerEpoch }; publishedGeneration = undefined; publishedOrdinal = 0; reportedUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }; }
     let response: any, sent: Promise<any> | undefined, finishedAt = 0;
     try {
       const prompt = chunks ? [{ type: "text", text: chunks.at(-1)! }] : continuing ? currentPrompt : promptContent(unseen);
@@ -483,7 +482,7 @@ export function createAntigravityBridge(options: {
         if (ended.has(target)) return;
         const raw = error instanceof Error ? error : new Error(String(error)), userAborted = !!settings.signal?.aborted;
         const unsafe = followsTool || (stream === target && prompting && toolDelivered);
-        const surfaced = !userAborted && unsafe && isRecoverable(raw.message, selected.contextWindow) && !isOverflow(raw.message, selected.contextWindow) ? (options.onContextFailure?.(raw.message), new Error(resultSent ? FAILED_AFTER_TOOL : FAILED_AFTER_TOOL_CALL)) : raw;
+        const surfaced = !userAborted && unsafe && isRecoverable(raw.message, selected.contextWindow) && !isOverflow(raw.message, selected.contextWindow) ? (options.onContextFailure?.(raw.message), new Error(FAILED_AFTER_TOOL)) : raw;
         if (stream === target) reset(surfaced, raw);
         else { if (unsafe && origPrompt === promptUsage && origRev === streamRevision) reset(surfaced, raw); ended.add(target); finishStream(target, outputFor(selected), userAborted ? "aborted" : "error", surfaced.message); }
       });
