@@ -10,6 +10,7 @@ import { defaultTab, escapeHtml, parseArchive, parseBoard, renderBoard } from '.
 const BOARD = `# 看板
 
 更新：2026-12-24 19:50
+已收批注： m1-1  m1-2
 
 规则：\`|\` 写成 \`\\|\`。
 
@@ -30,7 +31,7 @@ const BOARD = `# 看板
 
 | 事 | 定了什么 | 备注 |
 |---|---|---|
-| 不进图 | 秘密 | |
+| 定了 | 用新版 | 秘密 |
 `;
 
 const ARCHIVE = `# 看板归档
@@ -64,16 +65,19 @@ const dataOf = html => JSON.parse(html.match(/var data=(.*);/)[1]);
 test('parses the time and each section table, dropping header, rule, and backticks, unescaping \\|', () => {
   const { updated, sections } = parseBoard(BOARD);
   assert.equal(updated, '2026-12-24 19:50');
+  assert.deepEqual(parseBoard(BOARD).handled, ['m1-1', 'm1-2']);
+  assert.deepEqual(parseBoard('').handled, []);
   assert.deepEqual(sections['在做'], [['桥补 显示', '写完，a | b', '128f5559'], ['只有事', '', '']]);
   assert.deepEqual(sections['等用户'], [['BotFather', '贴一下 </script><b>', '内部']]);
   assert.equal(sections['今天已定（留痕）'].length, 1);
 });
 
-test('renders five tabs of two columns, notes and other sections left out', () => {
+test('renders six tabs of two columns, 已定 included, notes and other sections left out', () => {
   const html = renderBoard(BOARD);
   const data = dataOf(html);
-  assert.deepEqual(Object.keys(data), ['等你', '在做', '排队', '等我', '今天做完']);
+  assert.deepEqual(Object.keys(data), ['等你', '在做', '排队', '等我', '今天做完', '已定']);
   assert.deepEqual(data['在做'][0], ['桥补 显示', '写完，a | b']);
+  assert.deepEqual(data['已定'], [['定了', '用新版']]);
   assert.doesNotMatch(html, /128f5559|内部|秘密|<html|<body|<head/);
   assert.match(html, />12-24 19:50</);
 });
@@ -89,14 +93,26 @@ test('parses each archive day, newest first, keeping only its 做完 rows', () =
 test('adds a 历史 tab of days with done counts, and notes left out', () => {
   const html = renderBoard(BOARD, ARCHIVE);
   const data = dataOf(html);
-  assert.deepEqual(Object.keys(data), ['等你', '在做', '排队', '等我', '今天做完', '历史']);
+  assert.deepEqual(Object.keys(data), ['等你', '在做', '排队', '等我', '今天做完', '已定', '历史']);
   assert.deepEqual(data['历史'], [['2026-12-24', [['迁移', '删了'], ['出图', '好了']]], ['2026-12-23', []]]);
   assert.doesNotMatch(html, /eeed2922|不进历史|只有已定/);
-  assert.equal(Object.keys(dataOf(renderBoard(BOARD, '# 看板归档\n'))).length, 5);
+  assert.equal(Object.keys(dataOf(renderBoard(BOARD, '# 看板归档\n'))).length, 6);
   assert.equal(dataOf(renderBoard(BOARD, ARCHIVE.repeat(20)))['历史'].length, 30);
   const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
   assert.doesNotThrow(() => new Function(script));
   assert.doesNotMatch(script, /\.open=/);
+});
+
+test('keeps card notes only in the visual\'s saved state, dropping the ids already handled', () => {
+  const script = renderBoard(BOARD).match(/<script>([\s\S]*)<\/script>/)[1];
+  assert.doesNotThrow(() => new Function(script));
+  assert.match(script, /var handled=\["m1-1","m1-2"\];/);
+  assert.match(script, /if\(handled\.indexOf\(n\.id\)<0\)notes\[[^\]]+\]=n;else done=true;/);
+  assert.equal(script.match(/setWidgetState/g).length, 1);
+  assert.match(script, /setWidgetState\(\{modelContent:all\.length\?\{board_notes:all\}:null\}\)/);
+  assert.match(script, /if\(text\)notes\[key\]=\{id:batch\+'-'\+\(\+\+seq\),tab:k,card:r\[0\],text:text\};else delete notes\[key\]/);
+  assert.equal(script.match(/save\(/g).length, 3);
+  assert.doesNotMatch(script, /sendFollowUpMessage|fetch\(|XMLHttpRequest|WebSocket|localStorage/);
 });
 
 test('escapes cells so they cannot leave the script', () => {
