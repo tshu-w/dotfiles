@@ -1805,12 +1805,14 @@ test("steering in a tool gap hands the native turn over before releasing the rea
   assert.deepEqual(connection.calls.filter(call => call.method === "session/new").length, 1);
 });
 
-test("wait timeouts for agent and program are clamped to 150s without altering run or short waits", { timeout: 3000 }, async (t) => {
+test("wait timeouts for agent and program are clamped to 150s, their 300s default too, without altering run or short waits", { timeout: 3000 }, async (t) => {
   for (const [name, args, expected] of [
     ["agent", { action: "wait", timeout: 600 }, { action: "wait", timeout: 150 }],
     ["program", { action: "wait", timeout: 300 }, { action: "wait", timeout: 150 }],
     ["program", { action: "run", code: "1", timeout: 300 }, { action: "run", timeout: 300, code: "1" }],
     ["agent", { action: "wait", timeout: 120 }, { action: "wait", timeout: 120 }],
+    ["agent", { action: "wait" }, { action: "wait", timeout: 150 }],
+    ["program", { action: "wait", id: "p1" }, { action: "wait", id: "p1", timeout: 150 }],
   ]) {
     const h = harness(t);
     const { stream, connection } = await started(h, [user("wait")]);
@@ -1822,6 +1824,173 @@ test("wait timeouts for agent and program are clamped to 150s without altering r
     assert.deepEqual(await pending, { content: [{ type: "text", text: "ok" }], isError: false });
     await finishTurn({ stream: next, connection });
   }
+});
+
+const MCP_LIMIT_TEXT = "Antigravity waits 3 minutes for a tool. This one ran on, and its result never reached the model: check its effects before running it again, and split long work or run it in the background.";
+
+// agy gives up on an MCP tool call after 3 minutes and goes on without its result: the bridge ends the turn then, and
+// reports it once Pi sends the result of the tool, which ran on; nothing is sent to agy again.
+test("agy's 3-minute tool limit ends the turn and reports it with the tool's late result, running nothing twice", { timeout: 3000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const h = harness(t);
+  const abandoned = new AbortController();
+  const { stream, connection } = await started(h, [user("use echo")]);
+  const pending = connection.handlers.tool("echo", { value: "slow" }, abandoned.signal).catch((error) => error);
+  const answer = await stream.result();
+  assert.equal(answer.stopReason, "toolUse");
+  t.mock.timers.tick(180_000);
+  abandoned.abort();
+  await tick();
+  assert.equal(connection.closed, true, "the native turn ends at the limit");
+  assert.ok(await pending instanceof Error);
+  const late = await h.stream([user("use echo"), answer, toolResult(answer, "done after 650s")]).result();
+  assert.equal(late.stopReason, "error");
+  assert.equal(late.errorMessage, MCP_LIMIT_TEXT);
+  assert.equal(ai.isRetryableAssistantError(late), false);
+  assert.equal(ai.isContextOverflow(late, model.contextWindow), false);
+  assert.equal(h.connections.length, 1, "no new native session");
+  assert.equal(connection.prompts.length, 1, "nothing sent to agy again");
+});
+
+test("the bridge does not end the turn for a tool call agy abandons before its limit", { timeout: 3000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const h = harness(t);
+  const abandoned = new AbortController();
+  const { stream, connection } = await started(h, [user("use echo")]);
+  const pending = connection.handlers.tool("echo", { value: "quick" }, abandoned.signal);
+  const answer = await stream.result();
+  t.mock.timers.tick(60_000);
+  abandoned.abort();
+  await tick();
+  assert.equal(connection.closed, false);
+  const next = h.stream([user("use echo"), answer, toolResult(answer, "done")]);
+  assert.deepEqual(await pending, { content: [{ type: "text", text: "done" }], isError: false });
+  await finishTurn({ stream: next, connection });
+});
+
+test("agy giving up on a call whose result Pi sent but agy never received ends the continuation with the limit", { timeout: 3000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const h = harness(t);
+  const abandoned = new AbortController();
+  const { stream, connection } = await started(h, [user("use echo")]);
+  const pending = connection.handlers.tool("echo", { value: "slow" }, abandoned.signal);
+  const answer = await stream.result();
+  t.mock.timers.tick(180_000);
+  const next = h.stream([user("use echo"), answer, toolResult(answer, "done")]);
+  await pending;
+  abandoned.abort();
+  const failure = await next.result();
+  assert.equal(failure.errorMessage, MCP_LIMIT_TEXT);
+  assert.equal(connection.closed, true);
+  assert.equal(connection.prompts.length, 1);
+});
+
+test("a compaction after agy's limit continues from the tool's late result in a new native session", { timeout: 3000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const h = importFixture(t);
+  const abandoned = new AbortController();
+  const first = await started(h, [user("use echo")], 0, h.settings);
+  const pending = first.connection.handlers.tool("echo", { value: "slow" }, abandoned.signal).catch((error) => error);
+  const answer = await first.stream.result();
+  t.mock.timers.tick(180_000);
+  abandoned.abort();
+  await tick();
+  assert.ok(await pending instanceof Error);
+  await h.bridge.rebase();
+  const next = await started(h, [user("Summary of earlier work"), answer, toolResult(answer, "done")], 2, h.settings);
+  assert.deepEqual(next.connection.prompts[0].params.prompt, [{ type: "text", text: "Continue from the tool result above." }]);
+  await finishTurn(next, "continued");
+});
+
+test("a call agy gave up on early while it waited behind a stream hook is not given to Pi, and keeps the turn", { timeout: 3000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const h = harness(t), hook = deferred(), abandoned = new AbortController();
+  const stream = h.stream([user("use echo")], { onProviderStreamEvent: () => hook.promise });
+  await until(() => h.connections[0]?.prompts.length > 0);
+  const connection = h.connections[0];
+  connection.chunk("thinking it over");
+  const call = connection.handlers.tool("echo", { value: "late" }, abandoned.signal).catch((error) => error);
+  t.mock.timers.tick(60_000);
+  abandoned.abort();
+  t.mock.timers.tick(120_000);
+  hook.resolve();
+  assert.match(String(await call), /gave up/);
+  assert.equal(connection.closed, false);
+  connection.finish();
+  assert.equal((await stream.result()).stopReason, "stop");
+});
+
+test("the limit counts from when agy made the call, not from when Pi got it", { timeout: 3000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const h = harness(t), hook = deferred();
+  const stream = h.stream([user("use echo")], { onProviderStreamEvent: () => hook.promise });
+  await until(() => h.connections[0]?.prompts.length > 0);
+  const connection = h.connections[0];
+  connection.chunk("thinking it over");
+  const pending = connection.handlers.tool("echo", { value: "slow" }).catch((error) => error);
+  t.mock.timers.tick(100_000);
+  hook.resolve();
+  const answer = await stream.result();
+  assert.equal(answer.stopReason, "toolUse");
+  t.mock.timers.tick(80_000);
+  connection.finish();
+  assert.ok(await pending instanceof Error);
+  const call = answer.content.find((block) => block.type === "toolCall");
+  const late = await h.stream([user("use echo"), answer, toolResult(call.id, "done")]).result();
+  assert.equal(late.errorMessage, MCP_LIMIT_TEXT);
+});
+
+test("a late disconnect of an earlier prompt's call does not end a newer prompt", { timeout: 3000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const h = harness(t), abandoned = new AbortController();
+  const { stream, connection } = await started(h, [user("use echo")]);
+  const pending = connection.handlers.tool("echo", { value: "slow" }, abandoned.signal);
+  const answer = await stream.result();
+  t.mock.timers.tick(180_000);
+  const history = [user("use echo"), answer, toolResult(answer, "done")];
+  const next = h.stream(history);
+  await pending;
+  const reply = await finishTurn({ stream: next, connection }, "answered");
+  const newer = h.stream([...history, reply, user("next")]);
+  await until(() => connection.prompts.length === 2);
+  abandoned.abort();
+  await tick();
+  assert.equal(connection.closed, false);
+  await finishTurn({ stream: newer, connection });
+});
+
+test("a queued call agy gave up on is dropped instead of being given to Pi", { timeout: 3000 }, async (t) => {
+  const h = harness(t), abandoned = new AbortController();
+  const { stream, connection } = await started(h, [user("use echo twice")]);
+  const first = connection.handlers.tool("echo", { value: "a" });
+  const answer = await stream.result();
+  assert.equal(answer.stopReason, "toolUse");
+  const second = connection.handlers.tool("echo", { value: "b" }, abandoned.signal).catch((error) => error);
+  await tick();
+  abandoned.abort();
+  const next = h.stream([user("use echo twice"), answer, toolResult(answer, "done")]);
+  await first;
+  assert.ok(await second instanceof Error);
+  connection.chunk("only a ran"); connection.finish();
+  const final = await next.result();
+  assert.equal(final.stopReason, "stop");
+  assert.ok(!final.content.some((block) => block.type === "toolCall"), "b was not given to Pi");
+  assert.equal(connection.closed, false);
+});
+
+// The limit seen when agy ends the prompt with the tool still pending reports the same text.
+test("a prompt agy ends at the limit with a Pi tool pending reports the 3-minute limit", { timeout: 3000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const h = harness(t);
+  const { stream, connection } = await started(h, [user("use echo")]);
+  const pending = connection.handlers.tool("echo", { value: "slow" }).catch((error) => error);
+  const answer = await stream.result();
+  t.mock.timers.tick(180_000);
+  connection.finish();
+  assert.ok(await pending instanceof Error);
+  const late = await h.stream([user("use echo"), answer, toolResult(answer, "done")]).result();
+  assert.equal(late.errorMessage, MCP_LIMIT_TEXT);
+  assert.equal(connection.prompts.length, 1);
 });
 
 function nativeUsageFixture(t) {
@@ -2129,7 +2298,7 @@ test("an interrupted prompt aborts the tool-result continuation without retrying
     const failure = await next.result();
     assert.equal(failure.stopReason, "error");
     assert.equal(failure.errorMessage, phase === "queued-hook"
-      ? "Antigravity failed after tool delivery; not retried (see native-errors.log)"
+      ? "Antigravity stopped after a tool result was sent. It was not retried, so no tool ran twice; send a message to continue."
       : "ACP output closed");
     assert.equal(ai.isRetryableAssistantError(failure), false);
     assert.equal(connection.closed, true);
@@ -2138,6 +2307,18 @@ test("an interrupted prompt aborts the tool-result continuation without retrying
     const events = []; for await (const event of next) events.push(event.type);
     assert.deepEqual(events, beforeContinuation ? ["error"] : ["start", "error"]);
   }
+});
+
+test("a retryable failure while Pi runs the tool is not retried and says no result was sent", { timeout: 3000 }, async (t) => {
+  const h = harness(t);
+  const { connection, history, pending, answer, result } = await enterToolGap(h, { catchPending: true });
+  connection.prompts[0].reject(new Error("503 overloaded"));
+  assert.ok(await pending instanceof Error);
+  const failure = await h.stream([...history, answer, result]).result();
+  assert.equal(failure.errorMessage, "Antigravity failed after tool delivery; not retried (see native-errors.log)");
+  assert.equal(ai.isRetryableAssistantError(failure), false);
+  assert.equal(h.connections.length, 1);
+  assert.equal(connection.prompts.length, 1);
 });
 
 // Other failures after tool delivery are not retried, as a retry would rebuild a turn some tools of which ran; an overflow
@@ -2168,7 +2349,7 @@ test("failures after tool delivery are not retried, and an overflow stays an ove
     assert.equal(failure.errorMessage, phase.endsWith("length")
       ? "Antigravity stopped after tool delivery: max_tokens"
       : phase === "tool-gap" ? "prompt is too long" : phase === "payload" ? "503 overloaded: prompt is too long"
-      : "Antigravity failed after tool delivery; not retried (see native-errors.log)", phase);
+      : "Antigravity stopped after a tool result was sent. It was not retried, so no tool ran twice; send a message to continue.", phase);
     if (phase === "payload") assert.ok(await pending instanceof Error);
     assert.equal(ai.isRetryableAssistantError(failure), phase === "payload", phase);
     assert.equal(ai.isContextOverflow(failure, model.contextWindow), overflow, phase);
@@ -3221,6 +3402,43 @@ test("cancel sends a notification and preserves the original prompt terminal res
   assert.deepEqual(updates.find(event => event.cancelReceived), { sessionId: "cancel", cancelReceived: true, hadId: false });
   assert.deepEqual(await connection.request("session/close", { sessionId: "cancel" }), {});
   assert.throws(() => connection.cancel("cancel"), /no active prompt/);
+});
+
+test("a tool call agy gives up on aborts the signal the tool callback gets; an answered call or a closed connection does not", { timeout: 5000 }, async (t) => {
+  fixture(t);
+  const calls = [];
+  const connection = await openConnection(t, {
+    update() {}, tool: async (_name, args, abandoned) => {
+      const call = { aborted: false, began: deferred() };
+      abandoned.addEventListener("abort", () => { call.aborted = true; }, { once: true });
+      calls.push(call); call.began.resolve();
+      return args.answer ? { content: [{ type: "text", text: "ok" }] } : new Promise(() => {});
+    },
+  }, [tool]);
+  const headers = Object.fromEntries(connection.mcpServer.headers.map(({ name, value }) => [name, value]));
+  const post = (args) => {
+    const req = httpRequest(connection.mcpServer.url, { method: "POST", headers: { ...headers, Accept: "application/json, text/event-stream", "Content-Type": "application/json" } });
+    const answered = new Promise((resolve, reject) => {
+      req.on("response", (res) => { let body = ""; res.setEncoding("utf8"); res.on("data", (d) => { body += d; }); res.on("end", () => resolve({ status: res.statusCode, body })); });
+      req.on("error", reject);
+    });
+    req.end(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "echo", arguments: args } }));
+    return { req, answered };
+  };
+  // As agy does at its limit: the call's HTTP request is closed before an answer.
+  const given = post({}); given.answered.catch(() => {});
+  await until(() => calls.length === 1); await calls[0].began.promise;
+  given.req.destroy();
+  await until(() => calls[0].aborted);
+  const answered = await post({ answer: true }).answered;
+  assert.equal(answered.status, 200);
+  assert.deepEqual(JSON.parse(answered.body).result, { content: [{ type: "text", text: "ok" }] });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(calls[1].aborted, false);
+  post({}).answered.catch(() => {});
+  await until(() => calls.length === 3); await calls[2].began.promise;
+  connection.close(); await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(calls[2].aborted, false);
 });
 
 test("cancel deadline survives a parked MCP request and late prompt activity", async (t) => {

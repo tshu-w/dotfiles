@@ -17,7 +17,8 @@ export interface AcpTool { name: string; description: string; parameters: any; }
 const canonical = (v: unknown): unknown => Array.isArray(v) ? v.map(canonical) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canonical((v as Record<string, unknown>)[k])])) : v;
 export const mcpServerName = (tools: readonly AcpTool[]): string =>
   tools.length ? `pi_${createHash("sha256").update(JSON.stringify([...tools].sort((a, b) => a.name.localeCompare(b.name)).map((t) => [t.name, t.description, canonical(t.parameters)]))).digest("hex").slice(0, 16)}` : "pi";
-export interface AcpCallbacks { update(params: any): void; tool(name: string, args: any): Promise<{ content: any[]; isError?: boolean }>; }
+// `abandoned` aborts when agy gives up on the call before its answer, as at its 3-minute limit per MCP tool call.
+export interface AcpCallbacks { update(params: any): void; tool(name: string, args: any, abandoned?: AbortSignal): Promise<{ content: any[]; isError?: boolean }>; }
 export interface AcpRequestOptions { timeoutMs?: number; signal?: AbortSignal; }
 
 type PendingRequest = { method: string; sessionId?: string; resolve(v: any): void; reject(e: Error): void; timeoutMs: number; toolWaits: number; sent?: boolean; cancelling?: boolean; timer?: ReturnType<typeof setTimeout>; removeAbort?(): void };
@@ -51,16 +52,18 @@ export async function createAcpConnection(cwd: string, callbacks: AcpCallbacks, 
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true, enableDnsRebindingProtection: true, allowedHosts: [host], allowedOrigins: [`http://${host}`] });
     active.add(server);
     server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: toolList }));
+    // agy closing the request before its answer gives up on the call; a close of the connection's own is not that.
+    const abandoned = new AbortController();
     server.setRequestHandler(CallToolRequestSchema, async (req) => {
       const tool = byName.get(req.params.name);
       if (!tool) throw new Error("Unknown Pi tool");
       const prompts = [...pending.values()].filter((e) => e.method === "session/prompt");
       for (const e of prompts) { e.toolWaits++; watch(e); }
-      try { return await callbacks.tool(tool.name, req.params.arguments ?? {}); }
+      try { return await callbacks.tool(tool.name, req.params.arguments ?? {}, abandoned.signal); }
       finally { for (const e of prompts) { e.toolWaits--; watch(e); } }
     });
     const cleanup = () => { active.delete(server); void server.close().catch(() => {}); };
-    res.once("close", cleanup);
+    res.once("close", () => { if (!closed && !res.writableFinished) abandoned.abort(); cleanup(); });
     try { await server.connect(transport); await transport.handleRequest(req, res); }
     catch { if (!res.headersSent) res.writeHead(500).end(); else res.destroy(); cleanup(); }
   });

@@ -76,9 +76,5 @@ plugin's root").
 - A worker that stops (a reload, a restart) while a tool runs leaves no prompt for its result: the run's next request,
   ending in that result, fails ("Antigravity cannot resume from a tool result. Send a new message to continue."), as on
   Pi after a restart. The next message continues the conversation.
-- If `agy` exits while a tool runs and a compaction is placed before the tool's result is sent, `rebase()` drops
-  the interrupted tool (a second reset clears it), so the request fails ("Antigravity cannot resume from a tool
-  result") instead of continuing from the result. Without the compaction it fails too, with `agy`'s error. The same
-  holds on Pi (`session_compact`); a fix belongs to the core and changes Pi's behaviour, so it is left for a decision.
 - A live run on the Mac app's Roam: sign-in seen by the worker's `agy`, a resume after the worker's idle stop, a
   compaction in a long run, the models `agy` advertises against the fixed list.
