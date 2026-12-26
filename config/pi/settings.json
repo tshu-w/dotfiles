@@ -55,7 +55,7 @@
       "skills": []
     }
   ],
-  "lastChangelogVersion": "1.10.0",
+  "lastChangelogVersion": "1.11.0",
   "theme": "system",
   "treeFilterMode": "all",
   "doubleEscapeAction": "tree",
@@ -98,7 +98,7 @@
   "deviceId": "ba8ef7d4-9749-4eee-bac0-1e91f977f8e1",
   "hideThinkingBlock": true,
   "extensionChangelogVersions": {
-    "{\"source\":\"git:github.com/tshu-w/pi-agents\",\"scope\":\"user\"}": "0.8.0",
+    "{\"source\":\"git:github.com/tshu-w/pi-agents\",\"scope\":\"user\"}": "0.8.1",
     "{\"source\":\"npm:@marckrenn/pi-sub-status\",\"scope\":\"user\"}": "1.5.0",
     "{\"source\":\"git:github.com/tshu-w/pi-control\",\"scope\":\"user\"}": "0.4.0"
   },
