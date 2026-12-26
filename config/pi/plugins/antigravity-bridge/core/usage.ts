@@ -1,3 +1,5 @@
+import { spawnSync } from "node:child_process";
+import { homedir } from "node:os";
 import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -128,13 +130,31 @@ export function createNativeUsageReader(profile: string, sessionId: string, serv
 
   const check = () => {
     if (!isAbsolute(profile) || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(sessionId)) notVerified("unsafe conversation file");
-    const uid = process.getuid?.();
-    for (const dir of [profile, join(profile, "conversations")]) { const s = lstatSync(dir); if (!s.isDirectory() || s.uid !== uid || realpathSync(dir) !== dir) notVerified("unsafe conversation file"); }
-    const ordinary = (p: string) => { const s = lstatSync(p); if (!s.isFile() || s.nlink !== 1 || s.uid !== uid || realpathSync(p) !== p) notVerified("unsafe conversation file"); return s; };
+    const windows = process.platform === "win32", uid = process.getuid?.();
+    const paths: string[] = [];
+    const inspect = (p: string) => {
+      const s = lstatSync(p);
+      if (realpathSync(p) !== p || (!windows && (uid === undefined || s.uid !== uid))) notVerified("unsafe conversation file");
+      if (windows) paths.push(p);
+      return s;
+    };
+    for (const dir of [profile, join(profile, "conversations")]) if (!inspect(dir).isDirectory()) notVerified("unsafe conversation file");
+    const ordinary = (p: string) => {
+      const s = inspect(p);
+      if (!s.isFile() || s.nlink !== 1) notVerified("unsafe conversation file");
+      return s;
+    };
     const stat = ordinary(file);
     if (identity && (stat.dev !== identity.dev || stat.ino !== identity.ino)) notVerified("conversation file was replaced");
     identity ??= { dev: stat.dev, ino: stat.ino };
     for (const suffix of ["-wal", "-shm", "-journal"]) try { ordinary(file + suffix); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
+    if (windows) {
+      // Windows stat has no owner SID. Batch the paths once per check, never via PATH or a shell.
+      const helper = join(homedir(), ".local", "bin", "agy-check-owner.exe");
+      const result = spawnSync(helper, paths, { windowsHide: true, timeout: 3000, stdio: "ignore" });
+      if (result.error || result.status === null) notVerified("cannot run agy-check-owner.exe; see Windows setup in the bridge README");
+      if (result.status !== 0) notVerified("unsafe conversation file");
+    }
   };
 
   const transaction = <T>(read: (db: DatabaseSync) => T): T => {
