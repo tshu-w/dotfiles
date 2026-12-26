@@ -26,3 +26,22 @@ npm test            # test:pi (Homebrew's Pi) and test:roam
 ```
 
 Notes on the Roam plugin, its tests and what was found out: [docs/roam.md](docs/roam.md).
+
+## Windows setup
+
+Windows does not expose file owners through Node's `stat.uid`. Before using either host, build the owner
+check with Go 1.27 from this directory in PowerShell, under the account that runs Pi:
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME\.local\bin" | Out-Null
+Push-Location win-owner
+go build -trimpath -o "$HOME\.local\bin\agy-check-owner.exe" .
+Pop-Location
+node --test test/antigravity-usage.test.cjs
+```
+
+Keep the executable in that user-controlled location. The bridge runs it once per file check, including
+while sampling context. Missing or failed checks block verification. The profile and conversations directories
+must belong to the current user. SQLite files must also belong to that user, except that an elevated process
+can use files owned by the local Administrators group. Reparse points are rejected. This checks ownership,
+not all access permissions: keep the profile private and use a non-elevated account when possible.

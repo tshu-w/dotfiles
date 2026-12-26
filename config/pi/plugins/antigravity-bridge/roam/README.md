@@ -1,9 +1,11 @@
 # Antigravity
 
-Gemini models through Antigravity on this Mac, signed in with your own Google account. Each request runs
+Gemini models through Antigravity on this machine, signed in with your own Google account. Each request runs
 Antigravity's command line (`agy acp`) with the sign-in it has on the machine Pi runs on; Pi keeps no key.
 
 ## For people
+
+On Windows, [build the ownership helper](../README.md#windows-setup) before the first request.
 
 - **Sign in:** on the machine Pi runs on, run `agy` and sign in with your Google account. The Antigravity model
   provider is in Pi from the start; its models (Gemini 4 Hydrogen, Neon and Carbon) are in every session's model

@@ -64,9 +64,10 @@ function fixture(options={}){
     };}
     close(){state.closed++;if(state.closeFailure){state.closeFailure=false;throw Error('synthetic close failure');}}
   }
-  const modules={'node:fs':{lstatSync:stat,realpathSync:p=>options.alias&&p===file?'/aliased':p},'node:path':path,'node:sqlite':{DatabaseSync:Database}};
+  const modules={'node:fs':{lstatSync:stat,realpathSync:p=>options.alias&&p===file?'/aliased':p},'node:path':path.posix,'node:os':{homedir:()=>'/home'},
+    'node:child_process':{spawnSync:options.spawnSync},'node:sqlite':{DatabaseSync:Database}};
   const module={exports:{}};
-  vm.runInNewContext(source+'\nmodule.exports={createNativeUsageReader};',{module,Buffer,Uint8Array,process:{getuid:()=>501},require:name=>{assert.ok(name in modules);return modules[name];}});
+  vm.runInNewContext(source+'\nmodule.exports={createNativeUsageReader};',{module,Buffer,Uint8Array,process:options.windows?{platform:'win32'}:{getuid:()=>501},require:name=>{assert.ok(name in modules);return modules[name];}});
   return {state,make:()=>module.exports.createNativeUsageReader(profile,ID,options.serverName)};
 }
 function started(options={}){const f=fixture(options),reader=f.make();reader.beginPrompt();return {...f,reader};}
@@ -449,6 +450,23 @@ test('long single prompt retains all fresh generations and steps beyond probe li
 });
 test('fresh latest generation without usage never falls back to an older tool row',()=>{
   const f=started();seed(f);f.state.generations.push(gen(1,1,0,1,{missingUsage:true}));unknown(()=>f.reader.readTool('fixture',{fixtureVersion:1},false));
+});
+test('Windows checks native ownership of both directories, database and live sidecars on each snapshot',()=>{
+  const calls=[];
+  const f=fixture({windows:true,databaseStat:{uid:0},spawnSync:(exe,paths)=>{
+    assert.equal(exe,'/home/.local/bin/agy-check-owner.exe');
+    calls.push([...paths]);return {status:0};
+  }});
+  const reader=f.make();
+  const expected=[profile,profile+'/conversations',file];
+  assert.deepEqual(calls,[expected]);
+  f.state.sidecars.set('-wal',{});reader.beginPrompt();
+  assert.deepEqual(calls.slice(1),Array(3).fill([...expected,file+'-wal']));
+});
+test('Windows fails closed on a foreign owner, missing helper or timeout',()=>{
+  for(const result of [{status:1},{error:Error('ENOENT'),status:null},{status:null}]){
+    const f=fixture({windows:true,spawnSync:()=>result});unknown(f.make);assert.equal(f.state.opened,0);
+  }
 });
 for(const variant of ['foreign_uid','hardlink','symlink','alias'])test('database identity admission refuses '+variant,()=>{
   const f=fixture({databaseStat:variant==='foreign_uid'?{uid:0}:variant==='hardlink'?{nlink:2}:variant==='symlink'?{isFile:()=>false}:{},alias:variant==='alias'});
