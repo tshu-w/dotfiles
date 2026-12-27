@@ -1,6 +1,10 @@
 {
 	"name": "claude-bridge",
 	"version": "0.1.0",
+	"description": "Claude models through Claude Code on this Mac, signed in with your own Claude plan.",
+	"keywords": [
+		"pi-roam-plugin"
+	],
 	"private": true,
 	"type": "module",
 	"exports": {
@@ -24,7 +28,7 @@
 	},
 	"dependencies": {
 		"@anthropic-ai/claude-agent-sdk": "0.3.322",
-		"@earendil-works/pi-ai": "1.11.0",
+		"@earendil-works/pi-ai": "1.12.0",
 		"@modelcontextprotocol/sdk": "1.30.0",
 		"cc-session-io": "0.4.0"
 	},
@@ -33,7 +37,7 @@
 	},
 	"devDependencies": {
 		"@biomejs/biome": "2.3.5",
-		"@earendil-works/pi-roam": "1.11.0",
+		"@earendil-works/pi-roam": "1.12.0",
 		"@types/node": "22.19.19",
 		"typescript": "7.1.1-rc"
 	},

@@ -1,6 +1,10 @@
 {
 	"name": "web",
 	"version": "0.1.0",
+	"description": "Web search and page fetch for agents: Exa, Parallel and Jina with your keys, Tavily and Jina Reader without.",
+	"keywords": [
+		"pi-roam-plugin"
+	],
 	"private": true,
 	"type": "module",
 	"exports": {

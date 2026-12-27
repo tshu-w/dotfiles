@@ -1,6 +1,10 @@
 {
 	"name": "antigravity-bridge",
 	"version": "0.1.0",
+	"description": "Gemini models through Antigravity on this Mac, signed in with your own Google account.",
+	"keywords": [
+		"pi-roam-plugin"
+	],
 	"private": true,
 	"type": "module",
 	"exports": {
@@ -20,7 +24,7 @@
 		]
 	},
 	"dependencies": {
-		"@earendil-works/pi-ai": "1.11.0",
+		"@earendil-works/pi-ai": "1.12.0",
 		"@modelcontextprotocol/sdk": "1.30.0"
 	},
 	"peerDependencies": {
@@ -28,7 +32,7 @@
 	},
 	"devDependencies": {
 		"@biomejs/biome": "2.3.5",
-		"@earendil-works/pi-roam": "1.11.0",
+		"@earendil-works/pi-roam": "1.12.0",
 		"@types/node": "22.19.19",
 		"typescript": "7.1.1-rc"
 	},

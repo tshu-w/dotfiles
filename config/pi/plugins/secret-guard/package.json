@@ -1,6 +1,10 @@
 {
 	"name": "secret-guard",
 	"version": "0.1.0",
+	"description": "Keeps agents out of credential files and redacts secrets from what tools return to them.",
+	"keywords": [
+		"pi-roam-plugin"
+	],
 	"private": true,
 	"type": "module",
 	"engines": {
