@@ -127,6 +127,8 @@ export function createAntigravityBridge(options: {
   let idle: ReturnType<typeof setTimeout> | undefined;
   // Requests of this native session not yet past their setup; a reset forgets those it made stale.
   const starting = new Set<object>();
+  // The call `outlive` left for its result to continue, and the generation it left it in.
+  let outlived: { id: string; generation: number } | undefined;
   let checkpoint: BridgeState | undefined, checkpointShared = false, interruptedTool: { id: string; error: Error } | undefined, rebasedTool: string | undefined;
   let selection: string | undefined, connection: Connection | undefined, sessionId: string | undefined, imported = false, configuration: string | undefined;
   let history: any[] = [], historyDigest: string | undefined, stream: AssistantMessageEventStream | undefined, streamRevision = 0, output: AssistantMessage | undefined;
@@ -187,6 +189,14 @@ export function createAntigravityBridge(options: {
     imported = checkpointShared = prompting = toolDelivered = handingOver = holdingTools = false;
     steerEpoch = publishedOrdinal = 0; setHistory([]); reportedUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }; queue = Promise.resolve();
     return stopping;
+  }
+  // agy gave up on a tool Pi still runs (its 3-minute limit): the native turn ends now, and the tool's result, once Pi has
+  // it, continues the turn in a new native session, as after a compaction. With Pi's stream open (its result already sent
+  // but not received), the turn ends with the limit's error.
+  function outlive(tool: PendingTool) {
+    const pending = !stream && toolDelivered && tool.emitted && tools.includes(tool);
+    reset(new Error(MCP_LIMIT_EXCEEDED));
+    if (pending) { rebasedTool = tool.id; interruptedTool = undefined; outlived = { id: tool.id, generation }; }
   }
   function requireIntactContext(snapshot: NativeUsageSnapshot, phase: ContextDiagnostic["phase"]) {
     if (snapshot.contextIntegrity.status === "intact") return;
@@ -276,7 +286,10 @@ export function createAntigravityBridge(options: {
     const system = getCurrentSystemMessage(context.messages), originalPrompt = system ? getSystemMessageText(system) : "";
     const initial = { systemPrompt: originalPrompt, tools: settings.toolChoice === "none" ? [] : getCurrentTools(context.messages), messages: context.messages.filter((m) => m.role !== "system") };
     const payload = resolvedPayload ?? await settings.onPayload?.(initial, selected) ?? initial;
-    if (followsTool && (startedPrompt !== promptUsage || startedRev !== streamRevision)) {
+    // A continuation whose tool agy gave up on while this request was starting goes on from its result (see `outlive`).
+    const resumes = outlived !== undefined && outlived.id === rebasedTool && outlived.generation === generation && startedRev === streamRevision
+      && context.messages.some((m) => m.role === "toolResult" && m.toolCallId === outlived!.id);
+    if (followsTool && !resumes && (startedPrompt !== promptUsage || startedRev !== streamRevision)) {
       if (interruptedTool && context.messages.some((m) => m.role === "toolResult" && m.toolCallId === interruptedTool!.id)) throw interruptedTool.error;
       throw new DOMException("Antigravity tool continuation is no longer current", "AbortError");
     }
@@ -286,7 +299,7 @@ export function createAntigravityBridge(options: {
     const messages = effective.messages.filter((m) => m.role !== "assistant" || (m.stopReason !== "error" && m.stopReason !== "aborted"));
     const interrupted = interruptedTool; interruptedTool = undefined;
     if (interrupted && messages.some((m) => m.role === "toolResult" && m.toolCallId === interrupted.id)) throw interrupted.error;
-    if (startedGeneration !== generation) throw new Error("Pi session context changed before the request started");
+    if (startedGeneration !== generation && !resumes) throw new Error("Pi session context changed before the request started");
 
     let boundary = messages.length; while (boundary > 0 && messages[boundary - 1].role === "user") boundary--;
     const tail = messages.at(-1); if (tail?.role !== "toolResult" || tail.toolCallId !== rebasedTool) rebasedTool = undefined;
@@ -330,13 +343,13 @@ export function createAntigravityBridge(options: {
         const created = await (options.connect ?? createAcpConnection)(options.cwd(), {
           update: (p) => update(p, epoch),
           tool: async (name, args, abandoned) => {
-            // At its limit agy goes on without the result: the turn ends then, also when Pi's result was not answered
-            // yet, and the error of a tool Pi ran is reported once Pi has its result.
-            // Only while the prompt agy made the call in is still running: a later prompt is not this call's to end.
+            // At its limit agy goes on without the result: the turn ends then (see `outlive`), also when Pi's result was
+            // not answered yet. Only while the prompt agy made the call in is still running: a later prompt is not this
+            // call's to end.
             const calledAt = Date.now(), prompt = promptResponse;
             let entry: PendingTool | undefined;
             abandoned?.addEventListener("abort", () => {
-              if (epoch === generation && prompt !== undefined && promptResponse === prompt && Date.now() - calledAt >= MCP_LIMIT_MS) reset(new Error(entry?.emitted ? MCP_LIMIT_EXCEEDED : "Antigravity finished while a Pi tool was pending"));
+              if (epoch === generation && prompt !== undefined && promptResponse === prompt && Date.now() - calledAt >= MCP_LIMIT_MS) { if (entry?.emitted) outlive(entry); else reset(new Error("Antigravity finished while a Pi tool was pending")); }
             }, { once: true });
             if (!availableTools.length) throw new Error("Antigravity history setup cannot execute tools");
             await queue; if (epoch !== generation) throw new Error("Antigravity session closed");
@@ -455,8 +468,9 @@ export function createAntigravityBridge(options: {
     if (epoch !== generation || promptResponse !== sent) return;
     clearInterval(contextSampler); contextSampler = undefined; promptResponse = undefined;
     if (response.stopReason === "cancelled" || tools.length || !output) {
-      const timedOut = response.stopReason !== "cancelled" && tools.some((t) => t.emitted && finishedAt - t.calledAt >= MCP_LIMIT_MS);
-      return void reset(new Error(response.stopReason === "cancelled" ? "Antigravity cancelled the request" : timedOut ? MCP_LIMIT_EXCEEDED : "Antigravity finished while a Pi tool was pending"));
+      const timedOut = response.stopReason !== "cancelled" ? tools.find((t) => t.emitted && finishedAt - t.calledAt >= MCP_LIMIT_MS) : undefined;
+      if (timedOut) return void outlive(timedOut);
+      return void reset(new Error(response.stopReason === "cancelled" ? "Antigravity cancelled the request" : "Antigravity finished while a Pi tool was pending"));
     }
     if (response.stopReason === "max_tokens" && toolDelivered) return void reset(new Error("Antigravity stopped after tool delivery: max_tokens"));
     try {
