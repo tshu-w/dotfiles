@@ -17,7 +17,7 @@
     "extensions/pi-custom/title-status.ts",
     "plugins/web/pi/index.ts",
     "plugins/secret-guard/pi/index.ts",
-    "plugins/telegram/pi/index.ts"
+    "extensions/telegram/pi/index.ts"
   ],
   "packages": [
     {

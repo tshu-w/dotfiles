@@ -6,7 +6,7 @@
   <key>ProgramArguments</key>
   <array>
     <string>/opt/homebrew/bin/node</string>
-    <string>/Users/wangtianshu/.config/pi/plugins/telegram/pi/daemon.ts</string>
+    <string>/Users/wangtianshu/.config/pi/extensions/telegram/pi/daemon.ts</string>
   </array>
   <key>WorkingDirectory</key><string>/Users/wangtianshu</string>
   <key>EnvironmentVariables</key>

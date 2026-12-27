@@ -55,7 +55,7 @@ Files: `~/.local/state/pi/telegram/` (`state.json`, `daemon.log`, `control.sock`
 Requires Node.js 26.15.1+ (it runs the TypeScript itself) and pi-agents' `pd` on PATH. A chat's Session is the main
 Agent `telegram:<chat>`: `pd attach <id>` (`/status` gives the ID) or `pd agents` opens it in a terminal.
 
-1. Load the extension in Pi: `plugins/telegram/pi/index.ts` in `settings.json` `extensions`.
+1. Load the extension in Pi: `extensions/telegram/pi/index.ts` in `settings.json` `extensions`.
 2. `mkdir -p ~/.local/state/pi/telegram`, link `dev.pi-telegram.bot.plist` into `~/Library/LaunchAgents/`, and
    `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.pi-telegram.bot.plist`.
 3. In Pi: `/telegram start`, `/telegram login`, `/telegram allow <your user id>`.
