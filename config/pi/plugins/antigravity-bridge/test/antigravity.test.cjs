@@ -2331,9 +2331,10 @@ test("agy's reason for rejecting a prompt (-32602) reaches the error, without it
   for (const [detail, expected] of [
     ["Invalid prompt: prompt[1]: image: media exceeds 20MB limit", "Antigravity rejected the message: image: media exceeds 20MB limit"],
     ["Invalid prompt: prompt[3]: total inline media exceeds 30MB limit", "Antigravity rejected the message: total inline media exceeds 30MB limit"],
-    [undefined, "ACP session/prompt failed (-32602)"],
+    [undefined, "Antigravity rejected the message."],
     // A reason Pi's classifiers would take for a retryable error is left out.
-    ["Invalid prompt: prompt[1]: image: upstream returned 503", "ACP session/prompt failed (-32602)"],
+    ["Invalid prompt: prompt[1]: image: upstream returned 503", "Antigravity rejected the message."],
+    ["Invalid prompt: prompt[1]: prompt is too long", "Antigravity rejected the message."],
   ]) {
     const h = harness(t);
     const { stream, connection } = await started(h, [user("look")]);

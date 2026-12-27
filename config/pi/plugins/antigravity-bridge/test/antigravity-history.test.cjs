@@ -269,6 +269,9 @@ test("an image agy would refuse becomes a placeholder where it was, counted as o
   const wrapped = prepareHistory([user([{ ...png, data: png.data.replace(/.{16}/g, (line) => line + "\n") }])]);
   assert.equal(wrapped.losses.userImagesOmitted, 0);
   assert.deepEqual(wrapped.steps[0].images[0].data, Buffer.from(png.data, "base64"));
+  // Each omitted image counts, also two in one message.
+  const tiff = image("image/tiff", Buffer.from("49492a00", "hex"));
+  assert.equal(prepareHistory([user([tiff, text(" "), tiff])]).losses.userImagesOmitted, 2);
   // A message whose images all go is plain text.
   assert.deepEqual(prepareHistory([user([image("image/tiff", Buffer.from("49492a00", "hex"))])]).steps, [{ role: "user", text: PLACEHOLDER }]);
 });

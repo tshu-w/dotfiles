@@ -105,9 +105,10 @@ const isRecoverable = (msg: string, cw = 0) => { const p = probe(msg); return is
 // a reason Pi would take for a retryable error or an overflow is left out.
 function rejection(error: unknown): Error {
   const e = error instanceof Error ? error : new Error(String(error)), { code, detail } = e as { code?: unknown; detail?: unknown };
+  if (Number(code) !== -32602) return e;
   const reason = typeof detail === "string" ? detail.replace(/^Invalid prompt: (?:prompt\[\d+\]: )?/, "") : "";
   const message = `Antigravity rejected the message: ${reason}`;
-  return Number(code) === -32602 && reason && !isRecoverable(message) ? new Error(message) : e;
+  return new Error(reason && !isRecoverable(message) ? message : "Antigravity rejected the message.");
 }
 
 export interface BridgeState { sessionId: string; appDataDir?: string; imported?: true; configuration: string; historyLength: number; historyKey: string; }
