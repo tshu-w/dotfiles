@@ -52,8 +52,9 @@ function imageFormat(b: Buffer): { mimeType: string; width: number; height: numb
     return of("image/gif", b.readUInt16LE(6), b.readUInt16LE(8), images > 0 && at === b.length - 1);
   }
   if (b.length >= 26 && ascii(0, "BM")) {
-    // Pixel data after the headers, the file as long as it says.
-    const dib = b.readUInt32LE(14), offset = b.readUInt32LE(10), complete = b.readUInt32LE(2) === b.length && offset >= 14 + dib && offset < b.length;
+    // A DIB header of a known size, pixel data after the headers, the file as long as it says.
+    const dib = b.readUInt32LE(14), offset = b.readUInt32LE(10);
+    const complete = [12, 16, 40, 52, 56, 64, 108, 124].includes(dib) && b.readUInt32LE(2) === b.length && offset >= 14 + dib && offset < b.length;
     return dib === 12 ? of("image/bmp", b.readUInt16LE(18), b.readUInt16LE(20), complete) : of("image/bmp", Math.abs(b.readInt32LE(18)), Math.abs(b.readInt32LE(22)), complete);
   }
   if (b.length >= 20 && ascii(0, "RIFF") && ascii(8, "WEBP") && b.readUInt32LE(4) + 8 === b.length) {
@@ -124,8 +125,10 @@ function imageFormat(b: Buffer): { mimeType: string; width: number; height: numb
       if (end < body || end > b.length) return;
       if (type === "ftyp" && at === 0) { brands = []; for (let i = body; i + 4 <= end; i += 4) if (i !== body + 4) brands.push(b.toString("latin1", i, i + 4)); }
       if (type === "meta") {
-        for (let i = b.indexOf("ispe", body); i >= 4 && i + 16 <= end; i = b.indexOf("ispe", i + 4)) {
-          if (b.readUInt32BE(i - 4) === 20) { width = Math.max(width, b.readUInt32BE(i + 8)); height = Math.max(height, b.readUInt32BE(i + 12)); }
+        // Searched within this box only, so that many boxes do not each search the rest of the file.
+        const meta = b.subarray(body, end);
+        for (let i = meta.indexOf("ispe"); i >= 4 && i + 16 <= meta.length; i = meta.indexOf("ispe", i + 4)) {
+          if (meta.readUInt32BE(i - 4) === 20) { width = Math.max(width, meta.readUInt32BE(i + 8)); height = Math.max(height, meta.readUInt32BE(i + 12)); }
         }
       }
       if (type === "mdat" && end > body) data = true;

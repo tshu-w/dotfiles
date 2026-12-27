@@ -213,6 +213,18 @@ test("keeps an animated WebP and a JPEG with data after its end marker (a motion
   assert.deepEqual(prepared.steps[0].images.map(i => i.mimeType), ["image/webp", "image/jpeg"]);
 });
 
+test("a HEIC of many meta boxes is checked without searching past each box", () => {
+  // Its `ftyp`, then 12-byte `meta` boxes without an image size, and a `mdat` whose data holds "ispe" bytes.
+  const n = 300_000, boxes = Buffer.alloc(12 * n);
+  for (let i = 0; i < n; i++) { boxes.writeUInt32BE(12, i * 12); boxes.write("meta", i * 12 + 4, "latin1"); }
+  const ftyp = Buffer.from(realImages.heic, "base64"), size = ftyp.readUInt32BE(0);
+  const mdat = Buffer.concat([Buffer.from("0000001c6d646174", "hex"), Buffer.from("00000014697370650000000000000002", "hex"), Buffer.alloc(4)]);
+  const data = Buffer.concat([ftyp.subarray(0, size), boxes, mdat]);
+  const started = performance.now(), prepared = prepareHistory([user([image("image/heic", data)])]);
+  assert.ok(performance.now() - started < 2000, `${Math.round(performance.now() - started)} ms`);
+  assert.equal(prepared?.losses.userImagesOmitted, 1);
+});
+
 test("an image agy would refuse becomes a placeholder where it was, counted as omitted", () => {
   const big = (size) => pngOf(10, 10, size);
   const refused = [
@@ -226,6 +238,8 @@ test("an image agy would refuse becomes a placeholder where it was, counted as o
     pngOf(1, 1, 57),
     image("image/gif", Buffer.concat([Buffer.from("GIF89a"), Buffer.from([2, 0, 2, 0, 0, 0, 0, 0x21, 0xfe, 1, 0x2c, 0, 0x3b])])),
     (() => { const b = Buffer.from(realImages.bmp, "base64"); b.writeUInt32LE(0, 10); return image("image/bmp", b); })(),
+    // A BMP whose DIB header has no known size.
+    (() => { const b = Buffer.from(realImages.bmp, "base64"); b.writeUInt32LE(0, 14); return image("image/bmp", b); })(),
     (() => { const b = Buffer.from(realImages.webp, "base64"); b.writeUInt32LE(b.readUInt32LE(16) + 4, 16); return image("image/webp", b); })(),
     image("image/gif", Buffer.concat([Buffer.from("GIF89a"), Buffer.from([2, 0, 2, 0, 0, 0, 0, 0x3b])])),
     (() => { const b = Buffer.alloc(30); b.write("RIFF", 0); b.writeUInt32LE(22, 4); b.write("WEBP", 8); b.write("VP8X", 12); b.writeUInt32LE(10, 16); return image("image/webp", b); })(),
