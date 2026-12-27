@@ -141,6 +141,124 @@ test("writes only the proven Text then PNG layout with explicit target resource 
   assert.equal(readdirSync(fixture.imageDirectory).length, 2);
 });
 
+// Real 2×2 images in each format agy takes, made with sips and cwebp.
+const realImages = {
+  png: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAC0lEQVR4nGNgQAYAAA4AAamRc7EAAAAASUVORK5CYII=",
+  jpeg: "/9j/4AAQSkZJRgABAQAASABIAAD/4QBMRXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAAqADAAQAAAABAAAAAgAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZjwCyBOmACZjs+EJ+/8AAEQgAAgACAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/bAEMAAgICAgICAwICAwUDAwMFBgUFBQUGCAYGBgYGCAoICAgICAgKCgoKCgoKCgwMDAwMDA4ODg4ODw8PDw8PDw8PD//bAEMBAgICBAQEBwQEBxALCQsQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEP/dAAQAAf/aAAwDAQACEQMRAD8A/n/ooooA/9k=",
+  webp: "UklGRhoAAABXRUJQVlA4TA4AAAAvAUAAAAcQEf0PRET/Aw==",
+  gif: "R0lGODdhAgACAIAAAAAAAP///yH5BAQAAAAALAAAAAACAAIAAAIChFEAOw==",
+  heic: "AAAAJGZ0eXBoZWljAAAAAG1pZjFNaVBybWlhZk1pSEJoZWljAAABh21ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAHBpY3QAAAAAAAAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAAADnBpdG0AAAAAAAEAAAAjaWluZgAAAAAAAQAAABVpbmZlAgAAAAABAABodmMxAAAAAOdpcHJwAAAAxmlwY28AAAATY29scm5jbHgAAgACAAaAAAAADGNsbGkAywBAAAAAFGlzcGUAAAAAAAAAAgAAAAIAAAAJaXJvdAAAAAAQcGl4aQAAAAADCAgIAAAAcmh2Y0MBA3AAAACwAAAAAAAe8AD8/fj4AAALA6AAAQAXQAEMAf//A3AAAAMAsAAAAwAAAwAecCShAAEAJEIBAQNwAAADALAAAAMAAAMAHqAUIEHAoQQYh7kWVTcCAgYAgKIAAQAJRAHAYXLIQFMkAAAAGWlwbWEAAAAAAAAAAQABBoECAwWGhAAAAB5pbG9jAAAAAEQAAAEAAQAAAAEAAAG7AAAAtwAAAAFtZGF0AAAAAAAAAMcAAACzKAGvoRSQRpbf//EoVxwUWpvcAAGUu8ac4AFj8ADeAJ5qAAcuuJAgAjUsAAWmwruIAAGwHt/bqGAAK1CMUvEAGgkhC2WyMCABm223fj72PQA622tyTJJ/8ewC9gTZjEADpzELIAATC4AHAAUWugAFKLTdQAIPWAAKqHRlmAAmgsBlDlwAEe9aGoIAMX/5S2WxncAKckkotJlAUAOBkiaPD7ofKVlYH9vaJf+gOnvEP0gIku4=",
+  bmp: "Qk1GAAAAAAAAADYAAAAoAAAAAgAAAP7///8BABgAAAAAAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+};
+const image = (mimeType, bytes) => ({ type: "image", mimeType, data: Buffer.from(bytes).toString("base64") });
+const real = (format) => ({ type: "image", mimeType: `image/${format}`, data: realImages[format] });
+const [jpeg, webp, gif, heic, bmp] = ["jpeg", "webp", "gif", "heic", "bmp"].map(real);
+// A PNG of the given size in its header and of the given byte length: IHDR, an IDAT of filler (or none), IEND. Only
+// its structure and limits are checked, so the filler need not decode.
+const pngOf = (width, height, size = 58, idat = true) => {
+  const ihdr = Buffer.alloc(25); ihdr.writeUInt32BE(13, 0); ihdr.write("IHDR", 4, "latin1"); ihdr.writeUInt32BE(width, 8); ihdr.writeUInt32BE(height, 12);
+  const data = Buffer.alloc(idat ? size - 57 + 12 : 0); if (idat) { data.writeUInt32BE(size - 57, 0); data.write("IDAT", 4, "latin1"); }
+  return image("image/png", Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), ihdr, data, Buffer.from("0000000049454e44ae426082", "hex")]));
+};
+const PLACEHOLDER = "[Pi omitted an image]";
+const mediaOf = (payload) => fields(at(payload, 19)).filter(([n]) => n === 9).map(([, v]) => ({ mime: at(v, 1).toString(), bytes: at(v, 2), path: at(v, 5).toString() }));
+
+test("imports Pi Roam's mention of an image: its text blocks joined in order, the image as native media", (t) => {
+  // The message of issue #9, as Pi Roam 1.10 sends an @-mentioned image.
+  const mention = user([
+    text('<sender kind="person" person="p1" name="Ann"/>'), text("@image.png "),
+    text('<mention n="1" type="pi__files__file" path="image.png">'), png, text("</mention>"),
+  ]);
+  const prepared = prepareHistory([mention, assistant([text("seen")]), user("next")]);
+  assert.ok(prepared);
+  assert.deepEqual(prepared.losses, { toolResultsTruncated: 0, toolImagesOmitted: 0, userImagesOmitted: 0 });
+  const fixture = target(t);
+  assert.equal(writeHistory(fixture.path, fixture.sessionId, prepared.steps, fixture.imageDirectory, fixture.identity), true);
+  const [first] = rows(fixture.path);
+  assert.equal(at(first.step_payload, 19, 2).toString(), '<sender kind="person" person="p1" name="Ann"/>@image.png <mention n="1" type="pi__files__file" path="image.png"></mention>');
+  const media = mediaOf(first.step_payload);
+  assert.equal(media.length, 1);
+  assert.equal(media[0].mime, "image/png");
+  assert.deepEqual(readFileSync(media[0].path), Buffer.from(png.data, "base64"));
+});
+
+test("imports several images of one message in order, each with its format, and an image-only message", (t) => {
+  const formats = [jpeg, webp, gif, heic, bmp, png];
+  const prepared = prepareHistory([user([text("look: "), ...formats.flatMap((im, i) => [im, text(` ${i}`)])]), assistant([text("seen")]), user([png])]);
+  assert.ok(prepared);
+  assert.equal(prepared.losses.userImagesOmitted, 0);
+  const fixture = target(t);
+  assert.equal(writeHistory(fixture.path, fixture.sessionId, prepared.steps, fixture.imageDirectory, fixture.identity), true);
+  const [first, , last] = rows(fixture.path);
+  assert.equal(at(first.step_payload, 19, 2).toString(), "look:  0 1 2 3 4 5");
+  const media = mediaOf(first.step_payload);
+  assert.deepEqual(media.map(m => m.mime), ["image/jpeg", "image/webp", "image/gif", "image/heic", "image/bmp", "image/png"]);
+  assert.deepEqual(media.map(m => m.path.split(".").at(-1)), ["jpeg", "webp", "gif", "heic", "bmp", "png"]);
+  media.forEach((m, i) => { assert.deepEqual(m.bytes, Buffer.from(formats[i].data, "base64")); assert.deepEqual(readFileSync(m.path), m.bytes); });
+  assert.equal(at(last.step_payload, 19, 2).toString(), "");
+  assert.equal(mediaOf(last.step_payload).length, 1);
+});
+
+test("keeps an animated WebP and a JPEG with data after its end marker (a motion photo)", () => {
+  const chunk = (type, body) => { const h = Buffer.alloc(8); h.write(type, 0, "latin1"); h.writeUInt32LE(body.length, 4); return Buffer.concat([h, body, Buffer.alloc(body.length & 1)]); };
+  const still = Buffer.from(realImages.webp, "base64"), frame = still.subarray(12);
+  const vp8x = Buffer.alloc(10); vp8x[0] = 0x02; vp8x.writeUIntLE(1, 4, 3); vp8x.writeUIntLE(1, 7, 3);
+  // A 2×2 frame (sizes minus one at bytes 6 and 9), as the still image is.
+  const anmf = Buffer.alloc(16); anmf.writeUIntLE(1, 6, 3); anmf.writeUIntLE(1, 9, 3);
+  const body = Buffer.concat([chunk("VP8X", vp8x), chunk("ANIM", Buffer.alloc(6)), chunk("ANMF", Buffer.concat([anmf, frame]))]);
+  const riff = Buffer.alloc(12); riff.write("RIFF", 0, "latin1"); riff.writeUInt32LE(body.length + 4, 4); riff.write("WEBP", 8, "latin1");
+  const motion = Buffer.concat([Buffer.from(realImages.jpeg, "base64"), Buffer.from("0000001866747970697336", "hex"), Buffer.alloc(64)]);
+  const prepared = prepareHistory([user([image("image/webp", Buffer.concat([riff, body])), image("image/jpeg", motion)])]);
+  assert.equal(prepared.losses.userImagesOmitted, 0);
+  assert.deepEqual(prepared.steps[0].images.map(i => i.mimeType), ["image/webp", "image/jpeg"]);
+});
+
+test("an image agy would refuse becomes a placeholder where it was, counted as omitted", () => {
+  const big = (size) => pngOf(10, 10, size);
+  const refused = [
+    image("image/tiff", Buffer.from("49492a000800000000000000", "hex")),
+    { ...png, data: "not base64!" },
+    image("image/png", Buffer.from("not an image at all")),
+    pngOf(40000, 1),
+    pngOf(1, 32769),
+    pngOf(0, 1),
+    pngOf(1, 1, 45, false),
+    pngOf(1, 1, 57),
+    image("image/gif", Buffer.concat([Buffer.from("GIF89a"), Buffer.from([2, 0, 2, 0, 0, 0, 0, 0x21, 0xfe, 1, 0x2c, 0, 0x3b])])),
+    (() => { const b = Buffer.from(realImages.bmp, "base64"); b.writeUInt32LE(0, 10); return image("image/bmp", b); })(),
+    (() => { const b = Buffer.from(realImages.webp, "base64"); b.writeUInt32LE(b.readUInt32LE(16) + 4, 16); return image("image/webp", b); })(),
+    image("image/gif", Buffer.concat([Buffer.from("GIF89a"), Buffer.from([2, 0, 2, 0, 0, 0, 0, 0x3b])])),
+    (() => { const b = Buffer.alloc(30); b.write("RIFF", 0); b.writeUInt32LE(22, 4); b.write("WEBP", 8); b.write("VP8X", 12); b.writeUInt32LE(10, 16); return image("image/webp", b); })(),
+    big(20_000_001),
+    image("image/png", Buffer.from(realImages.png, "base64").subarray(0, -12)),
+    image("image/jpeg", Buffer.from(realImages.jpeg, "base64").subarray(0, -2)),
+    image("image/webp", Buffer.from(realImages.webp, "base64").subarray(0, -1)),
+    // A JPEG cut inside its scan header, an FF D9 after the cut.
+    image("image/jpeg", Buffer.concat([Buffer.from(realImages.jpeg, "base64").subarray(0, 755), Buffer.from([0xff, 0xd9])])),
+    image("image/bmp", Buffer.from(realImages.bmp, "base64").subarray(0, -1)),
+    image("image/heic", Buffer.from(realImages.heic, "base64").subarray(0, -1)),
+    image("image/heic", Buffer.from(Buffer.from(realImages.heic, "base64").toString("latin1").replaceAll("heic", "avif"), "latin1")),
+  ];
+  for (const im of refused) {
+    const prepared = prepareHistory([user([text("a "), im, text(" b")])]);
+    assert.ok(prepared);
+    assert.deepEqual(prepared.steps, [{ role: "user", text: `a ${PLACEHOLDER} b` }]);
+    assert.equal(prepared.losses.userImagesOmitted, 1);
+  }
+  // Up to 30 MB of images in one message: the ones after go.
+  const kept = prepareHistory([user([big(15_000_000), big(15_000_000), big(1000), text("end")])]);
+  assert.equal(kept.losses.userImagesOmitted, 1);
+  assert.equal(kept.steps[0].role, "image");
+  assert.equal(kept.steps[0].text, `${PLACEHOLDER}end`);
+  assert.equal(kept.steps[0].images.length, 2);
+  // Base64 wrapped across lines, as the live prompt accepts it, is the same image.
+  const wrapped = prepareHistory([user([{ ...png, data: png.data.replace(/.{16}/g, (line) => line + "\n") }])]);
+  assert.equal(wrapped.losses.userImagesOmitted, 0);
+  assert.deepEqual(wrapped.steps[0].images[0].data, Buffer.from(png.data, "base64"));
+  // A message whose images all go is plain text.
+  assert.deepEqual(prepareHistory([user([image("image/tiff", Buffer.from("49492a00", "hex"))])]).steps, [{ role: "user", text: PLACEHOLDER }]);
+});
+
 test("writes multiple text blocks using the native MCP newline separator", (t) => {
   const input = pair();
   input[1].content = [text("BLOCK_A_甲\nEND_A"), text("BLOCK_B_乙\nEND_B"), text("BLOCK_C_丙\nEND_C")];
@@ -220,9 +338,6 @@ test("rejects the entire history for unsupported visible layouts, states, argume
   let deepArguments = { text: "leaf" };
   for (let i = 0; i < 6000; i++) deepArguments = { nested: deepArguments };
   const invalid = [
-    [user([{ type: "image", mimeType: "image/png", data: "AA==" }])],
-    [user([text("before"), png, text("after")])],
-    [user([text("caption"), { ...png, data: "not base64" }])],
     [assistant([pair()[0].content[0], text("after")], "toolUse"), pair()[1]],
     [pair()[0]],
     [pair()[0], { ...pair()[1], isError: undefined }],
@@ -290,7 +405,7 @@ test("splits historical users losslessly while preserving full assistant text", 
     const prepared = prepareHistory(input);
     assert.equal(prepared.steps.map(step => step.text).join(""), body);
     assert.ok(prepared.steps.every(step => step.role === "user" && Buffer.byteLength(step.text) <= 185000 && step.text.isWellFormed()));
-    assert.deepEqual(prepared.losses, { toolResultsTruncated: 0, toolImagesOmitted: 0 });
+    assert.deepEqual(prepared.losses, { toolResultsTruncated: 0, toolImagesOmitted: 0, userImagesOmitted: 0 });
     const fixture = target(t);
     assert.equal(writeHistory(fixture.path, fixture.sessionId, prepared.steps, undefined, fixture.identity), true);
     assert.equal(rows(fixture.path).map(row => at(row.step_payload, 19, 2).toString()).join(""), body);
@@ -317,7 +432,7 @@ test("preserves more than 500 KB across complete turns and parallel tool batches
   const original = structuredClone(input), prepared = prepareHistory(input);
   assert.ok(prepared.steps.reduce((sum, step) => sum + Buffer.byteLength(step.text ?? ""), 0) > 500000);
   assert.deepEqual(prepared.steps.map(step => step.role), Array.from({ length: 3 }, () => ["user", "assistant", "call", "result", "result", "assistant"]).flat());
-  assert.deepEqual(prepared.losses, { toolResultsTruncated: 0, toolImagesOmitted: 0 });
+  assert.deepEqual(prepared.losses, { toolResultsTruncated: 0, toolImagesOmitted: 0, userImagesOmitted: 0 });
   const fixture = target(t);
   assert.equal(writeHistory(fixture.path, fixture.sessionId, prepared.steps, undefined, fixture.identity), true);
   const written = rows(fixture.path);
@@ -397,7 +512,7 @@ test("reports exact loss fields without counting literal markers or invisible as
   const before = structuredClone(input);
   const prepared = prepareHistory(input);
   assert.deepEqual(Object.keys(prepared).sort(), ["losses", "steps"]);
-  assert.deepEqual(prepared.losses, { toolResultsTruncated: 0, toolImagesOmitted: 0 });
+  assert.deepEqual(prepared.losses, { toolResultsTruncated: 0, toolImagesOmitted: 0, userImagesOmitted: 0 });
   assert.equal(prepared.steps[0].text, literal);
   assert.equal(prepared.steps.at(-1).text, literal);
   assert.deepEqual(input, before);
@@ -412,7 +527,7 @@ test("counts only truncated result messages separately from source image blocks"
   const input = [user("x".repeat(185001)), user([text("y".repeat(185000)), png]), ...first, ...second];
   const before = structuredClone(input);
   const prepared = prepareHistory(input);
-  assert.deepEqual(prepared.losses, { toolResultsTruncated: 2, toolImagesOmitted: 2 });
+  assert.deepEqual(prepared.losses, { toolResultsTruncated: 2, toolImagesOmitted: 2, userImagesOmitted: 0 });
   assert.deepEqual(prepared.steps.map(step => step.role), ["user", "user", "image", "call", "result", "call", "result"]);
   assert.ok(Buffer.byteLength(prepared.steps[4].text) <= 49152);
   assert.ok(Buffer.byteLength(prepared.steps[6].text) <= 49115);

@@ -8,7 +8,133 @@ export const MAX_PROMPT_TEXT_BYTES = 185_000;
 export const HISTORY_IMPORT_POLICY = { revision: 6 } as const;
 export const PROMPT_TOO_LONG = "Antigravity prompt is too long. Shorten the input or use another model.";
 const ERROR_PREFIX_BYTES = Buffer.byteLength("Encountered error in tool execution: ");
-const PNG_MAGIC = Buffer.from("89504e470d0a1a0a", "hex");
+const IMAGE_OMITTED = "[Pi omitted an image]";
+// What agy takes in one message (agy 1.6.4): each image at most 20 MB and 32768 px a side, together at most 30 MB.
+const MAX_IMAGE_BYTES = 20_000_000, MAX_MESSAGE_IMAGE_BYTES = 30_000_000, MAX_IMAGE_SIDE = 32768;
+
+/**
+ * The MIME type and size of an image in a format agy takes, for bytes whose structure (chunks, blocks, markers or boxes)
+ * holds together to the end of the file and carries image data; undefined for any other bytes. Pixels are not decoded.
+ */
+function imageFormat(b: Buffer): { mimeType: string; width: number; height: number } | undefined {
+  const ascii = (at: number, s: string) => at >= 0 && b.length >= at + s.length && b.toString("latin1", at, at + s.length) === s;
+  const of = (mimeType: string, width: number, height: number, complete: boolean) => complete && width > 0 && height > 0 ? { mimeType, width, height } : undefined;
+  if (b.length >= 33 && b[0] === 0x89 && ascii(1, "PNG\r\n\x1a\n") && ascii(12, "IHDR")) {
+    // Chunks to IEND, the last; image data in a nonempty IDAT.
+    let data = false, end = false;
+    for (let at = 8; at < b.length && !end;) {
+      if (at + 12 > b.length) return;
+      const length = b.readUInt32BE(at), type = b.toString("latin1", at + 4, at + 8), next = at + 12 + length;
+      if (next > b.length) return;
+      if (type === "IDAT" && length > 0) data = true;
+      end = type === "IEND"; at = next;
+      if (end && at !== b.length) return;
+    }
+    return of("image/png", b.readUInt32BE(16), b.readUInt32BE(20), data && end);
+  }
+  if (b.length >= 13 && (ascii(0, "GIF87a") || ascii(0, "GIF89a"))) {
+    // Blocks to the trailer: extensions and images, each image a descriptor, its color table and nonempty data.
+    const table = (flags: number) => flags & 0x80 ? 3 << ((flags & 7) + 1) : 0;
+    const subBlocks = (at: number) => { while (at < b.length && b[at] !== 0) at += 1 + b[at]!; return at < b.length ? at + 1 : -1; };
+    let at = 13 + table(b[10]!), images = 0;
+    for (;;) {
+      if (at >= b.length) return;
+      if (b[at] === 0x3b) break;
+      if (b[at] === 0x21) { at = at + 2 <= b.length ? subBlocks(at + 2) : -1; }
+      else if (b[at] === 0x2c) {
+        if (at + 11 > b.length) return;
+        const start = at + 10 + table(b[at + 9]!) + 1;
+        if (start >= b.length || b[start] === 0) return;
+        at = subBlocks(start); images++;
+      } else return;
+      if (at < 0) return;
+    }
+    return of("image/gif", b.readUInt16LE(6), b.readUInt16LE(8), images > 0 && at === b.length - 1);
+  }
+  if (b.length >= 26 && ascii(0, "BM")) {
+    // Pixel data after the headers, the file as long as it says.
+    const dib = b.readUInt32LE(14), offset = b.readUInt32LE(10), complete = b.readUInt32LE(2) === b.length && offset >= 14 + dib && offset < b.length;
+    return dib === 12 ? of("image/bmp", b.readUInt16LE(18), b.readUInt16LE(20), complete) : of("image/bmp", Math.abs(b.readInt32LE(18)), Math.abs(b.readInt32LE(22)), complete);
+  }
+  if (b.length >= 20 && ascii(0, "RIFF") && ascii(8, "WEBP") && b.readUInt32LE(4) + 8 === b.length) {
+    // Chunks to the end; image data in a nonempty VP8 or VP8L chunk, or an animation frame (ANMF) holding one; the size
+    // from VP8X, else from that chunk.
+    let size: [number, number] | undefined, data = false;
+    for (let at = 12; at < b.length;) {
+      if (at + 8 > b.length) return;
+      const type = b.toString("latin1", at, at + 4), length = b.readUInt32LE(at + 4), body = at + 8, next = body + length + (length & 1);
+      if (body + length > b.length) return;
+      if (type === "VP8X" && length >= 10) size = [1 + b.readUIntLE(body + 4, 3), 1 + b.readUIntLE(body + 7, 3)];
+      else if (type === "VP8L" && length >= 5 && b[body] === 0x2f) { data = true; const bits = b.readUInt32LE(body + 1); size ??= [(bits & 0x3fff) + 1, ((bits >>> 14) & 0x3fff) + 1]; }
+      else if (type === "VP8 " && length >= 10 && b[body + 3] === 0x9d && b[body + 4] === 0x01 && b[body + 5] === 0x2a) { data = true; size ??= [b.readUInt16LE(body + 6) & 0x3fff, b.readUInt16LE(body + 8) & 0x3fff]; }
+      else if (type === "ANMF" && length > 24) {
+        // Its frame's subchunks fill it exactly; each image chunk with the bitstream header of a still one.
+        let f = body + 16;
+        while (f + 8 <= body + length) {
+          const kind = b.toString("latin1", f, f + 4), n = b.readUInt32LE(f + 4), at = f + 8;
+          if (at + n > body + length) return;
+          if (kind === "VP8L" ? n < 5 || b[at] !== 0x2f : kind === "VP8 " && (n < 10 || b[at + 3] !== 0x9d || b[at + 4] !== 0x01 || b[at + 5] !== 0x2a)) return;
+          if (kind === "VP8 " || kind === "VP8L") data = true;
+          f = at + n + (n & 1);
+        }
+        if (f !== body + length + (length & 1) && f !== body + length) return;
+      }
+      at = Math.min(next, b.length);
+    }
+    return size && of("image/webp", size[0], size[1], data);
+  }
+  if (b.length >= 4 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) {
+    // Marker segments, each within the file, a frame header, scans (SOS and their entropy-coded data, progressive ones
+    // between further segments), and the first end marker (EOI) after a scan; data may follow it (a motion photo's video).
+    let size: [number, number] | undefined, scanned = false;
+    for (let i = 2; i + 2 <= b.length;) {
+      if (b[i] !== 0xff) return;
+      const marker = b[i + 1]!;
+      if (marker === 0xff) { i++; continue; }
+      if (marker === 0xd9) return size && of("image/jpeg", size[0], size[1], scanned);
+      if (marker === 0xda) {
+        // Entropy-coded data to the next marker: a stuffed FF 00 and restart markers (FF D0–D7) are part of it.
+        if (i + 4 > b.length || i + 2 + b.readUInt16BE(i + 2) > b.length) return;
+        let j = i + 2 + b.readUInt16BE(i + 2);
+        while (j + 1 < b.length && !(b[j] === 0xff && b[j + 1] !== 0x00 && !(b[j + 1]! >= 0xd0 && b[j + 1]! <= 0xd7))) j++;
+        if (j + 1 >= b.length) return;
+        scanned = true; i = j; continue;
+      }
+      if (!size && marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        if (i + 9 > b.length) return;
+        size = [b.readUInt16BE(i + 7), b.readUInt16BE(i + 5)];
+      }
+      if (i + 4 > b.length || i + 2 + b.readUInt16BE(i + 2) > b.length) return;
+      i += 2 + b.readUInt16BE(i + 2);
+    }
+    return;
+  }
+  if (b.length >= 16 && ascii(4, "ftyp")) {
+    // Top-level boxes, each within the file (size: 32-bit, 64-bit after a 1, or to the end for a 0): an `ftyp` with an
+    // HEIC brand, major or compatible, a `meta` with the image items' sizes (`ispe`: the largest is the image's), and a
+    // nonempty `mdat`.
+    let brands: string[] | undefined, width = 0, height = 0, data = false;
+    for (let at = 0; at < b.length;) {
+      if (at + 8 > b.length) return;
+      const size = b.readUInt32BE(at), header = size === 1 ? 16 : 8;
+      if (at + header > b.length) return;
+      const long = size === 1 ? b.readBigUInt64BE(at + 8) : 0n;
+      if (long > BigInt(b.length)) return;
+      const end = size === 1 ? at + Number(long) : size === 0 ? b.length : at + size, type = b.toString("latin1", at + 4, at + 8), body = at + header;
+      if (end < body || end > b.length) return;
+      if (type === "ftyp" && at === 0) { brands = []; for (let i = body; i + 4 <= end; i += 4) if (i !== body + 4) brands.push(b.toString("latin1", i, i + 4)); }
+      if (type === "meta") {
+        for (let i = b.indexOf("ispe", body); i >= 4 && i + 16 <= end; i = b.indexOf("ispe", i + 4)) {
+          if (b.readUInt32BE(i - 4) === 20) { width = Math.max(width, b.readUInt32BE(i + 8)); height = Math.max(height, b.readUInt32BE(i + 12)); }
+        }
+      }
+      if (type === "mdat" && end > body) data = true;
+      at = end;
+    }
+    if (!brands?.some((brand) => ["heic", "heix", "heim", "heis"].includes(brand))) return;
+    return of("image/heic", width, height, data);
+  }
+}
 
 export function splitPromptText(text: string): string[] {
   if (text.length * 3 <= MAX_PROMPT_TEXT_BYTES || Buffer.byteLength(text, "utf8") <= MAX_PROMPT_TEXT_BYTES) return [text];
@@ -31,8 +157,8 @@ export function splitPromptText(text: string): string[] {
 }
 
 type Call = { id: string; name: string; arguments: JsonObject };
-export type PreparedHistory = readonly ({ role: "user"; text: string } | { role: "assistant"; text: string } | { role: "image"; text: string; data: string } | { role: "call"; calls: Call[]; text?: string } | { role: "result"; call: Call; text: string; isError: boolean })[];
-export type ImportLosses = { toolResultsTruncated: number; toolImagesOmitted: number };
+export type PreparedHistory = readonly ({ role: "user"; text: string } | { role: "assistant"; text: string } | { role: "image"; text: string; images: { mimeType: string; data: Buffer }[] } | { role: "call"; calls: Call[]; text?: string } | { role: "result"; call: Call; text: string; isError: boolean })[];
+export type ImportLosses = { toolResultsTruncated: number; toolImagesOmitted: number; userImagesOmitted: number };
 export const formatOmission = (count: number, unit: "byte"): string => `[Pi omitted ${count} ${unit}${count === 1 ? "" : "s"}]`;
 
 const losslessJson = (v: JsonValue): boolean => typeof v === "string" ? v.isWellFormed()
@@ -51,16 +177,26 @@ export function boundedToolResultText(text: string, isError: boolean): string {
 }
 
 export function prepareHistory(messages: readonly Message[]): { steps: PreparedHistory; losses: ImportLosses } | undefined {
-  const steps: PreparedHistory[number][] = [], losses: ImportLosses = { toolResultsTruncated: 0, toolImagesOmitted: 0 }, pairedIds = new Set<string>();
+  const steps: PreparedHistory[number][] = [], losses: ImportLosses = { toolResultsTruncated: 0, toolImagesOmitted: 0, userImagesOmitted: 0 }, pairedIds = new Set<string>();
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i]!;
     if (m.role === "user") {
       if (typeof m.content === "string") steps.push({ role: "user", text: m.content });
-      else if (m.content.length && m.content.every((b) => b.type === "text")) steps.push({ role: "user", text: m.content.map((b) => b.text).join("") });
-      else if (m.content.length === 2 && m.content[0]!.type === "text" && m.content[1]!.type === "image" && m.content[1]!.mimeType === "image/png") {
-        const data = m.content[1]!.data, bytes = Buffer.from(data, "base64");
-        if (bytes.toString("base64") !== data || !bytes.subarray(0, 8).equals(PNG_MAGIC)) return;
-        steps.push({ role: "image", text: m.content[0]!.text, data });
+      else if (m.content.length && m.content.every((b) => b.type === "text" || b.type === "image")) {
+        // Text blocks are joined in order; an image agy would refuse is a placeholder where it was.
+        const images: { mimeType: string; data: Buffer }[] = [];
+        let text = "", total = 0;
+        for (const b of m.content) {
+          if (b.type === "text") { text += b.text; continue; }
+          // Sizes first, from the base64 length: an image over them is not decoded.
+          const base64 = b.data.replace(/\s+/g, ""), bytes = Math.floor(base64.length / 4) * 3 - (base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0);
+          const fits = bytes <= MAX_IMAGE_BYTES && total + bytes <= MAX_MESSAGE_IMAGE_BYTES, data = fits ? Buffer.from(base64, "base64") : undefined;
+          const format = data && data.toString("base64") === base64 ? imageFormat(data) : undefined;
+          if (data && format && format.width <= MAX_IMAGE_SIDE && format.height <= MAX_IMAGE_SIDE) {
+            images.push({ mimeType: format.mimeType, data }); total += data.length;
+          } else { text += IMAGE_OMITTED; losses.userImagesOmitted++; }
+        }
+        steps.push(images.length ? { role: "image", text, images } : { role: "user", text });
       } else return;
     } else if (m.role === "assistant") {
       if (m.deferred !== undefined || m.errorMessage !== undefined) return;
@@ -88,7 +224,7 @@ export function prepareHistory(messages: readonly Message[]): { steps: PreparedH
           const call = pending.get(res.toolCallId);
           if (!call || res.toolName !== call.name || typeof res.isError !== "boolean" || !res.content.length || !res.content.every((b) => b.type === "text" || b.type === "image")) return;
           let images = 0;
-          const text = res.content.map((b) => b.type === "text" ? b.text : (images++, "[Pi omitted an image]")).join("\n");
+          const text = res.content.map((b) => b.type === "text" ? b.text : (images++, IMAGE_OMITTED)).join("\n");
           losses.toolImagesOmitted += images; completed.set(call, { text, isError: res.isError }); pending.delete(res.toolCallId);
         }
         for (const c of calls) steps.push({ role: "result", call: c, ...completed.get(c)! });
@@ -169,11 +305,11 @@ export function writeHistory(targetDatabasePath: string, sessionId: string, prep
       let body: Buffer;
       if (step.role === "user" || step.role === "image") {
         const fields = [field(2, step.text), msg(3, [field(1, step.text)]), field(4, "")];
-        if (step.role === "image") {
-          const path = join(imageDirectory!, `pi-history-${randomUUID()}.png`), bytes = Buffer.from(step.data, "base64"), fd = openSync(path, "wx", 0o600);
+        if (step.role === "image") for (const { mimeType, data } of step.images) {
+          const path = join(imageDirectory!, `pi-history-${randomUUID()}.${mimeType.slice("image/".length)}`), fd = openSync(path, "wx", 0o600);
           createdImages.push(path); let written = false;
-          try { writeFileSync(fd, bytes); written = true; } finally { try { closeSync(fd); } catch (e) { if (written) throw e; } }
-          fields.push(msg(9, [field(1, "image/png"), field(2, bytes), field(5, path)]));
+          try { writeFileSync(fd, data); written = true; } finally { try { closeSync(fd); } catch (e) { if (written) throw e; } }
+          fields.push(msg(9, [field(1, mimeType), field(2, data), field(5, path)]));
         }
         body = msg(19, fields);
       } else if (step.role === "assistant") body = msg(20, [field(1, step.text), field(8, step.text), field(12, 2)]);

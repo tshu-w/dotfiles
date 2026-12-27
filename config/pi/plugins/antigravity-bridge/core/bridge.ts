@@ -101,6 +101,14 @@ class ContextIntegrityError extends Error {
 const probe = (msg: string) => ({ ...outputFor({ api: PROVIDER_ID, provider: PROVIDER_ID, id: "" } as Model<any>), stopReason: "error" as const, errorMessage: msg, timestamp: 0 });
 const isOverflow = (msg: string, cw = 0) => isContextOverflow(probe(msg), cw);
 const isRecoverable = (msg: string, cw = 0) => { const p = probe(msg); return isRetryableAssistantError(p) || isContextOverflow(p, cw); };
+// agy rejects an invalid prompt (-32602) with its reason, such as "Invalid prompt: prompt[1]: image: media exceeds 20MB limit";
+// a reason Pi would take for a retryable error or an overflow is left out.
+function rejection(error: unknown): Error {
+  const e = error instanceof Error ? error : new Error(String(error)), { code, detail } = e as { code?: unknown; detail?: unknown };
+  const reason = typeof detail === "string" ? detail.replace(/^Invalid prompt: (?:prompt\[\d+\]: )?/, "") : "";
+  const message = `Antigravity rejected the message: ${reason}`;
+  return Number(code) === -32602 && reason && !isRecoverable(message) ? new Error(message) : e;
+}
 
 export interface BridgeState { sessionId: string; appDataDir?: string; imported?: true; configuration: string; historyLength: number; historyKey: string; }
 type Connection = Awaited<ReturnType<typeof createAcpConnection>>;
@@ -442,7 +450,7 @@ export function createAntigravityBridge(options: {
         steer.release(); holdingTools = false; try { emitTool(); } catch (e) { await failContext(e); return; }
       }
       response = await sent; finishedAt = Date.now(); await queue;
-    } catch (error) { if (epoch === generation && (!sent || promptResponse === sent)) reset(error instanceof Error ? error : new Error(String(error))); return; }
+    } catch (error) { if (epoch === generation && (!sent || promptResponse === sent)) reset(rejection(error)); return; }
     if (epoch !== generation || promptResponse !== sent) return;
     clearInterval(contextSampler); contextSampler = undefined; promptResponse = undefined;
     if (response.stopReason === "cancelled" || tools.length || !output) {

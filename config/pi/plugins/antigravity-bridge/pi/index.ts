@@ -25,7 +25,7 @@ export function registerAntigravity(pi: ExtensionAPI, options: { idleMs?: number
     cwd: () => context!.cwd, piSessionId: () => sessionId, onContextFailure: logContextFailure, idleMs: options.idleMs,
     onImport(losses) {
       if (!context?.hasUI) return;
-      const items = ([[losses.toolResultsTruncated, "tool result", "shortened"], [losses.toolImagesOmitted, "image", "omitted"]] as const)
+      const items = ([[losses.toolResultsTruncated, "tool result", "shortened"], [losses.toolImagesOmitted + losses.userImagesOmitted, "image", "omitted"]] as const)
         .filter(([n]) => n > 0).map(([n, noun, verb]) => `${n} ${noun}${n === 1 ? "" : "s"} ${verb}`);
       if (items.length) context.ui.notify(`Antigravity imported this history with ${items.join(", ")}.`, "warning");
     },

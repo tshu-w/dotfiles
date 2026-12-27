@@ -323,7 +323,7 @@ test("imports the whole prefix once after writer stop and sends only the new use
   stopped.resolve();
   await until(() => h.connections[1]?.prompts.length);
   const initial = h.connections[0], resumed = h.connections[1];
-  assert.deepEqual(notices, [{ toolResultsTruncated: 1, toolImagesOmitted: 1 }]);
+  assert.deepEqual(notices, [{ toolResultsTruncated: 1, toolImagesOmitted: 1, userImagesOmitted: 0 }]);
   assert.deepEqual(initial.calls.map(x => x.method), ["session/new", "session/close"]);
   assert.deepEqual(initial.tools, []);
   assert.deepEqual(initial.calls[0].params.mcpServers, []);
@@ -2327,6 +2327,24 @@ test("a retryable failure while Pi runs the tool is not retried, and the next me
   await finishTurn(next, "continued");
 });
 
+test("agy's reason for rejecting a prompt (-32602) reaches the error, without its internal prefix", { timeout: 3000 }, async (t) => {
+  for (const [detail, expected] of [
+    ["Invalid prompt: prompt[1]: image: media exceeds 20MB limit", "Antigravity rejected the message: image: media exceeds 20MB limit"],
+    ["Invalid prompt: prompt[3]: total inline media exceeds 30MB limit", "Antigravity rejected the message: total inline media exceeds 30MB limit"],
+    [undefined, "ACP session/prompt failed (-32602)"],
+    // A reason Pi's classifiers would take for a retryable error is left out.
+    ["Invalid prompt: prompt[1]: image: upstream returned 503", "ACP session/prompt failed (-32602)"],
+  ]) {
+    const h = harness(t);
+    const { stream, connection } = await started(h, [user("look")]);
+    connection.prompts[0].reject(Object.assign(new Error("ACP session/prompt failed (-32602)"), { code: -32602, ...(detail ? { detail } : {}) }));
+    const failure = await stream.result();
+    assert.equal(failure.errorMessage, expected);
+    assert.equal(ai.isRetryableAssistantError(failure), false);
+    assert.equal(ai.isContextOverflow(failure, model.contextWindow), false);
+  }
+});
+
 // Other failures after tool delivery are not retried, as a retry would rebuild a turn some tools of which ran; an overflow
 // stays one, which Pi compacts before it continues (see the test of that above).
 test("failures after tool delivery are not retried, and an overflow stays an overflow", { timeout: 3000 }, async (t) => {
@@ -3037,12 +3055,12 @@ exports.createAntigravityBridge = options => {
     return { id, provider, notices };
   };
   const a = registerSession(true), b = registerSession(true), headless = registerSession(false);
-  const zero = { toolResultsTruncated: 0, toolImagesOmitted: 0 };
-  const plural = { toolResultsTruncated: 2, toolImagesOmitted: 4 };
+  const zero = { toolResultsTruncated: 0, toolImagesOmitted: 0, userImagesOmitted: 0 };
+  const plural = { toolResultsTruncated: 2, toolImagesOmitted: 3, userImagesOmitted: 1 };
   assert.equal(b.provider.streamSimple(model, {}, { sessionId: a.id, losses: plural }), a.id);
   assert.deepEqual(a.notices, [["Antigravity imported this history with 2 tool results shortened, 4 images omitted.", "warning"]]);
   assert.deepEqual(b.notices, []);
-  const singular = Object.fromEntries(Object.keys(zero).map(key => [key, 1]));
+  const singular = { toolResultsTruncated: 1, toolImagesOmitted: 0, userImagesOmitted: 1 };
   assert.equal(a.provider.streamSimple(model, {}, { sessionId: b.id, losses: singular }), b.id);
   assert.deepEqual(b.notices, [["Antigravity imported this history with 1 tool result shortened, 1 image omitted.", "warning"]]);
   a.provider.streamSimple(model, {}, { sessionId: a.id, losses: zero });
