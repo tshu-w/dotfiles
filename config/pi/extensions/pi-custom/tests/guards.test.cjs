@@ -8,12 +8,12 @@ test("the uv guard blocks pip, poetry and bare python with a uv suggestion", asy
   registerUvGuard({ on: (_event, fn) => { handler = fn; } });
   const run = (command, toolName = "bash") => handler({ toolName, input: { command } });
   for (const [command, reason] of [
-    ["pip3 install x", "pip3 is blocked. Use uv instead: uv add PACKAGE (project dependency) or uv run --with PACKAGE python script.py (one script)"],
-    ["pip install x", "pip is blocked. Use uv instead: uv add PACKAGE (project dependency) or uv run --with PACKAGE python script.py (one script)"],
-    ["python -m pip install x", "python -m pip is blocked. Use uv instead: uv add PACKAGE (project dependency) or uv run --with PACKAGE python script.py (one script)"],
-    ["cd a && python3 -m venv .venv", "python3 -m venv is blocked. Use uv instead: uv venv"],
-    ["python script.py", "python is blocked. Use uv instead: uv run python <args>"],
-    ["poetry add x", "poetry is blocked. Use uv instead: uv init, uv add, uv sync, uv run"],
+    ["pip3 install x", "`pip3` is blocked. Use uv instead: `uv add PACKAGE` (project dependency) or `uv run --with PACKAGE python script.py` (one script)"],
+    ["pip install x", "`pip` is blocked. Use uv instead: `uv add PACKAGE` (project dependency) or `uv run --with PACKAGE python script.py` (one script)"],
+    ["python -m pip install x", "`python -m pip` is blocked. Use uv instead: `uv add PACKAGE` (project dependency) or `uv run --with PACKAGE python script.py` (one script)"],
+    ["cd a && python3 -m venv .venv", "`python3 -m venv` is blocked. Use uv instead: `uv venv`"],
+    ["python script.py", "`python` is blocked. Use uv instead: `uv run python <args>`"],
+    ["poetry add x", "`poetry` is blocked. Use uv instead: `uv init`, `uv add`, `uv sync`, `uv run`"],
   ]) {
     const blocked = await run(command);
     assert.equal(blocked.block, true, command);
@@ -59,7 +59,7 @@ test("the uv guard blocks pip, poetry and bare python with a uv suggestion", asy
   assert.equal(await run("pip install x", "read"), undefined);
 });
 
-test("the jj hint names its commands without backticks", async (t) => {
+test("the jj hint wraps its commands in backticks", async (t) => {
   const { mkdirSync, mkdtempSync, rmSync } = require("node:fs");
   const { tmpdir } = require("node:os");
   const { join } = require("node:path");
@@ -74,9 +74,9 @@ test("the jj hint names its commands without backticks", async (t) => {
     { toolName: "bash", input: { command: "git status" }, content: [{ type: "text", text: "clean" }] },
     { cwd, sessionManager: { buildContextEntries: () => [] } },
   );
-  assert.equal((await run(git)).content[0].text, "clean\n\n[This repo is not a jj repo yet; adopt jj with jj git init --colocate, then prefer jj commands over git. Run jj --help for available commands.]");
+  assert.equal((await run(git)).content[0].text, "clean\n\n[This repo is not a jj repo yet; adopt jj with `jj git init --colocate`, then prefer jj commands over git. Run `jj --help` for available commands.]");
   const jj = mkdtempSync(join(tmpdir(), "jj-hint-"));
   t.after(() => rmSync(jj, { recursive: true, force: true }));
   mkdirSync(join(jj, ".jj"));
-  assert.equal((await run(jj)).content[0].text, "clean\n\n[Prefer jj commands over git. Run jj --help for available commands.]");
+  assert.equal((await run(jj)).content[0].text, "clean\n\n[Prefer jj commands over git. Run `jj --help` for available commands.]");
 });

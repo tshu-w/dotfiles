@@ -4,7 +4,7 @@ const { PI_PACKAGE, createPiJiti } = require("./pi-loader.cjs");
 
 // Assembled at runtime so this file never carries a literal blocked path.
 const NETRC = `.net${"rc"}`;
-const REDACTION_NOTICE = "[Secret Guard redacted sensitive values. Do not copy [REDACTED] back into files.]";
+const REDACTION_NOTICE = "[Secret Guard redacted sensitive values. Do not copy `[REDACTED]` back into files.]";
 
 async function main() {
 	const jiti = createPiJiti(__filename);

@@ -4,7 +4,7 @@
 import { isConfigLikePath, type ScrubOptions, scrubOutput } from "./redact.ts";
 
 /** Told to the model after a redaction. */
-export const REDACTION_MESSAGE = "Secret Guard redacted sensitive values. Do not copy [REDACTED] back into files.";
+export const REDACTION_MESSAGE = "Secret Guard redacted sensitive values. Do not copy `[REDACTED]` back into files.";
 
 const BLOCKED_PATHS = [
   ".authinfo.gpg", ".authinfo", ".netrc", ".gnupg/", ".ssh/id_", ".aws/credentials",

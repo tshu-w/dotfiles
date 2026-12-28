@@ -15,7 +15,7 @@ const QuestionnaireParams = Type.Object({
     options: Type.Array(Type.Object({
       value: Type.String({ description: "The value returned when selected" }),
       label: Type.String({ description: "Display label for the option" }),
-      description: Type.Optional(Type.String({ description: "Optional description shown below label" })),
+      description: Type.Optional(Type.String({ description: "Optional description shown below `label`" })),
     }), { description: "Available options to choose from" }),
     allowOther: Type.Optional(Type.Boolean({ description: "Allow 'Type something' option (default: true)" })),
   }), { description: "Questions to ask the user" }),

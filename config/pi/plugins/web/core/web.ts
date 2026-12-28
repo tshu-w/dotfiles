@@ -472,7 +472,7 @@ export function excerptPage(fetched: Fetched & { excerpts: string[] }, pattern: 
 			page.length > 0
 				? `${page.length} of ${total} matching excerpts for ${JSON.stringify(pattern)}\n\n...\n${page.join("\n...\n")}\n...`
 				: total > 0
-					? `No matching excerpts at offset ${offset} (total: ${total}).`
+					? `No matching excerpts at \`offset\` ${offset} (total: ${total}).`
 					: `No matches for ${JSON.stringify(pattern)}.`;
 		return `Title: ${title}\n\n${summary}`;
 	};
@@ -484,7 +484,7 @@ export function excerptPage(fetched: Fetched & { excerpts: string[] }, pattern: 
 }
 
 /** The notice that more excerpts follow from `next`, as Pi's `read` tells of more lines. */
-export const continuation = (remaining: number, next: number) => `${remaining} more results. Use offset=${next} to continue.`;
+export const continuation = (remaining: number, next: number) => `${remaining} more results. Use \`offset=${next}\` to continue.`;
 
 /** A fetch call's arguments checked before anything is asked of a service; refused with the tool's answer. */
 export function fetchRequest(params: { url: string; pattern?: string; limit?: number; offset?: number }, signal?: AbortSignal): FetchRequest {
@@ -587,7 +587,7 @@ export function createWeb() {
 			};
 			const stale = (entry: FetchEntry | undefined) => !entry || (request.offset === 0 && Date.now() - entry.fetchedAt >= FETCH_CACHE_TTL_MS);
 			let result = cached();
-			if (!result && request.offset > 0) throw new WebError("The earlier fetch of this page has expired. Fetch again from offset=0.");
+			if (!result && request.offset > 0) throw new WebError("The earlier fetch of this page has expired. Fetch again from `offset=0`.");
 			if (stale(result)) {
 				try {
 					// A fetch under way is joined; else the caller asks for its own keys (one cancelled while asking leaves the others
