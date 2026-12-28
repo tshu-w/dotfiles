@@ -82,7 +82,7 @@ export default function (pi: ExtensionAPI) {
 
 	const webSearchParams = Type.Object({
 		query: Type.String({ minLength: 1, pattern: "\\S", description: TOOL_TEXTS.search.query }),
-		numResults: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_NUM_RESULTS, description: TOOL_TEXTS.search.numResults })),
+		limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_NUM_RESULTS, description: TOOL_TEXTS.search.limit })),
 	}, { additionalProperties: false });
 
 	pi.registerTool<typeof webSearchParams, WebSearchDetails>({
@@ -97,12 +97,12 @@ export default function (pi: ExtensionAPI) {
 			const query = params.query.trim();
 			onUpdate?.({ content: [{ type: "text", text: `Searching: ${query}` }], details: { phase: "searching" } });
 			try {
-				const results = await web.search(keys, query, params.numResults ?? DEFAULT_NUM_RESULTS, signal);
+				const results = await web.search(keys, query, params.limit ?? DEFAULT_NUM_RESULTS, signal);
 				if (results.length === 0) return { content: [{ type: "text", text: "No results found." }], details: { count: 0 } };
 				const { text, ...truncationMeta } = await boundToolOutput(formatSearchResults(results));
 				return { content: [{ type: "text", text }], details: { count: results.length, ...truncationMeta } };
 			} catch (err) {
-				if (signal?.aborted) throw new Error("Search cancelled.");
+				if (signal?.aborted) throw new Error("Operation aborted");
 				throw err instanceof WebError ? err : webError("Web search failed", err);
 			}
 		},
@@ -147,7 +147,7 @@ export default function (pi: ExtensionAPI) {
 				const { text, ...truncationMeta } = await boundToolOutput(`Title: ${title}\n\n${content}`);
 				return { content: [{ type: "text", text }], details: { title, chars: content.length, ...truncationMeta } };
 			} catch (err) {
-				if (signal?.aborted) throw new Error("Fetch cancelled.");
+				if (signal?.aborted) throw new Error("Operation aborted");
 				throw webError("Web fetch failed", err);
 			}
 		},

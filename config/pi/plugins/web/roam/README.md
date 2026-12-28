@@ -23,8 +23,8 @@ without a key; a page is read by Exa with its key, else by Jina Reader, which re
 
 `tshuw__web__tools`, behind code mode:
 
-- `tshuw__web__tools__search({ query, numResults? })`: answers `{ results: [{ title, url, snippet }] }`, at most
-  `numResults` (5 unless given, at most 10).
+- `tshuw__web__tools__search({ query, limit? })`: answers `{ results: [{ title, url, snippet }] }`, at most
+  `limit` (5 unless given, at most 10).
 - `tshuw__web__tools__fetch({ url, pattern?, limit?, offset? })`: a page's readable text, `{ title, chars, content,
   truncated, fullOutputPath? }`, cut at 2,000 lines and 50KB (the whole text in a file where the conversation has a
   machine); with `pattern` (at most 1,000 characters), the excerpts around each case-insensitive match instead,

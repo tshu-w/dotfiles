@@ -143,7 +143,7 @@ it("asks the services with the owner's keys, taken from the server for the call"
 				: new Response("down", { status: 503 });
 		assert.deepEqual(
 			await script(
-				"const { results } = await tools.tshuw__web__tools__search({ query: 'q', numResults: 1 }); " +
+				"const { results } = await tools.tshuw__web__tools__search({ query: 'q', limit: 1 }); " +
 					"const page = await tools.tshuw__web__tools__fetch({ url: 'https://keyed.example' }); " +
 					"return { results, page };",
 			),
@@ -159,11 +159,21 @@ it("asks the services with the owner's keys, taken from the server for the call"
 				["api.exa.ai", "exa-key"],
 			],
 		);
+		assert.equal((asked[0]!.body as { numResults: number }).numResults, 1);
 	} finally {
 		await t.host.root(async (ctx) => (await ctx.get(WebKeys, {})).removeKey({ provider: "exa" }, ctx), context, {
 			principal,
 		});
 	}
+});
+
+it("takes the number of results as limit only", async () => {
+	const refusal = await script(
+		"try { await tools.tshuw__web__tools__search({ query: 'q', numResults: 1 }); return 'searched'; } " +
+			"catch (error) { return String(error.message ?? error); }",
+	);
+	assert.match(String(refusal), /numResults: unknown field/);
+	assert.deepEqual(asked, []);
 });
 
 it("refuses a local address without asking a service, as the script's error", async () => {

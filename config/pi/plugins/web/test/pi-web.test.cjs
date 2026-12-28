@@ -101,13 +101,17 @@ test("search falls back past failing and empty providers", async () => {
 });
 
 test("search sends Parallel its request, and Tavily its key or the keyless header", async () => {
-	const { search } = load();
+	const { tools, search } = load();
+	assert.deepEqual(Object.keys(tools.get("web_search").parameters.properties), ["query", "limit"]);
+	assert.equal(tools.get("web_search").parameters.additionalProperties, false);
+	const { limit, offset } = tools.get("web_fetch").parameters.properties;
+	assert.deepEqual([limit.description, offset.description], ["Maximum matching excerpts (default: 10, max: 100); requires `pattern`", "Matching excerpts to skip (default: 0); requires `pattern`"]);
 	const requests = [];
 	global.fetch = async (url, init) => {
 		requests.push({ url: String(url), headers: init.headers, body: JSON.parse(init.body), redirect: init.redirect });
 		return json({ results: [] });
 	};
-	assert.equal(textOf(await search({ query: " q ", numResults: 3 })), "No results found.");
+	assert.equal(textOf(await search({ query: " q ", limit: 3 })), "No results found.");
 	process.env.PARALLEL_API_KEY = "parallel-key";
 	process.env.TAVILY_API_KEY = "tavily-key";
 	await search({ query: "q" });
@@ -140,7 +144,7 @@ test("search reports provider failures, keyless limits and cancellation", async 
 
 	const aborted = new AbortController();
 	aborted.abort();
-	assert.equal(await failure(search({ query: "q" }, aborted.signal)), "Search cancelled.");
+	assert.equal(await failure(search({ query: "q" }, aborted.signal)), "Operation aborted");
 });
 
 test("requests with x-api-key refuse redirects; those with Authorization, which fetch drops across origins, follow them", async () => {
@@ -317,7 +321,7 @@ test("a call's cancellation leaves a parallel call for the same URL its shared f
 	const kept = fetch({ url: "https://shared.example" });
 	await new Promise((resolve) => setImmediate(resolve));
 	first.abort();
-	assert.equal(await failure(cancelled), "Fetch cancelled.");
+	assert.equal(await failure(cancelled), "Operation aborted");
 	assert.equal(aborted, false);
 	respond();
 	assert.equal(textOf(await kept), "Title: Shared\n\nbody");
@@ -327,7 +331,7 @@ test("a call's cancellation leaves a parallel call for the same URL its shared f
 	const soloCall = fetch({ url: "https://solo.example" }, solo.signal);
 	await new Promise((resolve) => setImmediate(resolve));
 	solo.abort();
-	assert.equal(await failure(soloCall), "Fetch cancelled.");
+	assert.equal(await failure(soloCall), "Operation aborted");
 	assert.equal(aborted, true);
 	assert.equal(requests, 2);
 });
@@ -375,8 +379,8 @@ test("long pages are truncated with a notice and the full output path", async ()
 test("fetch rejects unsupported input and reports provider failures", async () => {
 	const { fetch } = load();
 	assert.equal(await failure(fetch({ url: "file:///tmp/test" })), "Web fetch failed: Only http and https URLs are supported");
-	assert.equal(await failure(fetch({ url: "https://example.com", pattern: "one\ntwo" })), "Pattern must not contain control characters.");
-	assert.equal(await failure(fetch({ url: "https://example.com", limit: 1 })), "limit and offset require pattern.");
+	assert.equal(await failure(fetch({ url: "https://example.com", pattern: "one\ntwo" })), "`pattern` must not contain control characters.");
+	assert.equal(await failure(fetch({ url: "https://example.com", limit: 1 })), "`limit` and `offset` require `pattern`.");
 
 	global.fetch = async () => new Response("down", { status: 503 });
 	assert.equal(await failure(fetch({ url: "https://example.com" })), "Web fetch failed:\n- Jina: HTTP 503");
@@ -408,7 +412,7 @@ test("a cancelled fetch fails and is not cached", async () => {
 		abort.abort();
 		return provider();
 	};
-	assert.equal(await failure(fetch({ url: "https://cancel.example" }, abort.signal)), "Fetch cancelled.");
+	assert.equal(await failure(fetch({ url: "https://cancel.example" }, abort.signal)), "Operation aborted");
 	global.fetch = provider;
 	assert.equal(textOf(await fetch({ url: "https://cancel.example" })), "Title: Page 2\n\nfresh");
 	assert.equal(requests(), 2);

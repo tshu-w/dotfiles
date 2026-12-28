@@ -53,7 +53,7 @@ test("a fetch every caller cancelled does not fill the cache when its response a
 	const call = web.fetch(keys, "a", fetchRequest({ url: "https://ignored-abort.example", pattern: "needle" }), cancelled.signal);
 	await new Promise((resolve) => setTimeout(resolve, 0));
 	cancelled.abort();
-	assert.equal(await failure(call), "Fetch cancelled.");
+	assert.equal(await failure(call), "Operation aborted");
 	respond();
 	await new Promise((resolve) => setTimeout(resolve, 0));
 	assert.equal(await failure(web.fetch(keys, "a", fetchRequest({ url: "https://ignored-abort.example", pattern: "needle", offset: 1 }))), "The earlier fetch of this page has expired. Fetch again from offset=0.");
@@ -122,7 +122,7 @@ test("a caller cancelled while asking for its keys leaves another caller of the 
 	const cancelled = web.fetch(ended, "a", fetchRequest({ url: "https://keys.example" }), first.signal);
 	const kept = web.fetch(() => NO_KEYS, "a", fetchRequest({ url: "https://keys.example" }));
 	first.abort();
-	assert.equal(await failure(cancelled), "Fetch cancelled.");
+	assert.equal(await failure(cancelled), "Operation aborted");
 	assert.deepEqual(await kept, { title: "keys.example", content: "body" });
 	assert.equal(requests, 1);
 });
@@ -171,4 +171,29 @@ test("pattern searches of a long page that lengthens when lowercased fit in a sm
 	const totals = await new Promise((resolve, reject) => worker.once("message", resolve).once("error", reject));
 	await worker.terminate();
 	assert.deepEqual(totals, [1, 1, 1]);
+});
+
+test("a cancelled search fails as aborted", async () => {
+	const aborted = new AbortController();
+	aborted.abort();
+	assert.equal(await failure(createWeb().search(() => NO_KEYS, "q", 5, aborted.signal)), "Operation aborted");
+});
+
+test("a call cancelled before or while its excerpts are found from the copy fails as aborted", async () => {
+	const web = createWeb();
+	globalThis.fetch = async () => new Response("Markdown Content:\nneedle");
+	await web.fetch(() => NO_KEYS, "a", fetchRequest({ url: "https://scan.example" }));
+	const cancelled = new AbortController();
+	cancelled.abort();
+	assert.equal(await failure(web.fetch(() => NO_KEYS, "a", fetchRequest({ url: "https://scan.example" }), cancelled.signal)), "Operation aborted");
+	const aborted = new AbortController();
+	const call = web.fetch(() => NO_KEYS, "a", fetchRequest({ url: "https://scan.example", pattern: "needle" }), aborted.signal);
+	aborted.abort();
+	assert.equal(await failure(call), "Operation aborted");
+});
+
+test("a fetch's arguments checked under a cancelled call are refused as aborted", () => {
+	const aborted = new AbortController();
+	aborted.abort();
+	assert.throws(() => fetchRequest({ url: "https://example.com" }, aborted.signal), { message: "Operation aborted" });
 });

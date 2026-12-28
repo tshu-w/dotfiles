@@ -93,12 +93,12 @@ function searchTool(web: Web) {
 		description: TOOL_TEXTS.search.description,
 		parameters: obj({
 			query: described(str({ min: 1, pattern: "\\S" }), TOOL_TEXTS.search.query),
-			numResults: opt(described(int({ min: 1, max: MAX_NUM_RESULTS }), TOOL_TEXTS.search.numResults)),
+			limit: opt(described(int({ min: 1, max: MAX_NUM_RESULTS }), TOOL_TEXTS.search.limit)),
 		}),
 		structuredOutputSchema: obj({ results: arr(SearchResult) }),
 		outputLimits: OUTPUT_LIMITS,
 		replay: "safe",
-		execute: async ({ query, numResults }, api, context) => {
+		execute: async ({ query, limit }, api, context) => {
 			const trimmed = query.trim();
 			api.output(`Searching: ${trimmed}`);
 			let results: Static<typeof SearchResult>[];
@@ -106,7 +106,7 @@ function searchTool(web: Web) {
 				results = await web.search(
 					keysFor("search", context),
 					trimmed,
-					numResults ?? DEFAULT_NUM_RESULTS,
+					limit ?? DEFAULT_NUM_RESULTS,
 					context.abortSignal,
 					// A result whose address is past any link's length is left out before the next provider is asked.
 					({ url }) => Buffer.byteLength(url) <= MAX_URL_BYTES,
