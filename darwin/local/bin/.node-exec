@@ -7,7 +7,6 @@ set -e
 case "$(basename "$0")" in
   pi)
     as=pi
-    script=/opt/homebrew/opt/pi-coding-agent/libexec/bin/pi
     # As Homebrew's own pi wrapper sets it.
     export PI_SKIP_VERSION_CHECK=1
     ;;
@@ -34,7 +33,7 @@ if [ ! -x "$bin" ]; then
   mkdir -p "$dir/bin" "$dir/lib"
   for lib in "$prefix"/lib/libnode.*.dylib; do
     tmp=$dir/lib/.${lib##*/}.$$
-    cp -c "$lib" "$tmp" 2>/dev/null || cp "$lib" "$tmp"
+    /bin/cp -c "$lib" "$tmp" 2>/dev/null || cp "$lib" "$tmp"
     mv -f "$tmp" "$dir/lib/${lib##*/}"
   done
   tmp=$(mktemp "$dir/bin/.$as.XXXXXX")
@@ -44,6 +43,101 @@ if [ ! -x "$bin" ]; then
   for old in "$cache_root"/*; do
     [ "$old" = "$dir" ] || rm -rf "$old"
   done
+fi
+
+if [ "$as" = pi ]; then
+  # pi loads code from its package on demand, so brew upgrade removing the package's
+  # Cellar directory breaks running pi processes. Run pi from a clone of that
+  # directory instead. Each run leaves a lease of its own, named after its pid, which
+  # exec keeps, and holding its start time, which tells the run from a later process
+  # given the same pid. Older copies go once no lease holder is left.
+  opt=/opt/homebrew/opt/pi-coding-agent
+  pkg=$(realpath "$opt")
+  version=${pkg##*/}
+  pkgs=${XDG_CACHE_HOME:-$HOME/.cache}/pi-pkg
+  copy=$pkgs/$version
+
+  # Prints the start time of process $1 alike whatever the locale or time zone.
+  started() {
+    LC_ALL=C TZ=UTC0 /bin/ps -o lstart= -p "$1"
+  }
+
+  # Leaves a lease of this run in the leases directory $1.
+  leave() {
+    l=$(mktemp "$1/$$.XXXXXX") && started $$ >"$l"
+  }
+
+  # Leaves this run's lease in the copy, making the copy first if need be. Copies
+  # are made under names of their own, as several first runs may copy at once, and
+  # go in with their maker's lease, so that no cleanup finds them unleased.
+  lease() {
+    if [ ! -d "$copy/.leases" ]; then
+      mkdir -p "$pkgs" && tmp=$(mktemp -d "$pkgs/.tmp.$$.XXXXXX") || return
+      # Moving the copy in fails without harm when another run has moved its own.
+      /bin/cp -c -R "$pkg" "$tmp/$version" && mkdir "$tmp/$version/.leases" &&
+        leave "$tmp/$version/.leases" && /bin/mv "$tmp/$version" "$pkgs/" 2>/dev/null
+      made=$?
+      rm -rf "$tmp"
+      [ "$made" != 0 ] || return 0
+    fi
+    leave "$copy/.leases"
+  }
+
+  # Tells whether a lease holder of copy $1 still runs, dropping the leases of
+  # ended runs. kill -0 sends no signal: it only checks that the pid exists. An empty
+  # lease is still being written, and a start time ps cannot tell counts as matching.
+  leased() {
+    live=1
+    for lease in "$1"/.leases/*; do
+      [ -f "$lease" ] || continue
+      pid=${lease##*/}
+      pid=${pid%%.*}
+      was=
+      IFS= read -r was <"$lease" || :
+      if kill -0 "$pid" 2>/dev/null &&
+        { [ -z "$was" ] || ! now=$(started "$pid") || [ -z "$now" ] || [ "$now" = "$was" ]; }; then
+        live=0
+      else
+        rm -f "$lease"
+      fi
+    done
+    return "$live"
+  }
+
+  # Removes $1 after moving it aside, so that concurrent runs never remove the same
+  # copy, or one half removed.
+  drop() {
+    t=$(mktemp -d "$pkgs/.tmp.$$.XXXXXX") || return
+    /bin/mv "$1" "$t/" 2>/dev/null
+    rm -rf "$t"
+  }
+
+  # Removes leftovers of ended runs and unused copies. It spares the copy new runs
+  # use too, as an upgrade may have come after this run read the version.
+  tidy() {
+    current=$(realpath "$opt") || return
+    current=$pkgs/${current##*/}
+    for t in "$pkgs"/.tmp.*.*; do
+      pid=${t#"$pkgs/.tmp."}
+      pid=${pid%%.*}
+      case $pid in '' | *[!0-9]*) continue ;; esac
+      [ -d "$t" ] && [ ! -L "$t" ] && [ "$pid" != $$ ] && ! kill -0 "$pid" 2>/dev/null &&
+        rm -rf "$t"
+    done
+    for c in "$pkgs"/*; do
+      [ -d "$c/.leases" ] && [ ! -L "$c" ] && [ ! -L "$c/.leases" ] || continue
+      leased "$c" || [ "$c" = "$copy" ] || [ "$c" = "$current" ] || drop "$c"
+    done
+  }
+
+  # Neither copying nor cleanup is to keep pi from starting.
+  if lease; then
+    script=$copy/libexec/bin/pi
+    tidy || :
+  else
+    echo "node-exec: could not copy $pkg; running pi from it" >&2
+    script=$opt/libexec/bin/pi
+  fi
 fi
 
 exec "$bin" "$script" "$@"
