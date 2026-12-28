@@ -37,7 +37,7 @@ test("a fetched copy past its maximum age no longer serves later pages", async (
 	now += 59 * 60_000;
 	assert.equal((await web.fetch(keys, "a", at(1))).excerpts?.length, 3);
 	now += 60_000;
-	assert.equal(await failure(web.fetch(keys, "a", at(2))), "The earlier fetch of this page has expired. Fetch again from `offset=0`.");
+	assert.equal(await failure(web.fetch(keys, "a", at(2))), "The earlier fetch of this page has expired. Fetch again from offset=0.");
 	assert.equal(requests, 1);
 });
 
@@ -56,7 +56,7 @@ test("a fetch every caller cancelled does not fill the cache when its response a
 	assert.equal(await failure(call), "Operation aborted");
 	respond();
 	await new Promise((resolve) => setTimeout(resolve, 0));
-	assert.equal(await failure(web.fetch(keys, "a", fetchRequest({ url: "https://ignored-abort.example", pattern: "needle", offset: 1 }))), "The earlier fetch of this page has expired. Fetch again from `offset=0`.");
+	assert.equal(await failure(web.fetch(keys, "a", fetchRequest({ url: "https://ignored-abort.example", pattern: "needle", offset: 1 }))), "The earlier fetch of this page has expired. Fetch again from offset=0.");
 });
 
 test("a provider's failure repeating a key leaves the key out", async () => {

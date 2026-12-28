@@ -204,7 +204,7 @@ test("pattern search pages through excerpts of one fetched copy", async () => {
 
 	const first = await fetch({ ...args, limit: 5 });
 	assert.match(textOf(first), /^Title: Page 1\n\n5 of 12 matching excerpts for "needle"\n\n\.\.\.\n/);
-	assert.match(textOf(first), /\n\.\.\.\n\n\[7 more results\. Use `offset=5` to continue\.\]$/);
+	assert.match(textOf(first), /\n\.\.\.\n\n\[7 more results\. Use offset=5 to continue\.\]$/);
 	assert.deepEqual(first.details, { title: "Page 1", chars: excerpts.length, total: 12, count: 5, nextOffset: 5 });
 
 	const second = await fetch({ ...args, offset: 5, limit: 5 });
@@ -255,7 +255,7 @@ test("an expired copy keeps serving later pages and is refreshed only from offse
 		now += 60 * 60_000;
 		assert.equal(
 			await failure(fetch({ ...args, offset: 5 })),
-			"The earlier fetch of this page has expired. Fetch again from `offset=0`.",
+			"The earlier fetch of this page has expired. Fetch again from offset=0.",
 		);
 		assert.equal(requests(), 2);
 	} finally {
@@ -294,7 +294,7 @@ test("a later page whose fetched copy is gone asks to start again from offset 0"
 	const count = requests();
 	assert.equal(
 		await failure(fetch({ url: "https://paged.example", pattern: "needle", offset: 1 })),
-		"The earlier fetch of this page has expired. Fetch again from `offset=0`.",
+		"The earlier fetch of this page has expired. Fetch again from offset=0.",
 	);
 	assert.equal(requests(), count);
 });
@@ -436,7 +436,7 @@ test("calls and results render in Pi's style", () => {
 
 	const page = { content: [{ type: "text", text: "Title: Example\n\nbody" }], details: { title: "Example", chars: 4, total: 12, count: 5, nextOffset: 5 } };
 	assert.equal(render("web_fetch", page, fetchArgs),
-		"Example (4 chars, 5 of 12 matching excerpts)\n... (3 more lines, ctrl+y to expand)\n[7 more results. Use `offset=5` to continue.]");
+		"Example (4 chars, 5 of 12 matching excerpts)\n... (3 more lines, ctrl+y to expand)\n[7 more results. Use offset=5 to continue.]");
 
 	const notice = "[Showing lines 1-20 of 100. Full output: /tmp/web.txt]";
 	const truncated = { content: [{ type: "text", text: `body\n\n${notice}` }], details: { title: "Example", truncation: { truncated: true } } };
