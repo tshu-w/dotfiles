@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, appendFileSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { query, type Query, type Options, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -149,6 +149,19 @@ function writePrefixSession(point: ClaudeSession, tail: any[], model: string, co
   writeFileSync(session.jsonlPath, [...kept, ...imported].map((r) => JSON.stringify(r) + "\n").join(""), { flag: "wx", mode: 0o600 });
   chmodSync(dirname(session.jsonlPath), 0o700);
   return session.sessionId;
+}
+
+/** Throws when `cwd`, where Claude Code would start, is not a directory it can enter. */
+function requireWorkingDirectory(cwd: string): void {
+  let directory = false;
+  const inaccessible = () => new Error(`Working directory is not accessible: ${cwd}\nCannot start Claude Code.`);
+  try { directory = statSync(cwd).isDirectory(); } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "EACCES") throw inaccessible();
+    if (code !== "ENOENT" && code !== "ENOTDIR") throw e;
+  }
+  if (!directory) throw new Error(`Working directory does not exist: ${cwd}\nCannot start Claude Code.`);
+  try { accessSync(cwd, constants.X_OK); } catch { throw inaccessible(); }
 }
 
 function importSession(history: any[], cwd: string, model: string, configDir: string | undefined): string {
@@ -477,12 +490,13 @@ export function createClaudeBridge(options: {
       for (const m of results) if (!owner.delivered.has(m.toolCallId)) deliverTo(owner, m.toolCallId, { content: toolResultToMcpContent(m.content), isError: m.isError });
       return;
     }
+    const cwd = options.cwd(); requireWorkingDirectory(cwd);
     if (!owner && isMainSession && mainGeneration !== startedMainGeneration) throw new Error("Pi session context changed before the request started");
     if (owner) stop(owner, new Error("Pi context changed; rebuilding Claude Code context"));
     else if (isMainSession) for (const s of [...running]) if (s.main && !s.stream) stop(s, new Error("Pi context changed; rebuilding Claude Code context"));
 
     const main = isMainSession && mainGeneration === startedMainGeneration && ![...running].some((q) => q.main);
-    const cwd = options.cwd(), configDir = request.env?.CLAUDE_CONFIG_DIR, allPoints = () => [...points, ...options.forkSources()].sort((a, b) => b.size - a.size);
+    const configDir = request.env?.CLAUDE_CONFIG_DIR, allPoints = () => [...points, ...options.forkSources()].sort((a, b) => b.size - a.size);
     const usable = (p: ClaudeSession) => p.cwd === cwd && continues(p, messages, tips) && existsSync(getSessionPath(p.sessionId, cwd, configDir));
     let promptMessages = messages, prefixCut: ClaudeSession | undefined, resume: string | undefined, resumeSessionAt: string | undefined, fork = false, temp: RunningQuery["temp"];
     let point = main && saved?.piSessionId === options.sessionId() && usable(saved) && !failedPoints.has(saved) && !closing.has(saved.sessionId) ? saved : undefined;

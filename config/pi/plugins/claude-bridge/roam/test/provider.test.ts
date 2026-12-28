@@ -2,7 +2,7 @@
 // `query` stood in: Claude Code's sessions are written in a temporary Claude Code folder, as the SDK would.
 
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -156,6 +156,7 @@ beforeEach(() => {
 	const at = mkdtempSync(join(root, "case-"));
 	dir = join(at, "worker", "claude-code");
 	cwd = join(at, "project");
+	mkdirSync(cwd, { recursive: true });
 	opened = [];
 });
 afterEach(async () => {

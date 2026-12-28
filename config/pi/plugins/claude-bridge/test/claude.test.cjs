@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const { test, before } = require("node:test");
 const { createHash } = require("node:crypto");
-const { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, utimesSync, writeFileSync } = require("node:fs");
+const { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, utimesSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join, relative } = require("node:path");
 const { pathToFileURL } = require("node:url");
@@ -184,6 +184,20 @@ test("subscription requests reject auth and backend overrides before launching t
   const answer = await h.stream([user("blocked")], { headers: { "x-api-key": "secret-value" } }).result();
   assert.match(answer.errorMessage, /Claude Code billing/);
   assert.equal(h.calls.length, 0);
+});
+
+test("a working directory that does not exist or is not accessible fails before launching the SDK", { timeout: 3000 }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pi-claude-cwd-")), file = join(root, "file"), locked = join(root, "locked");
+  writeFileSync(file, "");
+  mkdirSync(locked, { mode: 0o600 });
+  t.after(() => chmodSync(locked, 0o700));
+  for (const [cwd, message] of [[join(root, "missing"), "does not exist"], [file, "does not exist"], [join(file, "below"), "does not exist"], ...(process.getuid?.() === 0 ? [] : [[locked, "is not accessible"], [join(locked, "child"), "is not accessible"]])]) {
+    let launched = false;
+    const bridge = createSecondaryBridge(t, () => { launched = true; throw new Error("launched"); }, { cwd: () => cwd });
+    const answer = await streamOn(bridge, [user("hi")]).result();
+    assert.equal(answer.errorMessage, `Working directory ${message}: ${cwd}\nCannot start Claude Code.`);
+    assert.equal(launched, false);
+  }
 });
 
 test("account verification precedes prompts and refuses non-subscription logins", { timeout: 3000 }, async (t) => {
