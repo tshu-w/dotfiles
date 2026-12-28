@@ -1,28 +1,41 @@
 ---
 name: board
-description: "Maintains the user's global board (`~/.config/pi/tape/memory/board.md`) and sends it as a picture in the ChatGPT app. Use when the user asks for the board or sends just \"2\", and right after dispatching work, receiving a result, or a user decision, to update it."
+description: "Maintains the user's global board, the Org file `~/Documents/Org/relay.org`, and sends it as a picture in the ChatGPT app. Use when the user asks for the board or sends just \"2\", and right after dispatching work, receiving a result, or a user decision, to update it."
 ---
 
 # Board
 
-`~/.config/pi/tape/memory/board.md` is the single source of truth for what is going on, across projects; read it at the start of a session and answer progress questions from it. Only the main agent edits it (Dream does not).
+`~/Documents/Org/relay.org` (title Relay) is the single source of truth for what is going on between the user and the Agents, across projects; read it at the start of a session and answer progress questions from it. It lives in the user's Org directory and opens in their Emacs as a normal Org file. Only the main agent edits it (Dream does not).
 
 ## Format
 
-- Top: `更新：YYYY-MM-DD HH:MM`, `已收批注：` with the handled card-note ids (see below), then a short maintenance note.
-- One `## ` section per state, each one table `| 事 | 状态 | 备注 |`:
-  - `在做` running, `排队` queued, `等用户` waiting on the user (second column: what they must do or answer), `等我` waiting on me, `今天做完` done today, `今天已定（留痕）` decisions today.
-  - `状态` is plain language for the user and goes into the picture; `备注` holds internal details (who, commit IDs, agent IDs, paths) and does not.
-  - Write `|` inside a cell as `\|`.
-- Update it on the spot when dispatching, receiving results, or the user decides, and bump `更新：`.
-- On the first update of a day, move the previous day's `今天做完` and `今天已定` rows to `board-archive.md` beside it, newest day on top. Then run `node scripts/user-errors.mjs 2` in `~/.config/pi/git/github.com/tshu-w/pi-codex-remote` (it prints method, error code, message template, and count only); when it prints lines for the previous day, add a `等我` row `远程插件昨日报错` with the counts.
+- Top: `#+title: Relay`, `#+ARCHIVE: archive/%s_archive::`, `#+UPDATED: YYYY-MM-DD HH:MM`, and `#+HANDLED_NOTES:` with the handled card-note ids (see Card notes).
+- Five level-1 sections; every card is a level-2 heading in one of them, with an id in `:CARD:` and project tags (`:pd:`). A card's `:STATUS:` property is plain language for the user and goes into the picture; its body holds internal details (who, commit IDs, agent IDs, paths) and does not.
+  - `* Ask`: decision cards (see Decisions). They are the only TODO entries: `NEXT` while waiting on the user, so they reach the user's agenda; `DONE` with `:DECISION:` once answered; `CXLD` when withdrawn.
+  - `* Doing` running, `* Queued` queued, `* Later` waiting on me (to check again later, with an inactive `:DUE:` date that keeps it off the agenda): plain headings, no TODO keyword.
+  - `* Done`: finished cards, plain headings with `:FINISHED:`.
+- Keep it through the script, not by hand (`node ~/.config/pi/skills/board/scripts/board.mjs`, which bumps `#+UPDATED:`):
+  - `card add Doing|Queued|Later --title "<the matter>" [--status "<plain words>"] [--note "<internal details>"] [--tag <project>]… [--due YYYY-MM-DD]` prints the new id;
+  - `card set <id> [--status …] [--note …] [--due …] [--to Doing|Queued|Later]`, `card done <id> [--status …]` (moves it to Done and stamps :FINISHED:), `card list`;
+  - `withdraw <id>` for a decision card no longer needed.
+- Update it on the spot when dispatching, receiving results, or the user decides.
+- A topic has one card: before adding a card, find the topic's existing card (`card list`, `list`) and change or move it. When a result arrives, also finish or change the cards it finishes or supersedes.
+- On the first update of a day, run `node ~/.config/pi/skills/board/scripts/board.mjs rollover`: it archives, as Org's own archiving does, the decision cards closed and the Done cards finished before today to `~/Documents/Org/archive/relay.org_archive`, and stamps today on the ones without a time. Then run `node scripts/user-errors.mjs 2` in `~/.config/pi/git/github.com/tshu-w/pi-codex-remote` (it prints method, error code, message template, and count only); when it prints lines for the previous day, add a Later card `远程插件昨日报错` with the counts (`card add Later`).
+
+## Decisions
+
+- Anything the user must decide goes on a card, one matter per card with one recommendation, never inside a long message. A card is only for what the user can answer now and work cannot go on without; what waits on another result (a test, an Agent, a release) goes under `* Doing`. What is not verified is a required field and shows before the recommendation:
+  `node ~/.config/pi/skills/board/scripts/board.mjs ask --title "<what to decide, plain words>" --recommend "<your recommendation, one sentence>" --unverified "<what is not verified yet, or 无>" [--note "<internal details>"] [--tag <project>]…`
+  Every card has the same three answers, 同意建议, 不同意, and 再讲讲 (✓ ✗ ? in the picture); when there are alternatives, name them in the recommendation ("A; B or C also work"), and the user who wants another one picks 不同意 and says which in a note. It prints the card's id, and lists like-titled cards already decided or pending: do not ask again what is decided.
+- A pick on a card arrives when the user taps 发送, or else only with their next message (as a card note, see below); until then, do not take the card as unanswered or ask again.
+- When the user answers (a pick on the card, or in words), run `board.mjs answer <id> --option 同意建议|不同意|再讲讲` and/or `--text "<their words>"`; it marks the card DONE with `:DECISION:`, CLOSED, and their words in the LOGBOOK. `board.mjs list` prints the pending cards. `scripts/stats.mjs` counts the cards asked per day and how long each took to decide.
 
 ## Sending the picture (user asks, or sends "2")
 
-1. The file is kept current as things happen, so send it as it is; the user wants the picture fast. Verify first (`agent list state=running`, the latest commits of the repos involved) only in a new session or after a restart or crash, and then update the file and `更新：`.
-2. Render: `node ~/.config/pi/skills/board/scripts/board.mjs` builds the HTML fragment with tabs 等你, 在做, 排队, 等我, 今天做完, 已定, and 历史 (the `做完` rows of the latest 30 days in `board-archive.md`, newest first, shown only when it has days) (opens 等你 when the user has items, else 在做), writes it to `--out <file>` or a temporary file, and prints the path.
+1. Read the whole file once and fix the cards you know are stale (done, superseded, duplicated), and do the first-update-of-the-day steps if they are due; then send it. Do not query Agents or repos for this: the user wants the picture fast. Verify first (`agent list state=running`, the latest commits of the repos involved) only in a new session or after a restart or crash, and then update the file and `#+UPDATED:`.
+2. Render: `node ~/.config/pi/skills/board/scripts/board.mjs` builds the HTML fragment with tabs 等你 (NEXT), 在做, 排队, 等我, 今天做完 (Done), 已定 (DONE with `:DECISION:`), and 历史 (the archived Done cards of the latest 30 days, newest first, shown only when there are any) (opens 等你 when the user has items, else 在做), writes it to `--out <file>` or a temporary file, and prints the path.
 3. Send one `message_user` with one or two sentences on what matters most (key changes, anything waiting on the user), then call `visualize(name: "board", path: <printed path>)` directly, not inside `program`, so the picture lands below the text.
 
 ## Card notes
 
-The user can note a card in the picture. The picture saves the notes as its state, which arrives with the user's next message after a change (and may come again after a resume or compaction) in `<untrusted-input source="visualization">` as `{"path":"…/board.html","state":{"board_notes":[…]}}`; each note has `id`, `tab`, `card` (the title as shown), and `text`. Read each as the user's words about that card, skipping ids already in `已收批注：`, the newest for a card winning. Once handled, append their ids to that line (space-separated, keep the latest 50); the next picture drops those notes.
+The user can note a card in the picture or pick an answer on a decision card. Tapping 发送 in the picture sends the unsent ones at once and starts a turn: they arrive as `{"kind":"message","source":"visualization","text":"看板回复 N 条…","structuredContent":{"board_notes":[…]}}` in `<untrusted-input source="visualization">`; nothing else sends. The picture also saves the notes as its state (a note sent this way carries `"sent":true`), which arrives with the user's next message after a change (and may come again after a resume or compaction) in `<untrusted-input source="visualization">` as `{"path":"…/board.html","state":{"board_notes":[…]}}`; each note has `id`, `tab`, `card` (the title as shown), and `text`; a note on a decision card also has `ref` (its id) and `choice` (the answer picked, or empty), and is answered with `board.mjs answer`. A note sent this way comes again with a later message in the state, same id and `"sent":true`: handle each id once. Read each as the user's words about that card, skipping ids already in `#+HANDLED_NOTES:`, the newest for a card winning. Once handled, run `board.mjs handled <id>…` (it keeps the latest 50); the next picture drops those notes.

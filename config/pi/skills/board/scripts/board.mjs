@@ -1,52 +1,325 @@
 #!/usr/bin/env node
-// Renders the board Markdown as an HTML fragment and prints the path of the file it wrote.
+// Renders the user's Relay Org file (~/Documents/Org/relay.org, archived to archive/relay.org_archive) as an HTML
+// fragment and prints the path of the file it wrote; `ask`, `answer`, `list`, and `rollover` keep the file.
 import { realpathSync } from 'node:fs';
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
-// Board section → tab, in tab order. Other sections stay out of the picture.
+export const FILE = join(homedir(), 'Documents/Org/relay.org');
+
+// Tabs in order, each with what it shows. Only decision cards carry a TODO keyword: NEXT while they wait on the user,
+// so they reach the user's agenda, DONE with :DECISION: once answered, CXLD when withdrawn; the rest are plain headings
+// under the sections Doing, Queued, Later, and Done.
 export const TABS = [
-  ['等用户', '等你', 'light-dark(#dc2626,#f87171)'],
-  ['在做', '在做', 'light-dark(#2563eb,#60a5fa)'],
-  ['排队', '排队', 'light-dark(#6b7280,#9ca3af)'],
-  ['等我', '等我', 'light-dark(#d97706,#fbbf24)'],
-  ['今天做完', '今天做完', 'light-dark(#059669,#34d399)'],
-  ['今天已定（留痕）', '已定', 'light-dark(#6b7280,#9ca3af)'],
+  ['等你', 'light-dark(#dc2626,#f87171)', c => c.keyword === 'NEXT'],
+  ['在做', 'light-dark(#2563eb,#60a5fa)', c => !c.keyword && c.section === 'Doing'],
+  ['排队', 'light-dark(#6b7280,#9ca3af)', c => !c.keyword && c.section === 'Queued'],
+  ['等我', 'light-dark(#d97706,#fbbf24)', c => !c.keyword && c.section === 'Later'],
+  ['今天做完', 'light-dark(#059669,#34d399)', c => !c.keyword && c.section === 'Done'],
+  ['已定', 'light-dark(#6b7280,#9ca3af)', c => c.keyword === 'DONE' && 'DECISION' in c.props],
 ];
+export const SECTIONS = ['Ask', 'Doing', 'Queued', 'Later', 'Done'];
+const KEYWORDS = ['NEXT', 'TODO', 'HOLD', 'DONE', 'CXLD'];
+const PLANNING = /^\s*(CLOSED|SCHEDULED|DEADLINE):/;
 const HISTORY_COLOR = 'light-dark(#7c3aed,#a78bfa)';
 // Latest archive days embedded in the picture, keeping it well under visualize's 5 MB.
 const HISTORY_DAYS = 30;
+// Every decision card has the same three answers.
+export const ANSWERS = ['同意建议', '不同意', '再讲讲'];
 
-const cells = line => line.trim().replace(/^\|/, '').replace(/(?<!\\)\|$/, '').split(/(?<!\\)\|/).map(c => c.trim().replaceAll('\\|', '|').replaceAll('`', ''));
-
-/** Returns `{ updated, handled, sections }`: the 更新 time, the 已收批注 note ids, and, per `## ` section, its table rows as cell arrays (header and rule dropped). */
-export function parseBoard(md) {
-  const sections = {};
-  let updated = '', handled = [], cur = null, header = false;
-  for (const line of md.split('\n')) {
-    const h = line.match(/^##\s+(.+?)\s*$/);
-    if (h) { cur = sections[h[1]] = []; header = false; continue; }
-    const u = line.match(/^更新[:：]\s*(.+?)\s*$/);
-    if (u && !cur) { updated = u[1]; continue; }
-    const n = line.match(/^已收批注[:：](.*)$/);
-    if (n && !cur) { handled = n[1].split(/\s+/).filter(Boolean); continue; }
-    if (!cur || !line.trim().startsWith('|')) continue;
-    if (!header) { header = true; continue; }
-    if (/^\s*\|?[\s:|-]+$/.test(line)) continue;
-    const row = cells(line);
-    if (row[0]) cur.push(row);
-  }
-  return { updated, handled, sections };
+/**
+ * Parses an Org file: `{ keywords, cards }`, the `#+KEY:` values before the first heading and, per heading below
+ * level `top` (1 in relay.org, whose level-1 headings are its sections; 0 in the archive), `{ level, keyword, title,
+ * tags, closed, props, body, section, start, end }`: `closed` the CLOSED timestamp's inside, `section` the level-1
+ * heading above it, and `start`–`end` its subtree's lines. A card's body is its text before any deeper heading.
+ */
+export function parseOrg(text, top = 1) {
+  const keywords = {}, cards = [], lines = text.split('\n');
+  let cur = null, section = '', drawer = null, preamble = true;
+  lines.forEach((line, i) => {
+    const h = /^(\*+)\s+(.*?)(?:\s+(:(?:[^\s:]+:)+))?\s*$/.exec(line);
+    if (h) {
+      const level = h[1].length, k = /^([A-Z]+)(?:\s+(.*))?$/.exec(h[2]);
+      const [keyword, title] = k && KEYWORDS.includes(k[1]) ? [k[1], k[2] ?? ''] : ['', h[2]];
+      for (const c of cards) if (c.end === null && c.level >= level) c.end = i;
+      if (level === 1) section = title;
+      cur = level > top ? { level, keyword, title, tags: (h[3] ?? '').split(':').filter(Boolean), closed: '', props: {}, body: '', section, start: i, end: null } : null;
+      if (cur && cards.some(c => c.end === null && c.level < level && c.level > top)) cur = null;
+      if (cur) cards.push(cur);
+      drawer = null;
+      preamble = false;
+      return;
+    }
+    if (preamble) {
+      const kw = /^#\+(\w+):\s*(.*?)\s*$/.exec(line);
+      if (kw) keywords[kw[1].toUpperCase()] = kw[2];
+    }
+    if (!cur) return;
+    if (drawer) {
+      if (/^\s*:END:\s*$/i.test(line)) drawer = null;
+      else if (drawer === 'PROPERTIES') {
+        const p = /^\s*:([^\s:]+):\s*(.*?)\s*$/.exec(line);
+        if (p) cur.props[p[1].toUpperCase()] = p[2];
+      }
+      return;
+    }
+    // Org reads a property drawer only right after the heading or its planning line.
+    const d = /^\s*:(PROPERTIES|LOGBOOK):\s*$/i.exec(line);
+    if (d && (d[1].toUpperCase() === 'LOGBOOK' || i === cur.start + 1 || (i === cur.start + 2 && cur.planning))) drawer = d[1].toUpperCase();
+    else if (i === cur.start + 1 && PLANNING.test(line)) {
+      cur.planning = true;
+      cur.closed = /CLOSED:\s*\[([^\]]+)\]/.exec(line)?.[1] ?? '';
+    }
+    else cur.body = (cur.body + '\n' + line).trim();
+  });
+  for (const c of cards) if (c.end === null) c.end = lines.length;
+  return { keywords, cards };
 }
 
-/** Returns `[day, rows]` per `## YYYY-MM-DD` archive section, in file order, with the rows of its `### 做完` table. */
-export const parseArchive = md => md.split(/^##\s+(?=\d{4}-\d{2}-\d{2})/m).slice(1).map(chunk => {
-  const [day, ...rest] = chunk.split('\n');
-  return [day.trim(), parseBoard(rest.join('\n').replace(/^###/gm, '##')).sections['做完'] ?? []];
-});
+const pad = n => String(n).padStart(2, '0');
+const ymd = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+/** An Org timestamp's inside, `2026-12-28 Mon 17:40`, or without the time. */
+export const orgStamp = (d, time = true) => `${ymd(d)} ${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d.getDay()]}${time ? ` ${pad(d.getHours())}:${pad(d.getMinutes())}` : ''}`;
+/** The Date of an Org timestamp, with or without its brackets. */
+export function orgDate(ts) {
+  const [, y, m, d, h = 0, min = 0] = /(\d{4})-(\d{2})-(\d{2})(?:\s+[^\s\d\]]+)?(?:\s+(\d{1,2}):(\d{2}))?/.exec(ts);
+  return new Date(y, m - 1, d, h, min);
+}
+
+// One line of Org text: whitespace collapsed, and a body line kept from reading as a heading.
+const one = v => v.replace(/\s+/g, ' ').trim();
+const prop = (k, v) => `${`:${k}:`.padEnd(12)} ${one(v)}`;
+/** The lines of a new heading at `level`. */
+export function cardLines({ level = 2, keyword = '', title, tags = [], closed = '', props = {}, body = '' }) {
+  return [
+    `${'*'.repeat(level)} ${keyword ? keyword + ' ' : ''}${one(title)}${tags.length ? ` :${tags.join(':')}:` : ''}`,
+    ...(closed ? [`CLOSED: [${closed}]`] : []),
+    ':PROPERTIES:', ...Object.entries(props).filter(([, v]) => v).map(([k, v]) => prop(k, v)), ':END:',
+    ...(body ? [one(body).replace(/^\*/, ' *')] : []),
+  ];
+}
+
+/** Sets (or adds, after the other keywords) a `#+KEY:` line. */
+function setKeyword(lines, key, value) {
+  const first = lines.findIndex(l => /^\*+\s/.test(l)), head = first < 0 ? lines.length : first;
+  const re = new RegExp(`^#\\+${key}:`, 'i'), i = lines.slice(0, head).findIndex(l => re.test(l));
+  if (i >= 0) lines[i] = `#+${key}: ${value}`;
+  else lines.splice(lines.slice(0, head).findLastIndex(l => /^#\+/.test(l)) + 1, 0, `#+${key}: ${value}`);
+}
+const touch = (lines, now) => setKeyword(lines, 'UPDATED', `${ymd(now)} ${pad(now.getHours())}:${pad(now.getMinutes())}`);
+
+// Where the property drawer of the heading whose lines are `own` starts, as Org reads it (right after the heading or
+// its planning line), or -1.
+function drawerAt(own) {
+  const i = PLANNING.test(own[1] ?? '') ? 2 : 1;
+  return /^\s*:PROPERTIES:\s*$/i.test(own[i] ?? '') ? i : -1;
+}
+// Inserts properties into that drawer, adding the drawer when it has none.
+function addProps(own, entries) {
+  const at = drawerAt(own);
+  if (at < 0) own.splice(PLANNING.test(own[1] ?? '') ? 2 : 1, 0, ':PROPERTIES:', ...entries, ':END:');
+  else own.splice(own.findIndex((l, j) => j > at && /^\s*:END:\s*$/i.test(l)), 0, ...entries);
+}
+// Puts CLOSED first on the heading's planning line, adding the line when it has none.
+function close(own, ts) {
+  if (PLANNING.test(own[1] ?? '')) own[1] = `CLOSED: [${ts}] ${own[1].trim()}`;
+  else own.splice(1, 0, `CLOSED: [${ts}]`);
+}
+
+// The line after a section's last line, for a new card; an error names a missing section.
+function sectionEnd(lines, name) {
+  const start = lines.findIndex(l => new RegExp(`^\\*\\s+${name}\\s*$`).test(l));
+  if (start < 0) throw new Error(`relay.org has no "* ${name}" heading`);
+  let end = start + 1;
+  while (end < lines.length && !/^\*\s/.test(lines[end])) end++;
+  while (end > start + 1 && !lines[end - 1].trim()) end--;
+  return end;
+}
+
+const norm = t => t.replace(/[\s\p{P}\p{S}]/gu, '').toLowerCase();
+const pairs = t => new Set(Array.from({ length: Math.max(t.length - 1, 0) }, (_, i) => t.slice(i, i + 2)));
+/** Whether two titles look like the same matter: one contains the other, or they share half their character pairs. */
+export function similar(a, b) {
+  const x = norm(a), y = norm(b);
+  if (!x || !y) return false;
+  if (x.includes(y) || y.includes(x)) return true;
+  const px = pairs(x), py = pairs(y);
+  let shared = 0;
+  for (const g of px) if (py.has(g)) shared++;
+  return 2 * shared / (px.size + py.size) >= 0.5;
+}
+
+/** The next card id of the day: the letter (P a decision card, C any other), the date, a number. */
+export function nextId(text, letter, now) {
+  const prefix = `${letter}${String(now.getFullYear()).slice(2)}${pad(now.getMonth() + 1)}${pad(now.getDate())}-`;
+  const taken = [...text.matchAll(new RegExp(prefix + '(\\d+)', 'g'))].map(m => Number(m[1]));
+  return prefix + (Math.max(0, ...taken) + 1);
+}
+
+/**
+ * Adds a NEXT card under Ask and returns `{ org, id, similar }`: the new file, the card's id (P, the date, a number),
+ * and the cards with a like title already decided (in relay.org or the archive) or pending, as text lines.
+ */
+export function ask(org, archive, { title, recommend, unverified, note = '', tag = [] }, now = new Date()) {
+  const missing = Object.entries({ title, recommend, unverified }).filter(([, v]) => !v?.trim()).map(([k]) => '--' + k);
+  if (missing.length) throw new Error(`ask needs --title, --recommend, and --unverified (write 无 when nothing is unverified); missing ${missing.join(', ')}`);
+  if (tag.some(t => !/^[\p{L}\p{N}_@#%]+$/u.test(t))) throw new Error('a --tag is letters, digits, _, @, #, or % only');
+  const id = nextId(org + archive, 'P', now);
+  const seen = [...parseOrg(org).cards, ...parseOrg(archive, 0).cards]
+    .filter(c => (c.keyword === 'NEXT' || 'DECISION' in c.props) && similar(c.title, title))
+    .map(c => c.keyword === 'NEXT' ? `等你 ${c.props.CARD ?? ''} | ${c.title}` : `${c.closed.slice(0, 10)} 已定 | ${c.title} | ${c.props.DECISION}`);
+  const lines = org.split('\n');
+  lines.splice(sectionEnd(lines, 'Ask'), 0, ...cardLines({
+    keyword: 'NEXT', title, tags: tag, body: note,
+    props: { CARD: id, CREATED: `[${orgStamp(now)}]`, UNVERIFIED: unverified, RECOMMEND: recommend },
+  }));
+  touch(lines, now);
+  return { org: lines.join('\n'), id, similar: seen };
+}
+
+/** Turns NEXT card `id` into DONE: what was decided, CLOSED, and the user's words in the state change's note. */
+export function answer(org, id, { option, text = '' }, now = new Date()) {
+  const card = parseOrg(org).cards.find(c => c.keyword === 'NEXT' && c.props.CARD === id);
+  if (!card) throw new Error(`no pending card ${id}; see board.mjs list`);
+  if (!option && !text.trim()) throw new Error(`answer needs --option (one of ${ANSWERS.join(', ')}) or --text`);
+  if (option && !ANSWERS.includes(option)) throw new Error(`--option must be one of ${ANSWERS.join(', ')}`);
+  const decided = [option === '同意建议' ? `同意建议：${card.props.RECOMMEND}` : option, text.trim()].filter(Boolean).join('；');
+  const ts = orgStamp(now), lines = org.split('\n'), own = lines.slice(card.start, card.end);
+  own[0] = own[0].replace(/^(\*+) NEXT\b/, '$1 DONE');
+  close(own, ts);
+  addProps(own, [prop('DECISION', decided)]);
+  // The state change goes first into the LOGBOOK after the properties, as Org writes it.
+  const at = drawerAt(own), end = own.findIndex((l, j) => j > at && /^\s*:END:\s*$/i.test(l));
+  // The user's words keep their lines, indented under the entry as an Org note is; a line that would close or open a
+  // drawer gets Org's comma escape.
+  const words = `原话「${text.trim() || option}」`.split('\n').map(l => l.trim()).filter(Boolean).map(l => '  ' + l.replace(/^(?=:[\w-]+:\s*$)/, ','));
+  const note = [`- State ${'"DONE"'.padEnd(12)} from ${'"NEXT"'.padEnd(12)} [${ts}] \\\\`, ...words];
+  if (/^\s*:LOGBOOK:\s*$/i.test(own[end + 1] ?? '')) own.splice(end + 2, 0, ...note);
+  else own.splice(end + 1, 0, ':LOGBOOK:', ...note, ':END:');
+  lines.splice(card.start, card.end - card.start, ...own);
+  touch(lines, now);
+  return lines.join('\n');
+}
+
+/** The pending decision cards, one line each: id, what to decide, the recommendation. */
+export const listPending = org => parseOrg(org).cards.filter(c => c.keyword === 'NEXT')
+  .map(c => `${c.props.CARD ?? '(no id)'}  ${c.title}  建议：${c.props.RECOMMEND ?? c.props.STATUS ?? ''}`).join('\n');
+
+export const PLAIN = ['Doing', 'Queued', 'Later'];
+const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const due = d => {
+  if (!DATE.test(d) || ymd(orgDate(d)) !== d) throw new Error('--due is a date, YYYY-MM-DD');
+  // Inactive, so it stays out of the agenda.
+  return `[${orgStamp(orgDate(d), false)}]`;
+};
+
+/** Adds a plain card under Doing, Queued, or Later and returns `{ org, id }`. */
+export function addCard(org, archive, section, { title, status = '', note = '', tag = [], due: when = '' }, now = new Date()) {
+  if (!PLAIN.includes(section)) throw new Error(`card add takes one of ${PLAIN.join(', ')}`);
+  if (!title?.trim()) throw new Error('card add needs --title');
+  // Org would read a leading keyword as the card's TODO state.
+  if (KEYWORDS.includes(title.trim().split(/\s/)[0])) throw new Error(`a --title cannot start with ${KEYWORDS.join(', ')}`);
+  if (tag.some(t => !/^[\p{L}\p{N}_@#%]+$/u.test(t))) throw new Error('a --tag is letters, digits, _, @, #, or % only');
+  const id = nextId(org + archive, 'C', now), lines = org.split('\n');
+  lines.splice(sectionEnd(lines, section), 0, ...cardLines({ title, tags: tag, body: note, props: { CARD: id, STATUS: status, DUE: when && due(when) } }));
+  touch(lines, now);
+  return { org: lines.join('\n'), id };
+}
+
+// Sets a property in the drawer of the heading whose lines are `own`, replacing its value or adding it.
+function setProp(own, key, value) {
+  const at = drawerAt(own);
+  if (at < 0) return addProps(own, [prop(key, value)]);
+  const end = own.findIndex((l, j) => j > at && /^\s*:END:\s*$/i.test(l));
+  const i = own.findIndex((l, j) => j > at && j < end && new RegExp(`^\\s*:${key}:`, 'i').test(l));
+  if (i >= 0) own[i] = prop(key, value); else own.splice(end, 0, prop(key, value));
+}
+
+/**
+ * Changes plain card `id`: its status, its note (the body text before any deeper heading), its due date, and its
+ * section (`to`, or Done with `done`, which also stamps :FINISHED:).
+ */
+export function setCard(org, id, { status, note, due: when, to, done = false }, now = new Date()) {
+  const card = parseOrg(org).cards.find(c => !c.keyword && c.props.CARD === id);
+  if (!card) throw new Error(`no card ${id}; see board.mjs card list`);
+  if (to !== undefined && !PLAIN.includes(to)) throw new Error(`--to takes one of ${PLAIN.join(', ')}`);
+  const lines = org.split('\n'), own = lines.splice(card.start, card.end - card.start);
+  if (status !== undefined) setProp(own, 'STATUS', status);
+  if (when !== undefined) setProp(own, 'DUE', due(when));
+  if (done) setProp(own, 'FINISHED', `[${orgStamp(now)}]`);
+  if (note !== undefined) {
+    let from = drawerAt(own) < 0 ? (PLANNING.test(own[1] ?? '') ? 2 : 1) : own.findIndex((l, j) => j > drawerAt(own) && /^\s*:END:\s*$/i.test(l)) + 1;
+    while (/^\s*:LOGBOOK:\s*$/i.test(own[from] ?? '')) from = own.findIndex((l, j) => j > from && /^\s*:END:\s*$/i.test(l)) + 1;
+    let stop = from;
+    while (stop < own.length && !/^\*+\s/.test(own[stop])) stop++;
+    own.splice(from, stop - from, ...(note.trim() ? [one(note).replace(/^\*/, ' *')] : []));
+  }
+  lines.splice(done || to ? sectionEnd(lines, done ? 'Done' : to) : card.start, 0, ...own);
+  touch(lines, now);
+  return lines.join('\n');
+}
+
+/** Turns NEXT card `id` into CXLD: a question withdrawn. */
+export function withdraw(org, id, now = new Date()) {
+  const card = parseOrg(org).cards.find(c => c.keyword === 'NEXT' && c.props.CARD === id);
+  if (!card) throw new Error(`no pending card ${id}; see board.mjs list`);
+  const lines = org.split('\n'), own = lines.slice(card.start, card.end);
+  own[0] = own[0].replace(/^(\*+) NEXT\b/, '$1 CXLD');
+  close(own, orgStamp(now));
+  lines.splice(card.start, card.end - card.start, ...own);
+  touch(lines, now);
+  return lines.join('\n');
+}
+
+/** Appends handled card-note ids to `#+HANDLED_NOTES:`, keeping the latest 50. */
+export function markHandled(org, ids, now = new Date()) {
+  const lines = org.split('\n'), had = (parseOrg(org).keywords.HANDLED_NOTES ?? '').split(/\s+/).filter(Boolean);
+  const all = [...had, ...ids];
+  setKeyword(lines, 'HANDLED_NOTES', all.filter((i, n) => all.lastIndexOf(i) === n).slice(-50).join(' '));
+  touch(lines, now);
+  return lines.join('\n');
+}
+
+/** The plain cards, one line each: id, section, title, status. */
+export const listCards = org => parseOrg(org).cards.filter(c => !c.keyword)
+  .map(c => `${c.props.CARD ?? '(no id)'}  ${c.section}  ${c.title}  ${c.props.STATUS ?? ''}`).join('\n');
+
+/**
+ * Archives, as `org-archive-subtree` does, the cards finished before today: answered or withdrawn decision cards (by
+ * CLOSED) and the cards under Done (by :FINISHED:). Returns `{ org, archived }`, the new relay.org and the text to
+ * append to the archive. A finished card without its time gets now, so it goes the next day.
+ */
+export function rollover(org, now = new Date()) {
+  const { cards } = parseOrg(org), lines = org.split('\n'), today = ymd(now), out = [];
+  for (const card of [...cards].reverse()) {
+    const done = card.keyword === 'DONE' || card.keyword === 'CXLD', finished = !card.keyword && card.section === 'Done';
+    if (!done && !finished) continue;
+    const when = done ? card.closed : card.props.FINISHED?.replace(/^[[<]|[\]>]$/g, '') ?? '';
+    if (!when) {
+      const own = lines.slice(card.start, card.end);
+      if (done) close(own, orgStamp(now)); else addProps(own, [prop('FINISHED', `[${orgStamp(now)}]`)]);
+      lines.splice(card.start, card.end - card.start, ...own);
+      continue;
+    }
+    if (when.slice(0, 10) >= today) continue;
+    const own = lines.splice(card.start, card.end - card.start).map(l => /^\*+\s/.test(l) ? l.slice(card.level - 1) : l);
+    addProps(own, [prop('ARCHIVE_TIME', orgStamp(now)), prop('ARCHIVE_FILE', '~/Documents/Org/relay.org'), prop('ARCHIVE_OLPATH', card.section),
+      prop('ARCHIVE_CATEGORY', 'relay'), ...(card.keyword ? [prop('ARCHIVE_TODO', card.keyword)] : [])]);
+    out.unshift(own.join('\n').replace(/\n*$/, '\n'));
+  }
+  return { org: lines.join('\n'), archived: out.join('\n') };
+}
+
+/** Where relay.org archives to: its `#+ARCHIVE:` location, else Org's default beside it. */
+export const archivePath = (file, org) => join(dirname(file), (parseOrg(org).keywords.ARCHIVE ?? '%s_archive::').split('::')[0].replace('%s', basename(file)));
+
+/** The 发送 follow-up: how many replies, then a line per note: the card, and the answer picked and/or the words written. */
+export function replyPrompt(notes) {
+  return '看板回复 ' + notes.length + ' 条\n' + notes.map(function (n) { return n.card + '：' + [n.choice, n.text.replace(/\s*\n\s*/g, ' ')].filter(Boolean).join('；'); }).join('\n');
+}
 
 export const escapeHtml = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
@@ -57,17 +330,29 @@ export function defaultTab(data) {
   return data['等你']?.length ? '等你' : '在做';
 }
 
-export function renderBoard(md, archive = '') {
-  const { updated, handled, sections } = parseBoard(md);
+export function renderBoard(org, archive = '') {
+  const { keywords, cards } = parseOrg(org);
+  const handled = (keywords.HANDLED_NOTES ?? '').split(/\s+/).filter(Boolean), updated = keywords.UPDATED ?? '';
   const data = {}, colors = {};
-  const twoCols = rows => rows.map(r => [r[0], r[1] ?? '']);
-  for (const [section, tab, color] of TABS) {
-    data[tab] = twoCols(sections[section] ?? []);
+  for (const [tab, color, shows] of TABS) {
+    // A decision card: [what to decide, '', id, recommendation, not verified]; the other cards: [title, status or
+    // decision]. Bodies (internal notes) stay out.
+    data[tab] = cards.filter(shows).map(c => c.keyword === 'NEXT' && c.props.CARD
+      ? [c.title, '', c.props.CARD, c.props.RECOMMEND ?? '', c.props.UNVERIFIED ?? '']
+      : [c.title, [c.props.DECISION ?? c.props.STATUS, c.section === 'Later' && c.props.DUE && `${c.props.DUE.slice(6, 11)} 再查`].filter(Boolean).join(' · ')]);
     colors[tab] = color;
   }
-  const days = parseArchive(archive).slice(0, HISTORY_DAYS);
-  if (days.length) {
-    data['历史'] = days.map(([day, rows]) => [day, twoCols(rows)]);
+  // 历史: the archived Done cards by the day they finished, newest first, labelled by the old board's day when kept.
+  const days = {}, labels = {};
+  for (const c of parseOrg(archive, 0).cards) {
+    if (c.keyword || c.props.ARCHIVE_OLPATH !== 'Done' || !c.props.FINISHED) continue;
+    const day = c.props.FINISHED.slice(1, 11);
+    (days[day] ??= []).push([c.title, c.props.STATUS ?? '']);
+    labels[day] ??= c.props.BOARD_DAY ?? day;
+  }
+  const history = Object.keys(days).sort().reverse().slice(0, HISTORY_DAYS);
+  if (history.length) {
+    data['历史'] = history.map(day => [labels[day], days[day]]);
     colors['历史'] = HISTORY_COLOR;
   }
   const shown = updated.replace(/^\d{4}-/, '');
@@ -93,6 +378,17 @@ export function renderBoard(md, archive = '') {
   .bd .note textarea{display:block;width:123.077%;transform:scale(.8125);transform-origin:0 0;box-sizing:border-box;padding:6px 10px;border-radius:10px;font:16px/1.35 -apple-system,system-ui,sans-serif;color:inherit;background:var(--background,light-dark(#fff,#111827));border:1px solid var(--border,light-dark(#e5e7eb,#374151));resize:none;overflow:hidden}
   .bd .note .go{flex:none;width:22px;height:22px;margin-bottom:3px;padding:0;border:none;border-radius:0;display:flex;align-items:center;justify-content:center;background:none;color:var(--foreground,light-dark(#1f2937,#e5e7eb))}
   .bd .note .go:disabled{color:var(--muted-foreground,light-dark(#6b7280,#9ca3af));opacity:.5;cursor:default}
+  .bd .rec,.bd .unv{margin-top:3px;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
+  .bd .unv{color:light-dark(#b45309,#fbbf24)}
+  .bd .unv.none{margin-top:1px;font-size:11px;color:var(--muted-foreground,light-dark(#6b7280,#9ca3af))}
+  .bd .head{display:flex;align-items:flex-start;gap:4px}
+  .bd .head>:first-child{flex:1;min-width:0}
+  .bd .opts{display:flex;flex:none;margin:-6px -8px -4px 0}
+  .bd .opts button{width:32px;height:30px;padding:0;display:flex;align-items:center;justify-content:center;border:none;border-radius:8px;background:none;color:var(--muted-foreground,light-dark(#9ca3af,#6b7280))}
+  .bd .opts button.picked{color:var(--foreground,light-dark(#1f2937,#e5e7eb));background:var(--border,light-dark(#e5e7eb,#374151))}
+  .bd .legend{margin-top:6px;font-size:10px;opacity:.7;justify-content:flex-end;gap:8px}
+  .bd .legend span{display:inline-flex;align-items:center;gap:1px}
+  .bd .legend svg{width:10px;height:10px}
   .bd .two>*{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:1;overflow:hidden}
 </style>
 <div class="bd" id="board-root">
@@ -101,6 +397,8 @@ export function renderBoard(md, archive = '') {
     <span class="mut" style="font-size:11px;white-space:nowrap">${escapeHtml(shown)}</span>
   </div>
   <div id="list"></div>
+  <div id="send" style="display:none;justify-content:flex-end;align-items:center;gap:8px;margin-top:2px"><span class="mut" style="font-size:12px"></span><button style="font-size:13px;color:var(--foreground,light-dark(#1f2937,#e5e7eb))"></button></div>
+  <div id="legend" class="legend mut" style="display:none"></div>
   <div id="note-err" class="mut" style="font-size:12px;margin-top:8px" hidden>批注存不住</div>
   <script>
   (function(){
@@ -112,7 +410,7 @@ export function renderBoard(md, archive = '') {
     var handled=${scriptJson(handled)};
     var batch=Date.now().toString(36)+Math.random().toString(36).slice(2,6),seq=0,notes={};
     var saved=window.openai&&window.openai.widgetState&&window.openai.widgetState.modelContent,done=false;
-    (saved&&saved.board_notes||[]).forEach(function(n){if(handled.indexOf(n.id)<0)notes[n.tab+'\\n'+n.card]=n;else done=true;});
+    (saved&&saved.board_notes||[]).forEach(function(n){if(handled.indexOf(n.id)<0)notes[n.ref||n.tab+'\\n'+n.card]=n;else done=true;});
     // A save the host refuses (no persistence, over 16 KiB) is undone and shown as 批注存不住.
     function save(undo){
       var all=Object.keys(notes).map(function(key){return notes[key];});
@@ -120,6 +418,36 @@ export function renderBoard(md, archive = '') {
         .then(function(){document.getElementById('note-err').hidden=true;},function(){if(undo)undo();document.getElementById('note-err').hidden=false;});
     }
     if(done)save();
+    // 发送 hands the unsent notes to the assistant at once as a follow-up, and only that tap sends; hosts without
+    // follow-ups never show it. The saved state stays as the fallback, its notes marked sent once they went out, so a
+    // copy arriving with a later message is known for one.
+    var replyPrompt=${replyPrompt};
+    var sendBar=document.getElementById('send'),sendMsg=sendBar.querySelector('span'),sendBtn=sendBar.querySelector('button');
+    var canSend=!!(window.openai&&typeof window.openai.sendFollowUpMessage==='function');
+    function unsent(){return Object.keys(notes).map(function(key){return notes[key];}).filter(function(n){return !n.sent;});}
+    function bar(){
+      var n=unsent().length;
+      sendBar.style.display=canSend&&(n||sendMsg.textContent)?'flex':'none';
+      sendBtn.hidden=!n;sendBtn.textContent='发送 '+n+' 条';
+    }
+    sendBtn.onclick=function(e){
+      e.stopPropagation();
+      // The host sends only within the tap's user activation, silently otherwise; without one, nothing is marked sent.
+      if(!(navigator.userActivation&&navigator.userActivation.isActive)){sendMsg.textContent='没发出去，再点一次';return bar();}
+      // An open note box counts as confirmed, as Enter would.
+      var open=list.querySelector('.note');if(open)open.commit();
+      var batch=unsent();
+      if(!batch.length)return bar();
+      window.openai.sendFollowUpMessage({prompt:replyPrompt(batch),title:'提交看板回复',context:{board_notes:batch}});
+      batch.forEach(function(n){n.sent=true;});
+      save();sendMsg.textContent='已发送 '+batch.length+' 条';bar();
+    };
+    // The three answers of a decision card, drawn as marks: ✓ agree, ✗ disagree, ? tell me more.
+    var ANSWERS=${scriptJson(ANSWERS)};
+    var PATHS={'同意建议':'M3 8.5 6.5 12 13 4.5','不同意':'M4 4l8 8M12 4l-8 8','再讲讲':'M5.5 6a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .8-1 1.5V11M8 13.5v.01'};
+    function icon(a){return '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="'+PATHS[a]+'"/></svg>';}
+    var legend=document.getElementById('legend');
+    legend.innerHTML=ANSWERS.map(function(a){return '<span>'+icon(a)+a+'</span>';}).join('');
     var tabs=document.getElementById('tabs'),list=document.getElementById('list'),cur=${scriptJson(defaultTab(data))};
     function draw(){
       tabs.innerHTML='';
@@ -132,7 +460,11 @@ export function renderBoard(md, archive = '') {
         tabs.appendChild(b);
       });
       list.innerHTML='';
-      if(cur!=='历史'){data[cur].forEach(function(r){list.appendChild(card(r,cur));});return;}
+      // A small faint legend of the marks at the bottom right, under 发送, while decision cards show.
+      legend.style.display=cur!=='历史'&&data[cur].some(function(r){return r[2];})?'flex':'none';
+      if(cur!=='历史'){
+        data[cur].forEach(function(r){list.appendChild(card(r,cur));});return;
+      }
       // One collapsed line per day, then one per item that opens to its status; days past the first 7 wait behind 更多.
       var dets=data[cur].map(function(d,i){
         var det=document.createElement('details');det.hidden=i>=7;
@@ -154,16 +486,42 @@ export function renderBoard(md, archive = '') {
         list.appendChild(more);
       }
     }
+    // Keeps a card's note: its text and, on a decision card (r[2] its id), the option picked; a new id per change, none
+    // when both are empty. A refused save restores the note before.
+    function put(key,r,k,patch,mark){
+      var prev=notes[key],n={id:batch+'-'+(++seq),tab:k,card:r[0],text:prev?prev.text:''};
+      if(r[2]){n.ref=r[2];n.choice=prev&&prev.choice||'';}
+      for(var f in patch)n[f]=patch[f];
+      if(n.text||n.choice)notes[key]=n;else delete notes[key];
+      sendMsg.textContent='';mark();bar();save(function(){if(prev)notes[key]=prev;else delete notes[key];mark();bar();});
+    }
     function card(r,k){
-      var key=k+'\\n'+r[0];
+      var key=r[2]||k+'\\n'+r[0];
       var d=document.createElement('div');d.className='card';d.style.borderLeftColor=colors[k];
       var t=document.createElement('div');t.style.fontWeight='600';t.textContent=r[0];
-      d.appendChild(t);
+      var opts=[];
+      if(r[2]){
+        // The answers sit as three light marks at the right of the title, named on hover or long press; the content
+        // leads below: what is not verified (a faint 无, else in the warning tone), then the recommendation.
+        var h=document.createElement('div');h.className='head';h.appendChild(t);d.appendChild(h);
+        var o=document.createElement('div');o.className='opts';h.appendChild(o);
+        opts=ANSWERS.map(function(a){
+          var b=document.createElement('button');b.innerHTML=icon(a);b.title=a;b.setAttribute('aria-label',a);b.dataset.label=a;o.appendChild(b);
+          // A tap picks the answer; tapping the picked one again keeps it, so a double tap cannot clear the pick.
+          b.onclick=function(e){e.stopPropagation();if(!notes[key]||notes[key].choice!==a)put(key,r,k,{choice:a},mark);};
+          return b;
+        });
+        var u=document.createElement('div');u.className=r[4]==='无'?'unv none':'unv';u.textContent='还没验证：'+r[4];d.appendChild(u);
+        var c=document.createElement('div');c.className='rec';c.textContent='建议：'+r[3];d.appendChild(c);
+      }else d.appendChild(t);
       // 已定 keeps each card to two lines (事, then what was decided) until it is tapped open.
       if(k==='已定'){d.className+=' two';d.dataset.two='1';}
       if(r[1]){var s=document.createElement('div');s.className='sub';s.textContent=r[1];d.appendChild(s);}
       var line=document.createElement('div');line.className='sub';d.appendChild(line);
-      function mark(){line.textContent=notes[key]?'✎ '+notes[key].text:'';line.hidden=!line.textContent;}
+      function mark(){
+        line.textContent=notes[key]&&notes[key].text?'✎ '+notes[key].text:'';line.hidden=!line.textContent;
+        opts.forEach(function(b){b.className=notes[key]&&notes[key].choice===b.dataset.label?'picked':'';});
+      }
       mark();
       // A tap opens the card's note box (one at a time), focused with any note selected, except in 已定, where a tap is
       // mostly for reading the card in full; another tap closes it.
@@ -183,8 +541,7 @@ export function renderBoard(md, archive = '') {
       var d=f.parentNode;f.remove();if(d.dataset.two)d.classList.add('two');
     }
     document.getElementById('board-root').addEventListener('click',function(e){if(!e.target.closest('.card'))close();});
-    // Enter (Shift+Enter for a new line) or ✓ keeps the text as the card's note under a new id, or drops the note when empty;
-    // ✓ fades when there is no change to keep.
+    // Enter (Shift+Enter for a new line) or ✓ keeps the text as the card's note; ✓ fades when there is no change to keep.
     function editor(r,k,key,mark){
       var f=document.createElement('div');f.className='note';
       f.onclick=function(e){e.stopPropagation();};
@@ -194,14 +551,10 @@ export function renderBoard(md, archive = '') {
       ok.innerHTML='<svg width="15" height="15" viewBox="0 0 15 15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 8 6 11.5 12.5 4"/></svg>';
       function commit(){
         var text=ta.value.trim();
-        if(text!==was){
-          var prev=notes[key];
-          if(text)notes[key]={id:batch+'-'+(++seq),tab:k,card:r[0],text:text};else delete notes[key];
-          mark();save(function(){if(prev)notes[key]=prev;else delete notes[key];mark();});
-        }
+        if(text!==was)put(key,r,k,{text:text},mark);
         close();
       }
-      ok.onclick=commit;
+      ok.onclick=commit;f.commit=commit;
       var shift=false;
       ta.onkeydown=function(e){
         shift=e.key==='Enter'&&e.shiftKey;
@@ -221,7 +574,7 @@ export function renderBoard(md, archive = '') {
       f.appendChild(w);f.appendChild(ok);
       return f;
     }
-    draw();
+    draw();bar();
   })();
   </script>
 </div>
@@ -229,14 +582,68 @@ export function renderBoard(md, archive = '') {
 }
 
 async function main() {
-  const { values } = parseArgs({
+  const { values, positionals: [command, ...args] } = parseArgs({
+    allowPositionals: true,
     options: {
-      board: { type: 'string', default: join(homedir(), '.config/pi/tape/memory/board.md') },
+      file: { type: 'string', default: FILE },
       out: { type: 'string' },
+      title: { type: 'string' }, recommend: { type: 'string' }, unverified: { type: 'string' }, status: { type: 'string' },
+      note: { type: 'string' }, tag: { type: 'string', multiple: true }, due: { type: 'string' }, to: { type: 'string' },
+      option: { type: 'string' }, text: { type: 'string' },
     },
   });
-  const archive = await readFile(join(dirname(values.board), 'board-archive.md'), 'utf8').catch(e => { if (e.code === 'ENOENT') return ''; throw e; });
-  const html = renderBoard(await readFile(values.board, 'utf8'), archive);
+  const shape = { '': 0, ask: 0, answer: 1, withdraw: 1, list: 0, rollover: 0, card: [1, 2], handled: -1 }[command ?? ''];
+  const [verb, id] = args;
+  if (shape === undefined || (command === 'card' ? !({ add: 2, set: 2, done: 2, list: 1 })[verb] || args.length !== { add: 2, set: 2, done: 2, list: 1 }[verb] : shape < 0 ? !args.length : args.length !== shape)
+    || (command === 'ask' && values.option)) {
+    throw new Error('usage: board.mjs [--out <file>]\n'
+      + '  | ask --title … --recommend … --unverified … [--note …] [--tag …] | answer <id> [--option 同意建议|不同意|再讲讲] [--text …] | withdraw <id> | list\n'
+      + '  | card add Doing|Queued|Later --title … [--status …] [--note …] [--tag …] [--due YYYY-MM-DD] | card set <id> [--status …] [--note …] [--due …] [--to Doing|Queued|Later] | card done <id> [--status …] | card list\n'
+      + '  | handled <note id>… | rollover\n'
+      + 'ask only for what the user can answer now and work cannot go on without; what waits on another result goes under Doing.');
+  }
+  const org = await readFile(values.file, 'utf8'), archiveFile = archivePath(values.file, org);
+  const archive = await readFile(archiveFile, 'utf8').catch(e => { if (e.code === 'ENOENT') return ''; throw e; });
+  const tag = values.tag ?? [];
+  if (command === 'list') return console.log(listPending(org));
+  if (command === 'ask') {
+    const added = ask(org, archive, { ...values, tag });
+    await writeFile(values.file, added.org);
+    console.log(added.id);
+    if (added.similar.length) console.log(`Like-titled cards, decided or pending; do not ask again what is decided:\n${added.similar.map(l => '  ' + l).join('\n')}`);
+    return;
+  }
+  if (command === 'answer') {
+    await writeFile(values.file, answer(org, args[0], { option: values.option, text: values.text }));
+    return console.log(`${args[0]} is DONE`);
+  }
+  if (command === 'withdraw') {
+    await writeFile(values.file, withdraw(org, args[0]));
+    return console.log(`${args[0]} is CXLD`);
+  }
+  if (command === 'card') {
+    if (verb === 'list') return console.log(listCards(org));
+    if (verb === 'add') {
+      const added = addCard(org, archive, id, { ...values, tag });
+      await writeFile(values.file, added.org);
+      return console.log(added.id);
+    }
+    await writeFile(values.file, setCard(org, id, { status: values.status, note: values.note, due: values.due, to: values.to, done: verb === 'done' }));
+    return console.log(verb === 'done' ? `${id} is in Done` : `${id} changed`);
+  }
+  if (command === 'handled') {
+    await writeFile(values.file, markHandled(org, args));
+    return console.log(`${args.length} marked handled`);
+  }
+  if (command === 'rollover') {
+    const rolled = rollover(org);
+    // The archive first: a failure leaves the cards in relay.org rather than nowhere.
+    if (rolled.archived) await writeFile(archiveFile, (archive || `#    -*- mode: org -*-\n\n\nArchived entries from file ${values.file}\n\n\n`).replace(/\n*$/, '\n\n') + rolled.archived);
+    await writeFile(values.file, rolled.org);
+    return console.log(`${(rolled.archived.match(/^\* /gm) ?? []).length} archived to ${archiveFile}`);
+  }
+  const html = renderBoard(org, archive);
+
   const out = values.out ? resolve(values.out) : join(await mkdtemp(join(tmpdir(), 'board-')), 'board.html');
   await writeFile(out, html);
   console.log(out);
