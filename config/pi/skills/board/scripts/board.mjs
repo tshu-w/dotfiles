@@ -316,9 +316,16 @@ export function rollover(org, now = new Date()) {
 /** Where relay.org archives to: its `#+ARCHIVE:` location, else Org's default beside it. */
 export const archivePath = (file, org) => join(dirname(file), (parseOrg(org).keywords.ARCHIVE ?? '%s_archive::').split('::')[0].replace('%s', basename(file)));
 
-/** The 发送 follow-up: how many replies, then a line per note: the card, and the answer picked and/or the words written. */
+/**
+ * The 发送 follow-up as it shows in the conversation: a line per note, the mark of the answer picked (✓ ✗ ?, else ·),
+ * the card's title cut to 24 characters, and the words written on one line.
+ */
 export function replyPrompt(notes) {
-  return '看板回复 ' + notes.length + ' 条\n' + notes.map(function (n) { return n.card + '：' + [n.choice, n.text.replace(/\s*\n\s*/g, ' ')].filter(Boolean).join('；'); }).join('\n');
+  return notes.map(function (n) {
+    var mark = { '同意建议': '✓', '不同意': '✗', '再讲讲': '?' }[n.choice] || '·', title = Array.from(n.card);
+    var text = n.text.replace(/\s*\n\s*/g, ' ');
+    return mark + ' ' + (title.length > 24 ? title.slice(0, 24).join('') + '…' : n.card) + (text ? '：' + text : '');
+  }).join('\n');
 }
 
 export const escapeHtml = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);

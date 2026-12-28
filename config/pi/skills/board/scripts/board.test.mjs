@@ -196,8 +196,10 @@ test('keeps card notes only in the visual\'s saved state, dropping the ids alrea
 });
 
 test('sends the unsent notes as one follow-up, only from 发送, and only where the host has follow-ups', () => {
-  assert.equal(replyPrompt([{ card: '推不推 </script>', choice: '同意建议', text: '' }, { card: '标签', choice: '', text: '先放着\n再说' }]),
-    '看板回复 2 条\n推不推 </script>：同意建议\n标签：先放着 再说');
+  assert.equal(replyPrompt([
+    { card: '推不推 </script>', choice: '同意建议', text: '' }, { card: '改不改', choice: '不同意', text: '要 B' }, { card: '再说', choice: '再讲讲', text: '' },
+    { card: '标签', choice: '', text: '先放着\n再说' }, { card: '一二三四五六七八九十一二三四五六七八九十一二三四五', choice: '同意建议', text: '' },
+  ]), '✓ 推不推 </script>\n✗ 改不改：要 B\n? 再说\n· 标签：先放着 再说\n✓ 一二三四五六七八九十一二三四五六七八九十一二三四…');
   const script = scriptOf(renderBoard(RELAY));
   assert.equal(script.match(/sendFollowUpMessage\(/g).length, 1);
   assert.match(script, /sendBtn\.onclick=function\(e\)\{\n\s*e\.stopPropagation\(\);\n.*\n\s*if\(!\(navigator\.userActivation&&navigator\.userActivation\.isActive\)\)\{[^\n]*(\n.*){2}\n\s*var batch=unsent\(\);\n\s*if\(!batch\.length\)return bar\(\);\n\s*window\.openai\.sendFollowUpMessage\(\{prompt:replyPrompt\(batch\),title:'提交看板回复',context:\{board_notes:batch\}\}\);/);
