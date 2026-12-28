@@ -380,18 +380,18 @@ test("bounds only the target tool result with exact UTF-8 head, omission count a
   const boundary = "中".repeat(16384);
   assert.equal(prepareSteps(pair("echo", boundary))[1].text, boundary);
   assert.equal(prepareSteps(pair("echo", boundary + "!"))[1].text,
-    "中".repeat(8187) + "\n\n[Pi omitted 30 bytes]\n\n" + "中".repeat(8187) + "!");
+    "中".repeat(8181) + "\n<truncated 66 of 49153 bytes from the middle of the output>\n" + "中".repeat(8181) + "!");
   const footer = "\n\n[896 more lines in file. Use offset=129 to continue.]";
   const input = pair("echo", "😀".repeat(20000) + footer);
   const original = structuredClone(input);
   const prepared = prepareSteps(input);
   assert.ok(prepared);
-  const expected = "😀".repeat(6140) + "\n\n[Pi omitted 30936 bytes]\n\n" + "😀".repeat(6126) + footer;
+  const expected = "😀".repeat(6136) + "\n<truncated 30968 of 80055 bytes from the middle of the output>\n" + "😀".repeat(6122) + footer;
   assert.equal(prepared[1].text, expected);
-  assert.equal(Buffer.byteLength(expected), 49147);
+  assert.equal(Buffer.byteLength(expected), 49151);
   assert.ok(expected.isWellFormed());
   assert.equal(expected.includes("\ufffd"), false);
-  assert.equal(80055 - 6140 * 4 - (6126 * 4 + 55), 30936);
+  assert.equal(80055 - 6136 * 4 - (6122 * 4 + 55), 30968);
   const fixture = target(t);
   assert.equal(writeHistory(fixture.path, fixture.sessionId, prepared, undefined, fixture.identity), true);
   assert.equal(at(rows(fixture.path)[1].step_payload, 140, 2, 1).toString(), expected);
@@ -405,7 +405,7 @@ test("reserves the native error prefix before clipping to preserve the original 
   input[1].isError = true;
   const before = structuredClone(input);
   const prepared = prepareSteps(input);
-  const expected = prefix + "😀".repeat(6126) + "\n\n[Pi omitted 31008 bytes]\n\n" + "😀".repeat(6122) + footer;
+  const expected = prefix + "😀".repeat(6122) + "\n<truncated 31044 of 80092 bytes from the middle of the output>\n" + "😀".repeat(6117) + footer;
   assert.equal(Buffer.byteLength(prepared[1].text), 49112);
   assert.equal(prepared[1].text, expected);
   assert.equal(Buffer.byteLength(expected), 49112);
@@ -436,7 +436,7 @@ test("saves an over-limit tool result where agy saves its own and points to it a
     assert.equal(written, boundedToolResultText(body, isError, Buffer.byteLength(sentence)) + sentence);
     assert.ok(Buffer.byteLength(written) <= 48 * 1024 - (isError ? 37 : 0));
     assert.ok(written.startsWith("HEAD") && written.includes("TAIL" + sentence));
-    assert.match(written, /\n\n\[Pi omitted \d+ bytes\]\n\n/);
+    assert.match(written, new RegExp(`\\n<truncated \\d+ of ${Buffer.byteLength(body)} bytes from the middle of the output>\\n`));
     assert.deepEqual(prepared.steps, before);
   }
 });
@@ -580,14 +580,13 @@ test("omits validated empty assistant text but preserves whitespace and empty ca
   assert.equal(prepareSteps([assistant([text("")])]), undefined);
 });
 
-test("formats singular and plural omission markers without changing their units", () => {
-  for (const [count, unit, expected] of [
-    [1, "byte", "[Pi omitted 1 byte]"], [2, "byte", "[Pi omitted 2 bytes]"],
-  ]) assert.equal(formatOmission(count, unit), expected);
+test("formats the omission marker as agy's own for a result cut in the middle", () => {
+  assert.equal(formatOmission(1, 80055), "<truncated 1 of 80055 bytes from the middle of the output>");
+  assert.equal(formatOmission(30968, 80055), "<truncated 30968 of 80055 bytes from the middle of the output>");
 });
 
 test("reports exact loss fields without counting literal markers or invisible assistants", () => {
-  const literal = "[Pi omitted 1 byte]\n[Pi omitted 1 earlier message]\n[Pi omitted an image]";
+  const literal = "[Pi omitted 1 byte]\n<truncated 1 of 2 bytes from the middle of the output>\n[Pi omitted 1 earlier message]\n[Pi omitted an image]";
   const input = [user(literal), assistant([{ type: "thinking", thinking: "hidden" }]),
     assistant([text("")]), ...pair("echo", literal)];
   const before = structuredClone(input);

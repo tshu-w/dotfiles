@@ -163,7 +163,8 @@ export function splitPromptText(text: string): string[] {
 type Call = { id: string; name: string; arguments: JsonObject };
 export type PreparedHistory = readonly ({ role: "user"; text: string } | { role: "assistant"; text: string } | { role: "image"; text: string; images: { mimeType: string; data: Buffer }[] } | { role: "call"; calls: Call[]; text?: string } | { role: "result"; call: Call; text: string; isError: boolean; full?: string })[];
 export type ImportLosses = { toolResultsTruncated: number; toolImagesOmitted: number; userImagesOmitted: number };
-export const formatOmission = (count: number, unit: "byte"): string => `[Pi omitted ${count} ${unit}${count === 1 ? "" : "s"}]`;
+// agy's own marker where it keeps an output's head and tail (agy 1.6.4): `count` bytes left out of `total`.
+export const formatOmission = (count: number, total: number): string => `<truncated ${count} of ${total} bytes from the middle of the output>`;
 
 const losslessJson = (v: JsonValue): boolean => typeof v === "string" ? v.isWellFormed()
   : typeof v === "number" ? Number.isFinite(v) && !Object.is(v, -0)
@@ -174,11 +175,11 @@ const losslessJson = (v: JsonValue): boolean => typeof v === "string" ? v.isWell
 export function boundedToolResultText(text: string, isError: boolean, reserve = 0): string {
   const limit = 48 * 1024 - (isError ? ERROR_PREFIX_BYTES : 0) - reserve;
   if (text.length * 3 <= limit || Buffer.byteLength(text, "utf8") <= limit) return text;
-  const bytes = Buffer.from(text, "utf8"), budget = limit - Buffer.byteLength(`\n\n${formatOmission(bytes.length, "byte")}\n\n`);
+  const bytes = Buffer.from(text, "utf8"), budget = limit - Buffer.byteLength(`\n${formatOmission(bytes.length, bytes.length)}\n`);
   let head = Math.floor(budget / 2), tail = bytes.length - Math.ceil(budget / 2);
   while ((bytes[head]! & 0xc0) === 0x80) head--;
   while ((bytes[tail]! & 0xc0) === 0x80) tail++;
-  return `${bytes.subarray(0, head).toString("utf8")}\n\n${formatOmission(tail - head, "byte")}\n\n${bytes.subarray(tail).toString("utf8")}`;
+  return `${bytes.subarray(0, head).toString("utf8")}\n${formatOmission(tail - head, bytes.length)}\n${bytes.subarray(tail).toString("utf8")}`;
 }
 
 export function prepareHistory(messages: readonly Message[]): { steps: PreparedHistory; losses: ImportLosses } | undefined {
