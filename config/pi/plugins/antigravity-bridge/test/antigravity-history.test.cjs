@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const { test, before } = require("node:test");
 const { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, readdirSync, existsSync, realpathSync, statSync, symlinkSync, renameSync, linkSync } = require("node:fs");
 const { join, dirname } = require("node:path");
+const { pathToFileURL } = require("node:url");
 const { tmpdir } = require("node:os");
 const { randomUUID } = require("node:crypto");
 const { DatabaseSync } = require("node:sqlite");
@@ -416,6 +417,66 @@ test("reserves the native error prefix before clipping to preserve the original 
   assert.deepEqual(input, before);
 });
 
+const outputsOf = (fixture) => join(fixture.root, "brain", fixture.sessionId, ".system_generated", "steps");
+const SAVED = "\n\nThe output was large and was saved to: ";
+
+test("saves an over-limit tool result where agy saves its own and points to it after the kept head and tail", (t) => {
+  for (const isError of [false, true]) {
+    const body = "HEAD" + "😀".repeat(20000) + "TAIL";
+    const input = [user("start"), ...pair("echo", body)];
+    input[2].isError = isError;
+    const prepared = prepareHistory(input), before = structuredClone(prepared.steps);
+    assert.equal(prepared.losses.toolResultsTruncated, 1);
+    const fixture = target(t), file = join(outputsOf(fixture), "2", "output.txt"), saved = [];
+    assert.equal(writeHistory(fixture.path, fixture.sessionId, prepared.steps, undefined, fixture.identity, "pi", outputsOf(fixture), () => saved.push(file)), true);
+    assert.deepEqual(saved, [file]);
+    assert.equal(readFileSync(file, "utf8"), body);
+    const sentence = SAVED + pathToFileURL(file).href, row = rows(fixture.path)[2];
+    const written = (isError ? at(row.error_details, 2) : at(row.step_payload, 140, 2, 1)).toString();
+    assert.equal(written, boundedToolResultText(body, isError, Buffer.byteLength(sentence)) + sentence);
+    assert.ok(Buffer.byteLength(written) <= 48 * 1024 - (isError ? 37 : 0));
+    assert.ok(written.startsWith("HEAD") && written.includes("TAIL" + sentence));
+    assert.match(written, /\n\n\[Pi omitted \d+ bytes\]\n\n/);
+    assert.deepEqual(prepared.steps, before);
+  }
+});
+
+test("keeps the shortened result without a file when its file cannot be written where agy keeps its own", (t) => {
+  const body = "x".repeat(60000), prepared = prepareSteps([user("start"), ...pair("echo", body)]), shortened = prepared[2].text;
+  const written = (fixture, outputs) => {
+    assert.equal(writeHistory(fixture.path, fixture.sessionId, prepared, undefined, fixture.identity, "pi", outputs, () => assert.fail("nothing saved")), true);
+    return at(rows(fixture.path)[2].step_payload, 140, 2, 1).toString();
+  };
+  const elsewhere = target(t), other = join(elsewhere.root, "elsewhere");
+  assert.equal(written(elsewhere, other), shortened);
+  assert.equal(existsSync(other), false);
+  const taken = target(t), file = join(outputsOf(taken), "2", "output.txt");
+  mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, "agy's own");
+  assert.equal(written(taken, outputsOf(taken)), shortened);
+  assert.equal(readFileSync(file, "utf8"), "agy's own");
+  for (const level of ["brain", "session", "generated", "steps", "step"]) {
+    const fixture = target(t), outside = join(fixture.root, "outside");
+    mkdirSync(outside);
+    const directory = { brain: join(fixture.root, "brain"), session: join(fixture.root, "brain", fixture.sessionId), generated: dirname(outputsOf(fixture)), steps: outputsOf(fixture), step: join(outputsOf(fixture), "2") }[level];
+    mkdirSync(dirname(directory), { recursive: true });
+    symlinkSync(outside, directory, "dir");
+    assert.equal(written(fixture, outputsOf(fixture)), shortened, level);
+    assert.deepEqual(readdirSync(outside), [], level);
+  }
+  const small = target(t);
+  assert.equal(writeHistory(small.path, small.sessionId, prepareSteps(pair()), undefined, small.identity, "pi", outputsOf(small)), true);
+  assert.equal(at(rows(small.path)[1].step_payload, 140, 2, 1).toString(), "COMPLETED_中文");
+  assert.equal(existsSync(join(small.root, "brain")), false);
+});
+
+test("removes the result files it wrote if any insertion fails", (t) => {
+  const fixture = target(t, "CHECK (idx <> 3)");
+  const prepared = prepareSteps([user("start"), ...pair("echo", "x".repeat(60000)), assistant([text("after")])]);
+  assert.throws(() => writeHistory(fixture.path, fixture.sessionId, prepared, undefined, fixture.identity, "pi", outputsOf(fixture)), /CHECK constraint failed/);
+  assert.deepEqual(rows(fixture.path), []);
+  assert.equal(existsSync(join(outputsOf(fixture), "2", "output.txt")), false);
+});
+
 test("splits historical users losslessly while preserving full assistant text", (t) => {
   for (const body of ["x".repeat(185001), "中文".repeat(40000), "😀".repeat(50000) + "\n\nFINAL instruction"]) {
     const input = [user(body)], original = structuredClone(input);
@@ -491,6 +552,9 @@ test("shared tool normalization preserves the exact native byte limits and error
     const input = pair("echo", body);
     input[1].isError = isError;
     assert.equal(prepareSteps(input)[1].text, bounded);
+    const reserved = boundedToolResultText(body, isError, 100);
+    assert.ok(Buffer.byteLength(reserved) <= limit - 100 && Buffer.byteLength(reserved) > limit - 110);
+    assert.ok(reserved.endsWith("FINAL"));
   }
   assert.throws(() => prepareSteps([user([text("x".repeat(185001)), png])]), /Antigravity prompt is too long/);
 });

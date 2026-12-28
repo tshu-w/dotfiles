@@ -14,6 +14,8 @@ How `roam/` sits on Pi Roam 1.10.0 and 1.11.0, and what was found out about it.
   directory (`<worker dir>/antigravity/`). The part's close (the worker's stop, a reload) resets every bridge, ending
   its `agy` processes; a conversation's `agy` also stops after ten minutes idle (the core's, as on Pi).
 - **`agy`'s folder**: the main conversation's location when its machine is This device, else the worker's directory.
+- **Tools on this machine** (`localTools`): a request does not say its conversation, so only when the session's location
+  and every conversation's own are on This device; an imported tool result too long for `agy` is then saved for `read` (the core's README).
   Antigravity's own folder is `$GEMINI_HOME`, else `~/.gemini`, of the worker's environment.
 - **Identity** (`roam/identity.ts`): Roam's `identity` section ("You are Pi, the agent of Pi Roam, …", where it runs and
   where its docs are) is left out whole, as on Pi, where the core drops the host's default preamble and docs; a section

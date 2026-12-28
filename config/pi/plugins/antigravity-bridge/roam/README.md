@@ -10,7 +10,8 @@ Antigravity's command line (`agy acp`) with the sign-in it has on the machine Pi
   picker.
 - **Conversations carried over:** a conversation continues its Antigravity session, also after Pi Roam's worker
   stopped. One started with another model, or whose history changed since (a compaction), is copied into a new
-  Antigravity session first; very long tool results are shortened and their images left out, and so are images in
+  Antigravity session first; very long tool results are shortened (their full text saved for `read` when all the
+  session's conversations work on This device) and their images left out, and so are images in
   messages that Antigravity would not take (an unsupported or incomplete file, over 20 MB, over 30 MB in one message,
   or over 32,768 pixels a side).
 

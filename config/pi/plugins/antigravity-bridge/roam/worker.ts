@@ -24,15 +24,34 @@ export default defineFacet((host, self) => {
 			[...(held.value?.things.values() ?? [])].some((things) =>
 				things.some((one) => one.thing === machine && one.kind === ThisDevice.name && one.granted.has("work")),
 			);
-		const cwd = () => {
-			const known = settings.value?.known === true ? settings.value : undefined;
-			// The main conversation's: its own when it has one (also none), else the session's (`locationsOf`).
-			const own = known?.conversations.get(known.main)?.location;
-			const location = own === undefined ? (known?.location ?? null) : own;
-			return location !== null && thisDevice(location.machine) ? location.folder : runtime.dir;
+		const known = () => (settings.value?.known === true ? settings.value : undefined);
+		// A conversation's location: its own when it has one (also none), else the session's (`locationsOf`).
+		type Conversation = NonNullable<ReturnType<typeof known>>["main"];
+		const locationOf = (conversation: Conversation) => {
+			const own = known()?.conversations.get(conversation)?.location;
+			return own === undefined ? (known()?.location ?? null) : own;
 		};
+		const here = (location: ReturnType<typeof locationOf>) =>
+			location !== null && thisDevice(location.machine) ? location.folder : undefined;
+		const onThisDevice = (conversation: Conversation) => here(locationOf(conversation));
 		const requests = part.open(
-			async () => antigravityRequests({ dir: join(runtime.dir, "antigravity"), cwd }),
+			async () =>
+				antigravityRequests({
+					dir: join(runtime.dir, "antigravity"),
+					cwd: () => {
+						const main = known()?.main;
+						return (main === undefined ? undefined : onThisDevice(main)) ?? runtime.dir;
+					},
+					// A request does not say its conversation: the session's location and every conversation's own on This device.
+					localTools: () => {
+						const all = known();
+						return (
+							all !== undefined &&
+							here(all.location) !== undefined &&
+							[...all.conversations.keys()].every((c) => onThisDevice(c) !== undefined)
+						);
+					},
+				}),
 			(opened) => opened.close(),
 		);
 		part.contribute(ModelProviderCode, [

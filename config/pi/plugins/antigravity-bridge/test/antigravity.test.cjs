@@ -2,7 +2,8 @@ const assert = require("node:assert/strict");
 const { test, before, after } = require("node:test");
 const { ChildProcess } = require("node:child_process");
 const { once } = require("node:events");
-const { chmodSync, realpathSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync, statSync } = require("node:fs");
+const { chmodSync, existsSync, realpathSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync, statSync } = require("node:fs");
+const { pathToFileURL } = require("node:url");
 const { createHash, randomUUID } = require("node:crypto");
 const { DatabaseSync } = require("node:sqlite");
 const { dirname, join } = require("node:path");
@@ -295,6 +296,140 @@ test("independent imports preserve history beyond the removed byte cap", async (
     ["old", "a".repeat(400000), "recent", "b".repeat(100000)]);
   await finishTurn(turn, "Summary");
   assert.deepEqual(messages, original);
+});
+
+test("imports an over-limit tool result into a file of the new native session only when Pi can read it there", async (t) => {
+  const read = { name: "read", description: "Read a file", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } };
+  for (const [tools, localTools, saved] of [[[tool, read], () => true, true], [[tool], () => true, false], [[tool, read], () => false, false], [[tool, read], undefined, false]]) {
+    const h = importFixture(t, { independent: true, ...(localTools && { localTools }) });
+    const body = "B".repeat(60000) + "END";
+    const call = { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "echo", arguments: { value: "x" } }], stopReason: "toolUse", timestamp: 0 };
+    const messages = [user("go"), call, toolResult("c1", body), assistantText("ok"), user("next")];
+    const stream = h.bridge.streamSimple(model, ai.normalizeContext({ systemPrompt: "Use Pi tools only.", tools, messages }), h.settings);
+    await until(() => h.connections[1]?.prompts.length > 0);
+    const text = nativeField(importedRows(h.databases[0])[2].step_payload, 140, 2, 1).toString();
+    const file = join(h.root, "antigravity-cli", "brain", h.connections[0].sessionId, ".system_generated", "steps", "2", "output.txt");
+    assert.equal(existsSync(file), saved);
+    if (saved) {
+      assert.equal(readFileSync(file, "utf8"), body);
+      assert.ok(text.endsWith("END\n\nThe output was large and was saved to: " + pathToFileURL(file).href));
+    } else assert.ok(text.endsWith("END"));
+    assert.ok(Buffer.byteLength(text) <= 48 * 1024);
+    await finishTurn({ stream, connection: h.connections[1] });
+  }
+});
+
+test("a saved session pointing to saved results resumes only while Pi's tools run here, and a pending tool still continues", async (t) => {
+  const read = { name: "read", description: "Read a file", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } };
+  for (const later of [true, false]) {
+    let local = true, saved;
+    const h = importFixture(t, { localTools: () => local, save: state => { saved = structuredClone(state); return true; }, claim: () => true });
+    const call = { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "echo", arguments: { value: "x" } }], stopReason: "toolUse", timestamp: 0 };
+    const messages = [user("go"), call, toolResult("c1", "B".repeat(60000)), assistantText("ok"), user("next")];
+    const ask = () => h.bridge.streamSimple(model, ai.normalizeContext({ systemPrompt: "Use Pi tools only.", tools: [tool, read], messages }), h.settings);
+    let stream = ask();
+    await until(() => h.connections[1]?.prompts.length > 0);
+    const pending = h.connections[1].handlers.tool("echo", { value: "y" });
+    const answer = await stream.result();
+    assert.equal(answer.stopReason, "toolUse");
+    messages.push(answer, toolResult(answer, "echoed"));
+    local = false;
+    stream = ask();
+    await pending;
+    assert.equal(h.connections.length, 2);
+    messages.push(await finishTurn({ stream, connection: h.connections[1] }));
+    h.bridge.settle();
+    assert.equal(saved.pointers, true);
+    h.bridge.reset(); h.bridge.restore(saved);
+    local = later;
+    messages.push(user("again"));
+    const count = h.connections.length;
+    stream = ask();
+    await until(() => h.connections.length > count && h.connections.at(-1).prompts.length > 0);
+    assert.equal(h.databases.length, later ? 1 : 2);
+    assert.equal(h.connections.at(-1).sessionId === h.connections[1].sessionId, later);
+    await finishTurn({ stream, connection: h.connections.at(-1) });
+  }
+});
+
+test("a session pointing to saved results that cannot be imported again goes on after Pi's tools stop running here", async (t) => {
+  const read = { name: "read", description: "Read a file", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } };
+  for (const restore of [false, true]) {
+    let local = true, saved;
+    const h = importFixture(t, { localTools: () => local, save: state => { saved = structuredClone(state); return true; }, claim: () => true });
+    const call = { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "echo", arguments: { value: "x" } }], stopReason: "toolUse", timestamp: 0 };
+    const messages = [user("go"), call, toolResult("c1", "B".repeat(60000)), assistantText("ok"), user("next")];
+    const ask = () => h.bridge.streamSimple(model, ai.normalizeContext({ systemPrompt: "Use Pi tools only.", tools: [tool, read], messages }), h.settings);
+    let stream = ask();
+    await until(() => h.connections[1]?.prompts.length > 0);
+    h.connections[1].chunk("partial"); h.connections[1].finish({ stopReason: "max_tokens" });
+    const cut = await stream.result();
+    assert.equal(cut.stopReason, "length");
+    messages.push(cut);
+    h.bridge.settle();
+    assert.equal(saved.pointers, true);
+    if (restore) { h.bridge.reset(); h.bridge.restore(saved); }
+    local = false;
+    messages.push(user("again"));
+    const count = h.connections.length;
+    stream = ask();
+    await until(() => h.connections.at(-1).prompts.length > (restore ? 0 : 1) && (!restore || h.connections.length > count));
+    assert.equal(h.databases.length, 1);
+    assert.equal(h.connections.at(-1).sessionId, h.connections[1].sessionId);
+    await finishTurn({ stream, connection: h.connections.at(-1) });
+  }
+});
+
+test("a saved session without saved results resumes whether or not Pi's tools run here", async (t) => {
+  const read = { name: "read", description: "Read a file", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } };
+  for (const local of [true, false]) {
+    let saved;
+    const h = importFixture(t, { localTools: () => local, save: state => { saved = structuredClone(state); return true; }, claim: () => true });
+    const messages = [user("go"), assistantText("ok"), user("next")];
+    const ask = () => h.bridge.streamSimple(model, ai.normalizeContext({ systemPrompt: "Use Pi tools only.", tools: [tool, read], messages }), h.settings);
+    let stream = ask();
+    await until(() => h.connections[1]?.prompts.length > 0);
+    messages.push(await finishTurn({ stream, connection: h.connections[1] }));
+    h.bridge.settle();
+    assert.equal(saved.pointers, undefined);
+    h.bridge.reset(); h.bridge.restore(saved);
+    messages.push(user("again"));
+    stream = ask();
+    await until(() => h.connections[2]?.prompts.length > 0);
+    assert.equal(h.connections[2].sessionId, h.connections[1].sessionId);
+    assert.equal(h.databases.length, 1);
+    await finishTurn({ stream, connection: h.connections[2] });
+  }
+});
+
+test("Pi's tools run on this machine unless pi-exec's latest environment is another or unavailable", async () => {
+  const { toolsRunHere } = await jiti.import(join(CUSTOM, "pi/index.ts"));
+  const env = (data) => ({ type: "custom", customType: "env-state", data });
+  assert.equal(toolsRunHere([]), true);
+  assert.equal(toolsRunHere([env({ environment: "ssh:box:/srv" , home: "/home/u" }), env({ environment: null })]), true);
+  assert.equal(toolsRunHere([env({ environment: null }), { type: "message" }, env({ environment: "ssh:box:/srv", home: "/home/u" })]), false);
+  assert.equal(toolsRunHere([env({ environment: null, error: "Execution environment ssh:box is unavailable." })]), false);
+  assert.equal(toolsRunHere([{ type: "custom", customType: "other", data: { environment: "ssh:box:/srv" } }]), true);
+});
+
+test("imports the history again once Pi's tools stop running where a saved result's file is", async (t) => {
+  const read = { name: "read", description: "Read a file", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } };
+  let local = true;
+  const h = importFixture(t, { localTools: () => local });
+  const call = { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "echo", arguments: { value: "x" } }], stopReason: "toolUse", timestamp: 0 };
+  const messages = [user("go"), call, toolResult("c1", "B".repeat(60000)), assistantText("ok"), user("next")];
+  const ask = () => h.bridge.streamSimple(model, ai.normalizeContext({ systemPrompt: "Use Pi tools only.", tools: [tool, read], messages }), h.settings);
+  let stream = ask();
+  await until(() => h.connections[1]?.prompts.length > 0);
+  messages.push(await finishTurn({ stream, connection: h.connections[1] }));
+  assert.match(nativeField(importedRows(h.databases[0])[2].step_payload, 140, 2, 1).toString(), /saved to: file:/);
+  local = false;
+  messages.push(user("again"));
+  stream = ask();
+  await until(() => h.connections[3]?.prompts.length > 0);
+  assert.equal(h.databases.length, 2);
+  assert.doesNotMatch(nativeField(importedRows(h.databases[1])[2].step_payload, 140, 2, 1).toString(), /saved to/);
+  await finishTurn({ stream, connection: h.connections[3] });
 });
 
 test("imports the whole prefix once after writer stop and sends only the new user suffix", async (t) => {

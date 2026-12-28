@@ -90,18 +90,20 @@ const compaction = (request: Request) => request.cacheRetention === "none" && re
 export type AntigravityRequests = { readonly provider: Provider<Api>; close(): Promise<void> };
 
 /**
- * The provider over bridges whose state is in `dir` and whose `agy` runs in `cwd()`; `connect` and `usageReader` stand
+ * The provider over bridges whose state is in `dir` and whose `agy` runs in `cwd()`, the session's tools on this machine
+ * when `localTools()`; `connect` and `usageReader` stand
  * in for `agy`'s connection and its native usage in tests; a conversation's `agy` stops after it sat idle `idleMs`
  * (the core's default when not given), and its next request resumes the session.
  */
 export function antigravityRequests(options: {
 	readonly dir: string;
 	readonly cwd: () => string;
+	readonly localTools?: () => boolean;
 	readonly connect?: Parameters<typeof createAntigravityBridge>[0]["connect"];
 	readonly usageReader?: Parameters<typeof createAntigravityBridge>[0]["usageReader"];
 	readonly idleMs?: number;
 }): AntigravityRequests {
-	const { dir, cwd, connect, usageReader, idleMs } = options;
+	const { dir, cwd, localTools, connect, usageReader, idleMs } = options;
 	const bridges = new Map<string, Bridge>();
 	/** The bridges of requests run once, while they run. */
 	const once = new Set<Bridge>();
@@ -123,6 +125,7 @@ export function antigravityRequests(options: {
 		if (known !== undefined) return known;
 		const bridge = createAntigravityBridge({
 			cwd,
+			localTools,
 			piSessionId: () => sessionId,
 			onContextFailure,
 			connect,
@@ -145,6 +148,7 @@ export function antigravityRequests(options: {
 						s.configuration === state.configuration &&
 						s.appDataDir === state.appDataDir &&
 						s.imported === state.imported &&
+						s.pointers === state.pointers &&
 						s.historyLength === state.historyLength &&
 						s.historyKey === state.historyKey
 					);
@@ -189,6 +193,7 @@ export function antigravityRequests(options: {
 		}
 		const bridge = createAntigravityBridge({
 			cwd,
+			localTools,
 			piSessionId: () => id ?? randomUUID(),
 			independent: true,
 			onContextFailure,

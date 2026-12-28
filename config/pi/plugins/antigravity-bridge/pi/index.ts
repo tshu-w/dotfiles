@@ -14,6 +14,12 @@ const bridges = getSessionProviderRegistry<ReturnType<typeof createAntigravityBr
 const MODELS_KEY = Symbol.for("pi-custom:antigravity-models");
 type CachedModel = ReturnType<typeof catalogModel>;
 
+/** Whether Pi's tools run on this machine: not when pi-exec's latest environment entry is another machine's or unavailable. */
+export function toolsRunHere(branch: readonly { type: string; customType?: string; data?: unknown }[]): boolean {
+  const env = branch.findLast((e) => e.type === "custom" && e.customType === "env-state")?.data as { environment?: unknown; error?: unknown } | undefined;
+  return env === undefined || (env.environment == null && env.error === undefined);
+}
+
 function logContextFailure(message: string, diagnostic?: ContextDiagnostic) {
   try { mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 }); appendFileSync(join(STATE_DIR, "native-errors.log"), `${new Date().toISOString()} ${message}${diagnostic ? ` ${JSON.stringify(diagnostic)}` : ""}\n`, { mode: 0o600 }); } catch {}
 }
@@ -22,7 +28,7 @@ export function registerAntigravity(pi: ExtensionAPI, options: { idleMs?: number
   let context: ExtensionContext | undefined, sessionId: string | undefined;
   const clear = () => { if (sessionId) rmSync(statePath(sessionId), { force: true }); };
   const bridge = createAntigravityBridge({
-    cwd: () => context!.cwd, piSessionId: () => sessionId, onContextFailure: logContextFailure, idleMs: options.idleMs,
+    cwd: () => context!.cwd, piSessionId: () => sessionId, localTools: () => !!context && toolsRunHere(context.sessionManager.getBranch()), onContextFailure: logContextFailure, idleMs: options.idleMs,
     onImport(losses) {
       if (!context?.hasUI) return;
       const items = ([[losses.toolResultsTruncated, "tool result", "shortened"], [losses.toolImagesOmitted + losses.userImagesOmitted, "image", "omitted"]] as const)
@@ -35,7 +41,7 @@ export function registerAntigravity(pi: ExtensionAPI, options: { idleMs?: number
       try {
         const s = JSON.parse(readFileSync(claimed, "utf8"));
         return s.sessionId === state.sessionId && s.configuration === state.configuration && s.appDataDir === state.appDataDir
-          && s.imported === state.imported && s.historyLength === state.historyLength && s.historyKey === state.historyKey;
+          && s.imported === state.imported && s.pointers === state.pointers && s.historyLength === state.historyLength && s.historyKey === state.historyKey;
       } finally { rmSync(claimed, { force: true }); }
     },
     save(state) {

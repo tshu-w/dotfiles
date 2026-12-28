@@ -111,12 +111,15 @@ function rejection(error: unknown): Error {
   return new Error(reason && !isRecoverable(message) ? message : "Antigravity rejected the message.");
 }
 
-export interface BridgeState { sessionId: string; appDataDir?: string; imported?: true; configuration: string; historyLength: number; historyKey: string; }
+// `pointers`: the native session's history points to tool results saved for Pi's `read` (`localTools`).
+export interface BridgeState { sessionId: string; appDataDir?: string; imported?: true; pointers?: true; configuration: string; historyLength: number; historyKey: string; }
 type Connection = Awaited<ReturnType<typeof createAcpConnection>>;
 type PendingTool = { id: string; name: string; args: any; declaresToolSummary: boolean; resolve(v: any): void; reject(e: Error): void; emitted: boolean; calledAt: number; abandoned?: AbortSignal };
 
 export function createAntigravityBridge(options: {
   cwd(): string; piSessionId?(): string | undefined; independent?: boolean;
+  // Whether Pi's tools run on this machine: an imported tool result too long for agy is then saved for Pi's `read`.
+  localTools?(): boolean;
   onImport?(losses: ImportLosses): void; onContextFailure?(message: string, diagnostic?: ContextDiagnostic): void;
   save?(state: BridgeState): boolean | void; claim?(state: BridgeState): boolean;
   connect?: typeof createAcpConnection; usageReader?: typeof createNativeUsageReader;
@@ -130,7 +133,7 @@ export function createAntigravityBridge(options: {
   // The call `outlive` left for its result to continue, and the generation it left it in.
   let outlived: { id: string; generation: number } | undefined;
   let checkpoint: BridgeState | undefined, checkpointShared = false, interruptedTool: { id: string; error: Error } | undefined, rebasedTool: string | undefined;
-  let selection: string | undefined, connection: Connection | undefined, sessionId: string | undefined, imported = false, configuration: string | undefined;
+  let selection: string | undefined, connection: Connection | undefined, sessionId: string | undefined, imported = false, pointers = false, configuration: string | undefined;
   let history: any[] = [], historyDigest: string | undefined, stream: AssistantMessageEventStream | undefined, streamRevision = 0, output: AssistantMessage | undefined;
   let request: SimpleStreamOptions = {}, model: Model<any>, prompting = false, toolDelivered = false, handingOver = false, holdingTools = false, steerEpoch = 0;
   let stopping: Promise<void> | undefined, opening: { controller: AbortController; done: Promise<void> } | undefined;
@@ -153,7 +156,7 @@ export function createAntigravityBridge(options: {
     if (reason !== "toolUse") { removeAbort?.(); removeAbort = undefined; }
     if (reason !== "error" && reason !== "aborted") {
       history.push(structuredClone(message)); historyDigest = undefined;
-      if (reason !== "toolUse") { checkpoint = { sessionId: sessionId!, ...(imported ? { imported: true as const } : {}), configuration: configuration!, historyLength: history.length, historyKey: getHistoryDigest() }; checkpointShared = false; }
+      if (reason !== "toolUse") { checkpoint = { sessionId: sessionId!, ...(imported ? { imported: true as const } : {}), ...(pointers ? { pointers: true as const } : {}), configuration: configuration!, historyLength: history.length, historyKey: getHistoryDigest() }; checkpointShared = false; }
     }
     finishStream(target, message, reason, reason === "error" || reason === "aborted" ? (error?.message ?? "Antigravity request aborted") : undefined);
   }
@@ -186,7 +189,7 @@ export function createAntigravityBridge(options: {
     const closing = connection?.close().catch(() => {});
     if (closing || startup) stopping = Promise.all([stopping, closing, connection?.stopped, startup?.done]).then(() => {});
     connection = sessionId = configuration = selection = checkpoint = promptUsage = promptResponse = usageReader = publishedGeneration = undefined;
-    imported = checkpointShared = prompting = toolDelivered = handingOver = holdingTools = false;
+    imported = pointers = checkpointShared = prompting = toolDelivered = handingOver = holdingTools = false;
     steerEpoch = publishedOrdinal = 0; setHistory([]); reportedUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }; queue = Promise.resolve();
     return stopping;
   }
@@ -308,6 +311,11 @@ export function createAntigravityBridge(options: {
 
     const env = { ...process.env, ...settings.env }, requestedRoot = resolve(options.cwd(), env.GEMINI_HOME || join(env.HOME || homedir(), ".gemini"));
     let root: string | undefined; try { root = realpathSync(requestedRoot); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
+    // Whether an imported result too long for agy is saved for Pi's `read`; a native session pointing to such files is
+    // not resumed for a new turn once Pi's tools cannot read them (a pending tool's result still continues it).
+    const savesResults = effective.tools.some((t) => t.name === "read") && !!options.localTools?.();
+    // Whether such a session gives way to a new import: not when the history cannot be imported (its old pointers stay).
+    const givesWay = () => { if (savesResults) return false; try { return !!prepareHistory(messages.slice(0, boundary)); } catch { return false; } };
     const configParts = [AGENT_DEFINITION, HISTORY_IMPORT_POLICY, routing(effective.tools.length > 0, serverName), options.cwd(), systemPrompt, effective.tools, settings.env];
     let config = digest([...configParts, root]); const selectedConfig = digest([selected.id, settings.reasoning]);
     if (stream) throw new Error("Antigravity ACP already has an active stream");
@@ -316,7 +324,7 @@ export function createAntigravityBridge(options: {
     const prefix = !!connection && messages.length >= history.length && historyKey(messages.slice(0, history.length)) === getHistoryDigest();
     const suffix = prefix ? messages.slice(history.length) : messages, pending = tools.find((e) => e.emitted);
     const continuation = pending && suffix[0]?.role === "toolResult" && suffix[0].toolCallId === pending.id && suffix.slice(1).every((m) => m.role === "user");
-    if (connection && (configuration !== config || !prefix || (prompting ? !continuation || selection !== selectedConfig : !suffix.length || !suffix.every((m) => m.role === "user")))) reset();
+    if (connection && (configuration !== config || !prefix || (prompting ? !continuation || selection !== selectedConfig : !suffix.length || !suffix.every((m) => m.role === "user") || (pointers && givesWay())))) reset();
 
     let chunks: string[] | undefined;
     if (currentPrompt.reduce((s, b) => s + (b.type === "text" ? Buffer.byteLength(b.text) : 0), 0) > MAX_PROMPT_TEXT_BYTES) {
@@ -332,7 +340,7 @@ export function createAntigravityBridge(options: {
     let restored = fresh && !chunks && checkpoint?.configuration === config && messages.length > checkpoint.historyLength
       && historyKey(messages.slice(0, checkpoint.historyLength)) === checkpoint.historyKey && messages.slice(checkpoint.historyLength).every((m) => m.role === "user") ? checkpoint : undefined;
     checkpoint = undefined;
-    if (restored?.appDataDir !== undefined || (restored?.imported && (!root || !owner || !validSessionId(restored.sessionId)))) restored = undefined;
+    if (restored?.appDataDir !== undefined || (restored?.imported && (!root || !owner || !validSessionId(restored.sessionId))) || (restored?.pointers && givesWay())) restored = undefined;
 
     const open = async (profile?: { geminiDir: string; historyTarget?: true }, availableTools = effective.tools) => {
       if (epoch !== generation) throw new DOMException("Antigravity session context changed", "AbortError");
@@ -366,7 +374,7 @@ export function createAntigravityBridge(options: {
       } finally { unbind?.(); if (opening === entry) opening = undefined; finishOpening(); }
     };
 
-    let importedLength = 0, importedSession: string | undefined, importedLosses: ImportLosses | undefined;
+    let importedLength = 0, importedSession: string | undefined, importedLosses: ImportLosses | undefined, importedPointers = false;
     if (fresh && !restored && (chunks || messages.some((m) => m.role !== "user"))) {
       if (!chunks) checkedPromptBytes(currentPrompt);
       const projection = [...messages.slice(0, boundary), ...(chunks?.slice(0, -1).map((content) => ({ role: "user" as const, content, timestamp: 0 })) ?? [])];
@@ -393,8 +401,10 @@ export function createAntigravityBridge(options: {
         const database = join(conversations, `${session.sessionId}.db`); let identity: { dev: number; ino: number };
         try { const s = lstatSync(database); if (realpathSync(database) !== database || !s.isFile()) throw incompatible; identity = { dev: s.dev, ino: s.ino }; }
         catch (e) { if (["ENOENT", "ENOTDIR"].includes((e as NodeJS.ErrnoException).code ?? "")) throw incompatible; throw e; }
-        if (!writeHistory(database, session.sessionId, prepared.steps, join(path, "brain", session.sessionId, ".user_uploaded"), identity, serverName)) throw incompatible;
-        importedSession = session.sessionId; importedLength = boundary; importedLosses = prepared.losses;
+        const outputs = savesResults ? join(path, "brain", session.sessionId, ".system_generated", "steps") : undefined;
+        let saved = false;
+        if (!writeHistory(database, session.sessionId, prepared.steps, join(path, "brain", session.sessionId, ".user_uploaded"), identity, serverName, outputs, () => { saved = true; })) throw incompatible;
+        importedSession = session.sessionId; importedLength = boundary; importedLosses = prepared.losses; importedPointers = saved;
       } catch (error) {
         if (created) try { await created.close(); } catch {}
         if (epoch !== generation || settings.signal?.aborted) throw new DOMException("Antigravity history import aborted", "AbortError");
@@ -404,7 +414,7 @@ export function createAntigravityBridge(options: {
 
     if (!connection) {
       if (restored) { await stopping; if (epoch !== generation) throw new DOMException("Antigravity session context changed", "AbortError"); }
-      imported = !!(restored?.imported || importedSession);
+      imported = !!(restored?.imported || importedSession); pointers = importedSession ? importedPointers : !!restored?.pointers;
       const active = await open({ geminiDir: root ?? requestedRoot });
       if (!root) { root = realpathSync(requestedRoot); config = digest([...configParts, root]); }
       const resumeId = restored?.sessionId ?? importedSession;

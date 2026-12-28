@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { closeSync, lstatSync, mkdirSync, openSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import type { JsonObject, JsonValue, Message } from "@earendil-works/pi-ai";
 
 export const MAX_PROMPT_TEXT_BYTES = 185_000;
@@ -160,7 +161,7 @@ export function splitPromptText(text: string): string[] {
 }
 
 type Call = { id: string; name: string; arguments: JsonObject };
-export type PreparedHistory = readonly ({ role: "user"; text: string } | { role: "assistant"; text: string } | { role: "image"; text: string; images: { mimeType: string; data: Buffer }[] } | { role: "call"; calls: Call[]; text?: string } | { role: "result"; call: Call; text: string; isError: boolean })[];
+export type PreparedHistory = readonly ({ role: "user"; text: string } | { role: "assistant"; text: string } | { role: "image"; text: string; images: { mimeType: string; data: Buffer }[] } | { role: "call"; calls: Call[]; text?: string } | { role: "result"; call: Call; text: string; isError: boolean; full?: string })[];
 export type ImportLosses = { toolResultsTruncated: number; toolImagesOmitted: number; userImagesOmitted: number };
 export const formatOmission = (count: number, unit: "byte"): string => `[Pi omitted ${count} ${unit}${count === 1 ? "" : "s"}]`;
 
@@ -169,8 +170,9 @@ const losslessJson = (v: JsonValue): boolean => typeof v === "string" ? v.isWell
     : v === null || typeof v === "boolean" ? true
       : Array.isArray(v) ? v.every(losslessJson) : Object.entries(v).every(([k, x]) => k.isWellFormed() && losslessJson(x));
 
-export function boundedToolResultText(text: string, isError: boolean): string {
-  const limit = 48 * 1024 - (isError ? ERROR_PREFIX_BYTES : 0);
+/** The result's text within agy's limit for a replayed tool result, less `reserve` bytes: its head and tail. */
+export function boundedToolResultText(text: string, isError: boolean, reserve = 0): string {
+  const limit = 48 * 1024 - (isError ? ERROR_PREFIX_BYTES : 0) - reserve;
   if (text.length * 3 <= limit || Buffer.byteLength(text, "utf8") <= limit) return text;
   const bytes = Buffer.from(text, "utf8"), budget = limit - Buffer.byteLength(`\n\n${formatOmission(bytes.length, "byte")}\n\n`);
   let head = Math.floor(budget / 2), tail = bytes.length - Math.ceil(budget / 2);
@@ -238,7 +240,7 @@ export function prepareHistory(messages: readonly Message[]): { steps: PreparedH
   const projected: PreparedHistory[number][] = [];
   for (const s of steps) {
     if (s.role === "image" && Buffer.byteLength(s.text) > MAX_PROMPT_TEXT_BYTES) throw new Error(PROMPT_TOO_LONG);
-    if (s.role === "result") { const b = boundedToolResultText(s.text, s.isError); if (b !== s.text) losses.toolResultsTruncated++; s.text = b; }
+    if (s.role === "result") { const b = boundedToolResultText(s.text, s.isError); if (b !== s.text) { losses.toolResultsTruncated++; s.full = s.text; } s.text = b; }
     if (s.role === "user") for (const text of splitPromptText(s.text)) projected.push({ role: "user", text });
     else projected.push(s);
   }
@@ -275,9 +277,36 @@ function emptyTarget(db: DatabaseSync, sessionId: string): string | undefined {
   return id.trajectory_id;
 }
 
-export function writeHistory(targetDatabasePath: string, sessionId: string, prepared: PreparedHistory, imageDirectory: string | undefined, expectedIdentity: { dev: number; ino: number }, serverName = "pi"): boolean {
+/**
+ * Writes `prepared` into the empty native session `sessionId`. With `outputDirectory` (the session's
+ * `brain/<id>/.system_generated/steps`), a shortened tool result's full text is saved where agy saves a large one,
+ * `<step>/output.txt`, and its text ends with agy's pointer to it (`onSaved` told); without, or where that file cannot be
+ * made, the shortened text alone.
+ */
+export function writeHistory(targetDatabasePath: string, sessionId: string, prepared: PreparedHistory, imageDirectory: string | undefined, expectedIdentity: { dev: number; ino: number }, serverName = "pi", outputDirectory?: string, onSaved?: () => void): boolean {
   let db: DatabaseSync | undefined, committed = false, failed = false;
-  const createdImages: string[] = [];
+  const created: string[] = [];
+  const realDirectory = (dir: string) => {
+    if (!lstatSync(dir, { throwIfNoEntry: false })) mkdirSync(dir);
+    return lstatSync(dir).isDirectory() && realpathSync(dir) === dir;
+  };
+  // The result's text pointing to its full text saved for step `idx`, or undefined when that file cannot be made.
+  const saved = (idx: number, full: string, isError: boolean): string | undefined => {
+    const profile = dirname(dirname(resolve(targetDatabasePath))), steps = join(profile, "brain", sessionId, ".system_generated", "steps");
+    if (resolve(outputDirectory!) !== steps) return;
+    const dir = join(steps, String(idx)), path = join(dir, "output.txt");
+    let fd: number | undefined;
+    try {
+      if (![join(profile, "brain"), join(profile, "brain", sessionId), dirname(steps), steps, dir].every(realDirectory)) return;
+      fd = openSync(path, "wx", 0o600);
+    } catch { return; }
+    let written = false;
+    try { writeFileSync(fd, full); written = true; } catch {} finally { try { closeSync(fd); } catch { written = false; } }
+    if (!written) { try { unlinkSync(path); } catch {} return; }
+    created.push(path); onSaved?.();
+    const sentence = `\n\nThe output was large and was saved to: ${pathToFileURL(path).href}`;
+    return boundedToolResultText(full, isError, Buffer.byteLength(sentence)) + sentence;
+  };
   const matchesTarget = () => {
     const s = lstatSync(targetDatabasePath, { throwIfNoEntry: false });
     return !!s?.isFile() && s.nlink === 1 && s.dev === expectedIdentity.dev && s.ino === expectedIdentity.ino && realpathSync(targetDatabasePath) === targetDatabasePath;
@@ -304,13 +333,14 @@ export function writeHistory(targetDatabasePath: string, sessionId: string, prep
       const calls = step.role === "call" ? step.calls : step.role === "result" ? [step.call] : [];
       const callFields = calls.map((c) => [field(1, c.id), field(2, `mcp_${serverName}_${c.name}`), field(3, JSON.stringify(c.arguments))]);
       const metadata = Buffer.concat([msg(1, stamp()), field(3, type === 14 ? 4 : 2), field(12, runId), msg(20, [field(1, trajectoryId), field(2, idx), field(4, sessionId)]), field(35, randomBytes(16).toString("hex")), ...(step.role === "result" ? [msg(4, callFields[0]!), msg(6, stamp()), msg(7, stamp()), msg(8, stamp())] : [])]);
-      const error = step.role === "result" && step.isError ? Buffer.concat([field(2, step.text), field(3, step.text)]) : undefined, status = error ? 7 : 3;
+      const result = step.role === "result" ? (step.full !== undefined && outputDirectory !== undefined && saved(idx, step.full, step.isError)) || step.text : undefined;
+      const error = step.role === "result" && step.isError ? Buffer.concat([field(2, result!), field(3, result!)]) : undefined, status = error ? 7 : 3;
       let body: Buffer;
       if (step.role === "user" || step.role === "image") {
         const fields = [field(2, step.text), msg(3, [field(1, step.text)]), field(4, "")];
         if (step.role === "image") for (const { mimeType, data } of step.images) {
           const path = join(imageDirectory!, `pi-history-${randomUUID()}.${mimeType.slice("image/".length)}`), fd = openSync(path, "wx", 0o600);
-          createdImages.push(path); let written = false;
+          created.push(path); let written = false;
           try { writeFileSync(fd, data); written = true; } finally { try { closeSync(fd); } catch (e) { if (written) throw e; } }
           fields.push(msg(9, [field(1, mimeType), field(2, data), field(5, path)]));
         }
@@ -319,7 +349,7 @@ export function writeHistory(targetDatabasePath: string, sessionId: string, prep
       else if (step.role === "call") body = msg(20, [...(step.text === undefined ? [] : [field(1, step.text)]), ...callFields.map((f) => msg(7, f)), ...(step.text === undefined ? [] : [field(8, step.text)]), field(12, 2)]);
       else body = Buffer.concat([
         msg(133, [msg(2, [msg(1, [field(1, "mcp"), field(2, `${serverName}/${step.call.name}`)]), field(2, 1), field(5, "mcp"), field(6, `${serverName}/${step.call.name}`)])]),
-        msg(140, [...Object.entries(step.call.arguments).map(([k, v]) => msg(1, [field(1, k), field(2, v === null ? "" : typeof v === "string" ? v : JSON.stringify(v))])), msg(2, step.isError ? [] : [field(1, step.text)])]),
+        msg(140, [...Object.entries(step.call.arguments).map(([k, v]) => msg(1, [field(1, k), field(2, v === null ? "" : typeof v === "string" ? v : JSON.stringify(v))])), msg(2, step.isError ? [] : [field(1, result!)])]),
       ]);
       insert.run(idx, type, status, metadata, error ?? null, Buffer.concat([field(1, type), field(4, status), field(5, metadata), ...(error ? [field(31, error)] : []), body]));
     }
@@ -329,7 +359,7 @@ export function writeHistory(targetDatabasePath: string, sessionId: string, prep
     let cleanupError: unknown;
     try { if (db?.isTransaction) db.exec("ROLLBACK"); } catch (e) { cleanupError = e; }
     try { db?.close(); } catch (e) { cleanupError ??= e; }
-    if (!committed) for (const p of createdImages) try { unlinkSync(p); } catch (e) { cleanupError ??= e; }
+    if (!committed) for (const p of created) try { unlinkSync(p); } catch (e) { cleanupError ??= e; }
     if (!failed && cleanupError !== undefined) throw cleanupError;
   }
 }

@@ -5,6 +5,15 @@ Gemini models through Antigravity (`agy acp`), signed in with your own Google ac
 - `core/`: the bridge (no host's API): Pi's requests run by `agy acp` with Pi's tools over MCP, its history imported
   into Antigravity's native sessions and resumed from saved checkpoints. A session's `agy` stops after ten minutes
   idle (no request starting, running, or waiting for a tool result); its next turn resumes from the checkpoint.
+  An imported tool result over 48 KiB keeps its head and tail. When Pi's tools, `read` among them, run on this
+  machine (Pi, unless pi-exec's latest environment is another machine's or unavailable; Roam, when all of a session's
+  conversations work on This device), its full text is saved where agy saves a long result of its own,
+  `brain/<native session>/.system_generated/steps/<step>/output.txt` in Antigravity's folder, and the result ends
+  with agy's own pointer to that file. Each import saves its own copy, and none is removed (agy keeps `brain/` too);
+  on Pi a request run once saves none. Once the tools stop running here, a new turn imports the history again, if it
+  can be imported, rather than resuming a native session that points to such files; that change alone does not end a
+  pending tool call. `read` pages by lines, and agy saves a `read` result over 10 KiB to a file of its own: a line
+  over 10 KiB in such a file is not paged.
   `agy` gives up on a tool call after 3 minutes (a fixed limit; MCP progress does not extend it): the bridge ends the
   native turn then. For a call Pi runs on a session's own bridge, Pi's late result continues the turn, if the history
   can be imported, in a new native session, its history imported (a tool result over 48 KiB shortened, its images left

@@ -217,10 +217,11 @@ afterEach(async () => {
 });
 
 /** A worker's provider over `dir`, closed after the case. */
-function open(agy: ReturnType<typeof standIn>, idleMs?: number): AntigravityRequests {
+function open(agy: ReturnType<typeof standIn>, idleMs?: number, localTools?: () => boolean): AntigravityRequests {
 	const requests = antigravityRequests({
 		dir,
 		cwd: () => cwd,
+		localTools,
 		connect: agy.connect,
 		usageReader: agy.usageReader,
 		idleMs,
@@ -284,6 +285,56 @@ describe("a conversation's requests", () => {
 		assert.deepEqual(resumed.prompts[0]!.params.prompt, [{ type: "text", text: "again" }]);
 		resumed.answer("hello again");
 		assert.equal((await again.result()).stopReason, "stop");
+	});
+
+	it("saves an imported tool result too long for agy for the session's `read` only when its tools are on this machine", async () => {
+		const READ = { name: "read", description: "Read", parameters: { type: "object", properties: {} } };
+		for (const [localTools, saved] of [
+			[() => true, true],
+			[() => false, false],
+			[undefined, false],
+		] as const) {
+			const agy = standIn();
+			const requests = open(agy, undefined, localTools);
+			const body = `${"r".repeat(60_000)}END`;
+			const messages = [
+				user("read it"),
+				{
+					role: "assistant",
+					content: [{ type: "toolCall", id: "c1", name: "read", arguments: {} }],
+					stopReason: "toolUse",
+					timestamp: 0,
+				},
+				{
+					role: "toolResult",
+					toolCallId: "c1",
+					toolName: "read",
+					content: [{ type: "text", text: body }],
+					isError: false,
+					timestamp: 0,
+				},
+				{ role: "assistant", content: [{ type: "text", text: "read" }], stopReason: "stop", timestamp: 0 },
+				user("next"),
+			] as unknown as Message[];
+			const context = transcript(messages);
+			(context.messages[0] as unknown as { toolsAdded: unknown[] }).toolsAdded = [ECHO, READ];
+			const stream = requests.provider.streamSimple(MODEL, context, { sessionId: `conv-${randomUUID()}` });
+			const active = await prompted(agy.connections, 2);
+			const file = join(
+				gemini,
+				"antigravity-cli",
+				"brain",
+				agy.connections[0]!.sessionId!,
+				".system_generated",
+				"steps",
+				"2",
+				"output.txt",
+			);
+			assert.equal(existsSync(file), saved);
+			if (saved) assert.equal(readFileSync(file, "utf8"), body);
+			active.answer("done");
+			assert.equal((await stream.result()).stopReason, "stop");
+		}
 	});
 
 	it("stops agy once its conversation sat idle, and resumes the session with the next request", async () => {
