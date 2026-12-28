@@ -117,7 +117,7 @@ function parseShellCommands(input: string): Array<{ cmd: string; args: string[] 
   return commands;
 }
 
-const PIP_SUGGESTION = "Use uv instead:\n\n  To install a package for a script: uv run --with PACKAGE python script.py\n  To add a dependency to the project: uv add PACKAGE";
+const PIP_SUGGESTION = "Use uv instead: uv add PACKAGE (project dependency) or uv run --with PACKAGE python script.py (one script)";
 
 export function registerUvGuard(pi: ExtensionAPI): void {
   pi.on("tool_call", async (event) => {
@@ -125,13 +125,13 @@ export function registerUvGuard(pi: ExtensionAPI): void {
     const raw = String((event.input as { command?: string })?.command ?? "");
     if (!/p/i.test(raw)) return;
     for (const { cmd, args } of parseShellCommands(raw)) {
-      if (cmd === "pip" || cmd === "pip3") return { block: true, reason: `pip is blocked. ${PIP_SUGGESTION}` };
-      if (cmd === "poetry") return { block: true, reason: "poetry is blocked. Use uv instead of poetry (uv init, uv add, uv sync, uv run)" };
+      if (cmd === "pip" || cmd === "pip3") return { block: true, reason: `${cmd} is blocked. ${PIP_SUGGESTION}` };
+      if (cmd === "poetry") return { block: true, reason: "poetry is blocked. Use uv instead: uv init, uv add, uv sync, uv run" };
       if (cmd === "python" || cmd === "python3") {
         const lower = args.map((a) => a.toLowerCase());
         const reason = lower.some((a) => a === "pip" || a === "-mpip") ? `${cmd} -m pip is blocked. ${PIP_SUGGESTION}`
-          : lower.some((a) => a === "venv" || a === "-mvenv") ? `${cmd} -m venv is blocked. Use uv instead:\n\n  To create a virtual environment: uv venv`
-            : `${cmd} should be run via uv. Use: uv run python <args>`;
+          : lower.some((a) => a === "venv" || a === "-mvenv") ? `${cmd} -m venv is blocked. Use uv instead: uv venv`
+            : `${cmd} is blocked. Use uv instead: uv run python <args>`;
         return { block: true, reason };
       }
     }
@@ -156,8 +156,8 @@ export function registerJjHint(pi: ExtensionAPI): void {
     if (event.toolName !== "bash") return;
     const command = String((event.input as { command?: string })?.command ?? "");
     if (!command.trim() || !/g/i.test(command) || !/i/i.test(command) || !/t/i.test(command) || !parseShellCommands(command).some((c) => c.cmd === "git")) return;
-    const adopt = walkUpFor(ctx.cwd, ".git") && !walkUpFor(ctx.cwd, ".jj") ? "This repo is not a jj repo yet; adopt jj with `jj git init --colocate`, then prefer" : "Prefer";
-    const note = `\n\n[${adopt} jj commands over git. Run \`jj --help\` for available commands.]`, needle = note.trim();
+    const adopt = walkUpFor(ctx.cwd, ".git") && !walkUpFor(ctx.cwd, ".jj") ? "This repo is not a jj repo yet; adopt jj with jj git init --colocate, then prefer" : "Prefer";
+    const note = `\n\n[${adopt} jj commands over git. Run jj --help for available commands.]`, needle = note.trim();
     const seen = ctx.sessionManager.buildContextEntries().some((e) => e.type === "message" && e.message.role === "toolResult" && e.message.content.some((p) => p.type === "text" && p.text.includes(needle)));
     if (seen) return;
     const last = event.content.findLastIndex((p) => p.type === "text");

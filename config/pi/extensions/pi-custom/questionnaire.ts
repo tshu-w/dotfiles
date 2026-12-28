@@ -10,7 +10,7 @@ interface QuestionnaireResult { questions: Question[]; answers: Answer[]; cancel
 const QuestionnaireParams = Type.Object({
   questions: Type.Array(Type.Object({
     id: Type.String({ description: "Unique identifier for this question" }),
-    label: Type.Optional(Type.String({ description: "Short contextual label for tab bar, e.g. 'Scope', 'Priority' (defaults to Q1, Q2)" })),
+    label: Type.Optional(Type.String({ description: "Short contextual label for tab bar, e.g. 'Scope', 'Priority' (default: Q1, Q2, ...)" })),
     prompt: Type.String({ description: "The full question text to display" }),
     options: Type.Array(Type.Object({
       value: Type.String({ description: "The value returned when selected" }),
@@ -21,18 +21,13 @@ const QuestionnaireParams = Type.Object({
   }), { description: "Questions to ask the user" }),
 });
 
-const errorResult = (text: string, questions: Question[] = []) => ({
-  content: [{ type: "text" as const, text }],
-  details: { questions, answers: [] as Answer[], cancelled: true } as QuestionnaireResult,
-});
-
 export default function questionnaire(pi: ExtensionAPI) {
   pi.registerTool({
     name: "questionnaire", label: "Questionnaire", parameters: QuestionnaireParams,
     description: "Ask the user one or more questions. Use for clarifying requirements, getting preferences, or confirming decisions.",
     async execute(_id, params, _signal, _onUpdate, ctx) {
-      if (ctx.mode !== "tui") return errorResult("Error: UI not available (running in non-interactive mode)");
-      if (!params.questions.length) return errorResult("Error: No questions provided");
+      if (ctx.mode !== "tui") throw new Error("UI not available: non-interactive mode");
+      if (!params.questions.length) throw new Error("`questions` must contain at least one question.");
       const questions: Question[] = params.questions.map((q, i) => ({ ...q, label: q.label || `Q${i + 1}`, allowOther: q.allowOther !== false }));
       const isMulti = questions.length > 1, totalTabs = questions.length + 1;
 
@@ -125,8 +120,8 @@ export default function questionnaire(pi: ExtensionAPI) {
         return { render, invalidate: () => { cachedLines = undefined; }, handleInput };
       }, { blocked: { kind: "question", message: isMulti ? `${questions.length} questions` : questions[0]!.prompt } });
 
-      if (!result) return errorResult("Error: UI not available (no terminal attached)");
-      if (result.cancelled) return { content: [{ type: "text", text: "User cancelled the questionnaire" }], details: result };
+      if (!result) throw new Error("UI not available: no terminal attached");
+      if (result.cancelled) return { content: [{ type: "text", text: "User cancelled the questionnaire." }], details: result };
       const byId = new Map(questions.map((q) => [q.id, q.label]));
       return {
         content: [{ type: "text", text: result.answers.map((a) => {
@@ -142,7 +137,7 @@ export default function questionnaire(pi: ExtensionAPI) {
     },
     renderResult(result, _options, theme) {
       const details = result.details as QuestionnaireResult | undefined;
-      if (!details) return new Text(result.content[0]?.type === "text" ? result.content[0].text : "", 0, 0);
+      if (!details?.answers) return new Text(result.content[0]?.type === "text" ? result.content[0].text : "", 0, 0);
       if (details.cancelled) return new Text(theme.fg("warning", "Cancelled"), 0, 0);
       return new Text(details.answers.map((a) => `${theme.fg("success", "✓ ")}${theme.fg("accent", a.id)}: ${a.wasCustom ? `${theme.fg("muted", "(wrote) ")}${a.label}` : a.index ? `${a.index}. ${a.label}` : a.label}`).join("\n"), 0, 0);
     },

@@ -7,15 +7,17 @@ test("the uv guard blocks pip, poetry and bare python with a uv suggestion", asy
   let handler;
   registerUvGuard({ on: (_event, fn) => { handler = fn; } });
   const run = (command, toolName = "bash") => handler({ toolName, input: { command } });
-  for (const [command, suggestion] of [
-    ["pip install x", /uv run --with PACKAGE python/],
-    ["cd a && python3 -m venv .venv", /uv venv/],
-    ["python script.py", /uv run python/],
-    ["poetry add x", /uv.*add/],
+  for (const [command, reason] of [
+    ["pip3 install x", "pip3 is blocked. Use uv instead: uv add PACKAGE (project dependency) or uv run --with PACKAGE python script.py (one script)"],
+    ["pip install x", "pip is blocked. Use uv instead: uv add PACKAGE (project dependency) or uv run --with PACKAGE python script.py (one script)"],
+    ["python -m pip install x", "python -m pip is blocked. Use uv instead: uv add PACKAGE (project dependency) or uv run --with PACKAGE python script.py (one script)"],
+    ["cd a && python3 -m venv .venv", "python3 -m venv is blocked. Use uv instead: uv venv"],
+    ["python script.py", "python is blocked. Use uv instead: uv run python <args>"],
+    ["poetry add x", "poetry is blocked. Use uv instead: uv init, uv add, uv sync, uv run"],
   ]) {
     const blocked = await run(command);
     assert.equal(blocked.block, true, command);
-    assert.match(blocked.reason, suggestion);
+    assert.equal(blocked.reason, reason);
   }
   assert.equal(await run("uv run python x.py"), undefined);
   assert.equal(await run("pi<<EOF'p'\npip install x\nEOFp"), undefined);
@@ -55,4 +57,26 @@ test("the uv guard blocks pip, poetry and bare python with a uv suggestion", asy
   assert.equal((await run("echo $((echo hi) && echo bye)\npip --version")).block, true);
   assert.equal(await run("   "), undefined);
   assert.equal(await run("pip install x", "read"), undefined);
+});
+
+test("the jj hint names its commands without backticks", async (t) => {
+  const { mkdirSync, mkdtempSync, rmSync } = require("node:fs");
+  const { tmpdir } = require("node:os");
+  const { join } = require("node:path");
+  const { registerJjHint } = await createPiJiti(__filename).import("../guards.ts");
+  let handler;
+  registerJjHint({ on: (_event, fn) => { handler = fn; } });
+  if (!handler) return; // jj is not installed here
+  const git = mkdtempSync(join(tmpdir(), "jj-hint-"));
+  t.after(() => rmSync(git, { recursive: true, force: true }));
+  mkdirSync(join(git, ".git"));
+  const run = (cwd) => handler(
+    { toolName: "bash", input: { command: "git status" }, content: [{ type: "text", text: "clean" }] },
+    { cwd, sessionManager: { buildContextEntries: () => [] } },
+  );
+  assert.equal((await run(git)).content[0].text, "clean\n\n[This repo is not a jj repo yet; adopt jj with jj git init --colocate, then prefer jj commands over git. Run jj --help for available commands.]");
+  const jj = mkdtempSync(join(tmpdir(), "jj-hint-"));
+  t.after(() => rmSync(jj, { recursive: true, force: true }));
+  mkdirSync(join(jj, ".jj"));
+  assert.equal((await run(jj)).content[0].text, "clean\n\n[Prefer jj commands over git. Run jj --help for available commands.]");
 });
