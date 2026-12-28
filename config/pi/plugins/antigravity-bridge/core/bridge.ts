@@ -7,7 +7,7 @@ import {
   isContextOverflow, isRetryableAssistantError,
   type AssistantMessage, type AssistantMessageEventStream, type Model, type SimpleStreamOptions, type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { AGENT_DEFINITION, createAcpConnection, mcpServerName } from "./transport.ts";
+import { AGENT_DEFINITION, createAcpConnection, mcpServerName, requireWorkingDirectory } from "./transport.ts";
 import { HISTORY_IMPORT_POLICY, MAX_PROMPT_TEXT_BYTES, PROMPT_TOO_LONG, boundedToolResultText, prepareHistory, splitPromptText, writeHistory, type ImportLosses } from "./history.ts";
 import { createNativeUsageReader, type NativeContextIntegrity, type NativeUsageSnapshot } from "./usage.ts";
 import { bindAbort, digest, finishStream, outputFor, projectSystemPrompt } from "./system-prompt.ts";
@@ -309,6 +309,7 @@ export function createAntigravityBridge(options: {
     const continuing = rebasedTool !== undefined, currentPrompt = continuing ? [{ type: "text", text: "Continue from the tool result above." }] : promptContent(messages.slice(boundary));
     if (estimateAdmission(systemPrompt, effective.tools, messages.slice(0, boundary), currentPrompt, serverName) > selected.contextWindow) throw new Error(PROMPT_TOO_LONG);
 
+    if (!prompting) requireWorkingDirectory(options.cwd());
     const env = { ...process.env, ...settings.env }, requestedRoot = resolve(options.cwd(), env.GEMINI_HOME || join(env.HOME || homedir(), ".gemini"));
     let root: string | undefined; try { root = realpathSync(requestedRoot); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
     // Whether an imported result too long for agy is saved for Pi's `read`; a native session pointing to such files is

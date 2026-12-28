@@ -113,7 +113,7 @@ function harness(t, initialized = { agentCapabilities }, session = {}, options =
       },
     };
   };
-  const bridge = createAntigravityBridge({ usageReader, ...options, cwd: () => CUSTOM, connect: async (cwd, handlers, tools, env, signal, profile) => {
+  const bridge = createAntigravityBridge({ usageReader, ...options, cwd: options.cwd ?? (() => CUSTOM), connect: async (cwd, handlers, tools, env, signal, profile) => {
     let used;
     const update = params => {
       if (params.sessionId === connection.sessionId && params.update?.sessionUpdate === "usage_update"
@@ -430,6 +430,30 @@ test("imports the history again once Pi's tools stop running where a saved resul
   assert.equal(h.databases.length, 2);
   assert.doesNotMatch(nativeField(importedRows(h.databases[1])[2].step_payload, 140, 2, 1).toString(), /saved to/);
   await finishTurn({ stream, connection: h.connections[3] });
+});
+
+test("a request whose working directory does not exist says so before Antigravity's folder or a checkpoint is touched", async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-cwd-test-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cwd = join(root, "missing");
+  let claimed = false;
+  const bridge = createAntigravityBridge({ cwd: () => cwd, piSessionId: () => "pi-cwd-owner", claim: () => { claimed = true; return true; }, connect: async () => assert.fail("agy started") });
+  bridge.restore({ sessionId: randomUUID(), imported: true, configuration: "x", historyLength: 1, historyKey: "x" });
+  const answer = await bridge.streamSimple(model, ai.normalizeContext({ systemPrompt: "s", tools: [tool], messages: importedHistory() }), { env: { GEMINI_HOME: "relative" } }).result();
+  assert.equal(answer.errorMessage, `Working directory does not exist: ${cwd}\nCannot start Antigravity.`);
+  assert.equal(claimed, false);
+});
+
+test("a new turn on a live session says the working directory is gone", async (t) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-cwd-live-")));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const h = harness(t, undefined, {}, { cwd: () => dir });
+  const messages = [user("hi")];
+  const first = await started(h, messages);
+  messages.push(await finishTurn(first));
+  rmSync(dir, { recursive: true });
+  const answer = await h.stream([...messages, user("again")]).result();
+  assert.equal(answer.errorMessage, `Working directory does not exist: ${dir}\nCannot start Antigravity.`);
 });
 
 test("imports the whole prefix once after writer stop and sends only the new user suffix", async (t) => {
@@ -3571,6 +3595,16 @@ test("startup failure and absent executable reject without exposing stderr", asy
   await assert.rejects(createAcpConnection(root, noopCallbacks), /ACP/);
   process.env.AGY_ACP_BIN = join(root, "missing-executable");
   await assert.rejects(createAcpConnection(root, noopCallbacks), /Unable to start agy ACP/);
+});
+
+test("a working directory that does not exist or is not accessible rejects before agy starts", async (t) => {
+  fixture(t);
+  const file = join(root, "file"), locked = join(root, "locked");
+  writeFileSync(file, "");
+  mkdirSync(locked, { mode: 0o600 });
+  t.after(() => chmodSync(locked, 0o700));
+  for (const [cwd, message] of [[join(root, "missing"), "does not exist"], [file, "does not exist"], [join(file, "below"), "does not exist"], ...(process.getuid?.() === 0 ? [] : [[locked, "is not accessible"], [join(locked, "child"), "is not accessible"]])])
+    await assert.rejects(createAcpConnection(cwd, noopCallbacks), { message: `Working directory ${message}: ${cwd}\nCannot start Antigravity.` });
 });
 
 test("provider environment overrides reach the child and cancellation interrupts startup", { timeout: 3000 }, async (t) => {

@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { accessSync, constants, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createServer } from "node:http";
@@ -23,8 +23,22 @@ export interface AcpRequestOptions { timeoutMs?: number; signal?: AbortSignal; }
 
 type PendingRequest = { method: string; sessionId?: string; resolve(v: any): void; reject(e: Error): void; timeoutMs: number; toolWaits: number; sent?: boolean; cancelling?: boolean; timer?: ReturnType<typeof setTimeout>; removeAbort?(): void };
 
+/** Throws when `cwd`, where Antigravity would start, is not a directory it can enter. */
+export function requireWorkingDirectory(cwd: string): void {
+  let directory = false;
+  const inaccessible = () => new Error(`Working directory is not accessible: ${cwd}\nCannot start Antigravity.`);
+  try { directory = statSync(cwd).isDirectory(); } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "EACCES") throw inaccessible();
+    if (code !== "ENOENT" && code !== "ENOTDIR") throw e;
+  }
+  if (!directory) throw new Error(`Working directory does not exist: ${cwd}\nCannot start Antigravity.`);
+  try { accessSync(cwd, constants.X_OK); } catch { throw inaccessible(); }
+}
+
 export async function createAcpConnection(cwd: string, callbacks: AcpCallbacks, tools: AcpTool[] = [], overrides?: Record<string, string>, signal?: AbortSignal, profile?: { geminiDir: string; historyTarget?: true }) {
   signal?.throwIfAborted();
+  requireWorkingDirectory(cwd);
   const env = { ...process.env, ...overrides };
   const agentPath = join(resolve(cwd, profile?.geminiDir || env.GEMINI_HOME || join(env.HOME || homedir(), ".gemini")), "config", "agents", "pi", "agent.md");
   mkdirSync(dirname(agentPath), { recursive: true, mode: 0o700 });
