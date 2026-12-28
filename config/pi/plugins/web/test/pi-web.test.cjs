@@ -216,7 +216,7 @@ test("pattern search pages through excerpts of one fetched copy", async () => {
 	assert.doesNotMatch(textOf(last), /to continue/);
 
 	const beyond = await fetch({ ...args, offset: 99 });
-	assert.match(textOf(beyond), /No matching excerpts at `offset` 99 \(total: 12\)\.$/);
+	assert.match(textOf(beyond), /No matching excerpts at offset 99 \(total: 12\)\.$/);
 	assert.deepEqual([beyond.details.count, beyond.details.total], [0, 12]);
 
 	const absent = await fetch({ ...args, pattern: "absent" });

@@ -472,7 +472,7 @@ export function excerptPage(fetched: Fetched & { excerpts: string[] }, pattern: 
 			page.length > 0
 				? `${page.length} of ${total} matching excerpts for ${JSON.stringify(pattern)}\n\n...\n${page.join("\n...\n")}\n...`
 				: total > 0
-					? `No matching excerpts at \`offset\` ${offset} (total: ${total}).`
+					? `No matching excerpts at offset ${offset} (total: ${total}).`
 					: `No matches for ${JSON.stringify(pattern)}.`;
 		return `Title: ${title}\n\n${summary}`;
 	};
