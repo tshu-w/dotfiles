@@ -20,7 +20,7 @@ description: "Maintains the user's global board, the Org file `~/Documents/Org/r
   - `withdraw <id>` for a decision card no longer needed.
 - Update it on the spot when dispatching, receiving results, or the user decides.
 - A topic has one card: before adding a card, find the topic's existing card (`card list`, `list`) and change or move it. When a result arrives, also finish or change the cards it finishes or supersedes.
-- On the first update of a day, run `node ~/.config/pi/skills/board/scripts/board.mjs rollover`: it archives, as Org's own archiving does, the decision cards closed and the Done cards finished before today to `~/Documents/Org/archive/relay.org_archive`, and stamps today on the ones without a time. Then run `node scripts/user-errors.mjs 2` in `~/.config/pi/git/github.com/tshu-w/pi-codex-remote` (it prints method, error code, message template, and count only); when it prints lines for the previous day, add a Later card `远程插件昨日报错` with the counts (`card add Later`).
+- The script archives on its own: every command first moves the decision cards closed and the Done cards finished before today to `~/Documents/Org/archive/relay.org_archive`, as Org's own archiving does (`rollover` does just that).
 
 ## Decisions
 
@@ -32,7 +32,7 @@ description: "Maintains the user's global board, the Org file `~/Documents/Org/r
 
 ## Sending the picture (user asks, or sends "2")
 
-1. Read the whole file once and fix the cards you know are stale (done, superseded, duplicated), and do the first-update-of-the-day steps if they are due; then send it. Do not query Agents or repos for this: the user wants the picture fast. Verify first (`agent list state=running`, the latest commits of the repos involved) only in a new session or after a restart or crash, and then update the file and `#+UPDATED:`.
+1. Read the whole file once and fix the cards you know are stale (done, superseded, duplicated); then send it. Do not query Agents or repos for this: the user wants the picture fast. Verify first (`agent list state=running`, the latest commits of the repos involved) only in a new session or after a restart or crash, and then update the file and `#+UPDATED:`.
 2. Render: `node ~/.config/pi/skills/board/scripts/board.mjs` builds the HTML fragment with tabs 等你 (NEXT), 在做, 排队, 等我, 今天做完 (Done), 已定 (DONE with `:DECISION:`), and 历史 (the archived Done cards of the latest 30 days, newest first, shown only when there are any) (opens 等你 when the user has items, else 在做), writes it to `--out <file>` or a temporary file, and prints the path.
 3. Send one `message_user` with one or two sentences on what matters most (key changes, anything waiting on the user), then call `visualize(name: "board", path: <printed path>)` directly, not inside `program`, so the picture lands below the text.
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -223,25 +223,33 @@ test('opens 等你 when the user has something to decide, else 在做', () => {
   assert.match(renderBoard(RELAY.replace('** NEXT', '** CXLD')), /cur="在做"/);
 });
 
-test('CLI renders, asks, lists, answers, and rolls over relay.org and its archive', () => {
+// Runs the script, keeping stdout and stderr apart.
+const cli = (dir, file) => (...args) => {
+  const r = spawnSync(process.execPath, [fileURLToPath(new URL('./board.mjs', import.meta.url)), '--file', file, ...args], { cwd: dir, encoding: 'utf8' });
+  if (r.status) throw Object.assign(new Error(r.stderr), { stderr: r.stderr });
+  return r;
+};
+// RELAY with its cards closed and finished today, so nothing is due for the archive yet.
+const today = (() => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; })();
+const RELAY_TODAY = RELAY.replaceAll('2026-12-24', today);
+
+test('CLI renders, asks, lists, answers, and keeps cards in relay.org and its archive', () => {
   const dir = mkdtempSync(join(tmpdir(), 'relay-'));
-  const script = fileURLToPath(new URL('./board.mjs', import.meta.url));
   try {
-    const file = join(dir, 'relay.org');
-    writeFileSync(file, RELAY);
-    const run = (...args) => execFileSync(process.execPath, [script, '--file', file, ...args], { cwd: dir, encoding: 'utf8', stdio: 'pipe' });
+    const file = join(dir, 'relay.org'), full = cli(dir, file), run = (...args) => full(...args).stdout;
+    writeFileSync(file, RELAY_TODAY);
     assert.equal(run('--out', 'out.html'), `${realpathSync(dir)}/out.html\n`);
-    assert.equal(readFileSync(join(dir, 'out.html'), 'utf8'), renderBoard(RELAY));
+    assert.equal(readFileSync(join(dir, 'out.html'), 'utf8'), renderBoard(RELAY_TODAY));
     mkdirSync(join(dir, 'archive'));
     writeFileSync(join(dir, 'archive/relay.org_archive'), ARCHIVE);
     const temp = run().trim();
     try {
       assert.match(temp, /^\/.*board-.*\/board\.html$/);
-      assert.equal(readFileSync(temp, 'utf8'), renderBoard(RELAY, ARCHIVE));
+      assert.equal(readFileSync(temp, 'utf8'), renderBoard(RELAY_TODAY, ARCHIVE));
     } finally {
       rmSync(join(temp, '..'), { recursive: true, force: true });
     }
-    assert.match(run('ask', '--title', '定了', '--recommend', '好', '--unverified', '无', '--tag', 'pd'), /^P\d{6}-1\nLike-titled cards[^\n]*\n {2}2026-12-24 已定 \| 定了 \| 用新版\n/);
+    assert.match(run('ask', '--title', '定了', '--recommend', '好', '--unverified', '无', '--tag', 'pd'), new RegExp(`^P\\d{6}-1\\nLike-titled cards[^\\n]*\\n {2}${today} 已定 \\| 定了 \\| 用新版\\n`));
     assert.match(run('list'), /^P261224-1  BotFather[^\n]*\nP\d{6}-1  定了  建议：好\n$/);
     assert.equal(run('answer', 'P261224-1', '--option', '不同意'), 'P261224-1 is DONE\n');
     const id = run('card', 'add', 'Queued', '--title', '排一个', '--status', '等前一个').trim();
@@ -252,13 +260,38 @@ test('CLI renders, asks, lists, answers, and rolls over relay.org and its archiv
     assert.throws(() => run('card', 'move', id), e => /usage/.test(e.stderr));
     assert.equal(run('handled', 'm9'), '1 marked handled\n');
     assert.throws(() => run('handled'), e => /usage/.test(e.stderr));
-    assert.match(run('rollover'), /^3 archived to .*\/archive\/relay\.org_archive\n$/);
-    assert.equal(parseOrg(readFileSync(join(dir, 'archive/relay.org_archive'), 'utf8'), 0).cards.length, 5);
-    assert.deepEqual(parseOrg(readFileSync(file, 'utf8')).cards.map(c => c.title), ['BotFather 贴不贴 </script><b>', '定了', '桥补 显示', '只有事', '排一个']);
+    assert.match(run('rollover'), /^0 archived to .*\/archive\/relay\.org_archive\n$/);
+    assert.equal(readFileSync(join(dir, 'archive/relay.org_archive'), 'utf8'), ARCHIVE);
     assert.throws(() => run('--thread', 'x'), e => /thread/.test(e.stderr));
     assert.throws(() => run('answer'), e => /usage/.test(e.stderr));
     assert.throws(() => run('ask', '--title', 'a', '--recommend', 'b', '--unverified', '无', '--option', 'X'), e => /usage/.test(e.stderr));
     assert.throws(() => run('ask', '--title', 'a'), e => /missing --recommend/.test(e.stderr));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('archives on its own: any command a day later moves what finished before today, once, saying so on stderr', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'relay-'));
+  try {
+    const file = join(dir, 'relay.org'), run = cli(dir, file), archive = join(dir, 'archive/relay.org_archive');
+    writeFileSync(file, RELAY_TODAY);
+    const quiet = run('list');
+    assert.deepEqual([quiet.stdout, quiet.stderr], [listPending(RELAY_TODAY) + '\n', '']);
+    assert.equal(readFileSync(file, 'utf8'), RELAY_TODAY);
+    assert.ok(!existsSync(archive));
+    writeFileSync(file, RELAY);
+    const listed = run('list');
+    assert.deepEqual([listed.stdout, listed.stderr], [listPending(RELAY) + '\n', '3 archived\n']);
+    const moved = readFileSync(file, 'utf8');
+    assert.deepEqual(parseOrg(moved).cards.map(c => c.title), ['BotFather 贴不贴 </script><b>', '桥补 显示', '只有事']);
+    assert.match(readFileSync(archive, 'utf8'), /^# {4}-\*- mode: org -\*-\n\n\nArchived entries from file .*relay\.org\n\n\n\* DONE 定了\n/);
+    assert.equal(parseOrg(readFileSync(archive, 'utf8'), 0).cards.length, 3);
+    assert.doesNotMatch(moved, /^#\+UPDATED: (?!2026-12-24 19:50)/m);
+    const again = run('--out', 'out.html');
+    assert.deepEqual([again.stdout, again.stderr], [`${realpathSync(dir)}/out.html\n`, '']);
+    assert.equal(readFileSync(file, 'utf8'), moved);
+    assert.deepEqual(readdirSync(dir).sort(), ['archive', 'out.html', 'relay.org']);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -305,4 +338,48 @@ test('keeps the plain cards by command: add under a section, change, move, finis
   assert.equal(parseOrg(many).keywords.HANDLED_NOTES.split(' ').length, 50);
   assert.match(markHandled(RELAY, ['m3', 'm3', 'm1-1'], NOW), /^#\+HANDLED_NOTES: m1-2 m3 m1-1$/m);
   assert.match(many, /#\+HANDLED_NOTES: n10 .* n59$/m);
+});
+
+test('writes one command at a time, keeps the file\'s mode and link, and archives a card once across a retry', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'relay-'));
+  try {
+    const file = join(dir, 'relay.org'), script = fileURLToPath(new URL('./board.mjs', import.meta.url));
+    writeFileSync(file, RELAY_TODAY);
+    const asks = await Promise.all(Array.from({ length: 5 }, (_, i) => new Promise((done, fail) => {
+      const p = spawn(process.execPath, [script, '--file', file, 'ask', '--title', `并发${i}`, '--recommend', 'b', '--unverified', '无']);
+      let out = '';
+      p.stdout.on('data', d => out += d);
+      p.on('close', code => code ? fail(new Error(`exit ${code}`)) : done(out.trim()));
+    })));
+    assert.equal(new Set(asks).size, 5);
+    assert.deepEqual(parseOrg(readFileSync(file, 'utf8')).cards.filter(c => c.title.startsWith('并发')).length, 5);
+    chmodSync(file, 0o600);
+    const link = join(dir, 'link.org');
+    symlinkSync(file, link);
+    execFileSync(process.execPath, [script, '--file', link, 'card', 'add', 'Doing', '--title', '经链接'], { encoding: 'utf8' });
+    assert.ok(lstatSync(link).isSymbolicLink());
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    writeFileSync(file, RELAY);
+    execFileSync(process.execPath, [script, '--file', link, 'list'], { encoding: 'utf8', stdio: 'pipe' });
+    assert.ok(existsSync(join(dir, 'archive/relay.org_archive')) && !existsSync(join(dir, 'archive/link.org_archive')));
+    const target = join(dir, 'kept.org_archive');
+    writeFileSync(target, ARCHIVE);
+    rmSync(join(dir, 'archive/relay.org_archive'));
+    symlinkSync(target, join(dir, 'archive/relay.org_archive'));
+    writeFileSync(file, RELAY);
+    execFileSync(process.execPath, [script, '--file', file, 'list'], { encoding: 'utf8', stdio: 'pipe' });
+    assert.ok(lstatSync(join(dir, 'archive/relay.org_archive')).isSymbolicLink());
+    assert.equal(parseOrg(readFileSync(target, 'utf8'), 0).cards.length, 5);
+    rmSync(join(dir, 'archive'), { recursive: true });
+    const yesterday = RELAY.replace(':DECISION:   用新版', ':CARD:       P261224-7\n:DECISION:   用新版');
+    mkdirSync(join(dir, 'archive'));
+    writeFileSync(join(dir, 'archive/relay.org_archive'), rollover(yesterday).archived);
+    writeFileSync(file, yesterday);
+    execFileSync(process.execPath, [script, '--file', file, 'list'], { encoding: 'utf8', stdio: 'pipe' });
+    const archived = parseOrg(readFileSync(join(dir, 'archive/relay.org_archive'), 'utf8'), 0).cards;
+    assert.deepEqual(archived.map(c => c.title), ['定了', '撤了', '迁移收尾', '撤了', '迁移收尾']);
+    assert.equal(archived.filter(c => c.props.CARD === 'P261224-7').length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

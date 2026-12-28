@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Renders the user's Relay Org file (~/Documents/Org/relay.org, archived to archive/relay.org_archive) as an HTML
 // fragment and prints the path of the file it wrote; `ask`, `answer`, `list`, and `rollover` keep the file.
+import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -290,7 +291,8 @@ export const listCards = org => parseOrg(org).cards.filter(c => !c.keyword)
 /**
  * Archives, as `org-archive-subtree` does, the cards finished before today: answered or withdrawn decision cards (by
  * CLOSED) and the cards under Done (by :FINISHED:). Returns `{ org, archived }`, the new relay.org and the text to
- * append to the archive. A finished card without its time gets now, so it goes the next day.
+ * append to the archive, and `entries`, the same per card with its id. A finished card without its time gets now, so it
+ * goes the next day.
  */
 export function rollover(org, now = new Date()) {
   const { cards } = parseOrg(org), lines = org.split('\n'), today = ymd(now), out = [];
@@ -308,9 +310,9 @@ export function rollover(org, now = new Date()) {
     const own = lines.splice(card.start, card.end - card.start).map(l => /^\*+\s/.test(l) ? l.slice(card.level - 1) : l);
     addProps(own, [prop('ARCHIVE_TIME', orgStamp(now)), prop('ARCHIVE_FILE', '~/Documents/Org/relay.org'), prop('ARCHIVE_OLPATH', card.section),
       prop('ARCHIVE_CATEGORY', 'relay'), ...(card.keyword ? [prop('ARCHIVE_TODO', card.keyword)] : [])]);
-    out.unshift(own.join('\n').replace(/\n*$/, '\n'));
+    out.unshift({ id: card.props.CARD, text: own.join('\n').replace(/\n*$/, '\n') });
   }
-  return { org: lines.join('\n'), archived: out.join('\n') };
+  return { org: lines.join('\n'), archived: out.map(e => e.text).join('\n'), entries: out };
 }
 
 /** Where relay.org archives to: its `#+ARCHIVE:` location, else Org's default beside it. */
@@ -588,6 +590,45 @@ export function renderBoard(org, archive = '') {
 `;
 }
 
+// Writes a file (through a link, the file it points to) whole or not at all: to a new private sibling first, given the file's mode (a new one gets 0644, as
+// the other Org files) once written, then renamed over it; the sibling goes if anything fails.
+async function save(file, text) {
+  file = await realpath(file).catch(e => { if (e.code === 'ENOENT') return file; throw e; });
+  const mode = ((await stat(file).catch(() => null))?.mode ?? 0o644) & 0o777, temp = `${file}.${process.pid}.tmp`;
+  await mkdir(dirname(file), { recursive: true });
+  try {
+    await writeFile(temp, text, { mode: 0o600, flag: 'wx' });
+    await chmod(temp, mode);
+    await rename(temp, file);
+  } catch (e) {
+    await rm(temp, { force: true });
+    throw e;
+  }
+}
+
+// One board.mjs at a time per file, from reading it to writing it back: a lock directory in the temporary directory
+// holding its owner's pid. A lock whose owner has died is taken over; a run removes only its own. Accepted: two runs
+// finding the same dead lock at once can both take it; closing that needs an OS file lock, which Node lacks natively.
+export async function lock(file) {
+  const dir = join(tmpdir(), `board-${createHash('sha256').update(file).digest('hex').slice(0, 16)}.lock`), own = join(dir, 'pid');
+  const alive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+  for (let tries = 0; ; tries++) {
+    try {
+      await mkdir(dir);
+      await writeFile(own, String(process.pid));
+      return async () => { if (await readFile(own, 'utf8').catch(() => '') === String(process.pid)) await rm(dir, { recursive: true, force: true }); };
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      const pid = Number(await readFile(own, 'utf8').catch(() => ''));
+      // No pid yet is a run between its two steps, unless that has lasted 30 seconds.
+      const old = Date.now() - ((await stat(dir).catch(() => null))?.mtimeMs ?? Date.now()) > 30000;
+      if (pid ? !alive(pid) : old) { await rm(dir, { recursive: true, force: true }); continue; }
+      if (tries >= 200) throw new Error(`${file} is in use by another board.mjs (pid ${pid || '?'}); try again`);
+      await new Promise(done => setTimeout(done, 50));
+    }
+  }
+}
+
 async function main() {
   const { values, positionals: [command, ...args] } = parseArgs({
     allowPositionals: true,
@@ -609,46 +650,63 @@ async function main() {
       + '  | handled <note id>… | rollover\n'
       + 'ask only for what the user can answer now and work cannot go on without; what waits on another result goes under Doing.');
   }
-  const org = await readFile(values.file, 'utf8'), archiveFile = archivePath(values.file, org);
-  const archive = await readFile(archiveFile, 'utf8').catch(e => { if (e.code === 'ENOENT') return ''; throw e; });
+  // The real file, so that a link to it shares its lock and archive.
+  values.file = await realpath(values.file);
+  const release = await lock(values.file);
+  try {
+    await act(values, command, args);
+  } finally {
+    await release();
+  }
+}
+
+async function act(values, command, args) {
+  const [verb, id] = args;
+  const read = await readFile(values.file, 'utf8'), archiveFile = archivePath(values.file, read);
+  const kept = await readFile(archiveFile, 'utf8').catch(e => { if (e.code === 'ENOENT') return ''; throw e; });
+  // Every command archives first what finished before today, so no one has to remember to; nothing to do writes nothing.
+  // The archive is written first: a failure leaves the cards in relay.org rather than nowhere.
+  // A card already in the archive (an earlier run that died between the two writes) is not added again.
+  const rolled = rollover(read), count = rolled.entries.length, have = new Set(parseOrg(kept, 0).cards.map(c => c.props.CARD).filter(Boolean));
+  const fresh = rolled.entries.filter(e => !e.id || !have.has(e.id)).map(e => e.text).join('\n');
+  const archive = fresh ? (kept ? kept.replace(/\n*$/, '\n\n') : `#    -*- mode: org -*-\n\n\nArchived entries from file ${values.file}\n\n\n`) + fresh : kept;
+  if (fresh) await save(archiveFile, archive);
+  if (rolled.org !== read) await save(values.file, rolled.org);
+  if (count && command !== 'rollover') console.error(`${count} archived`);
+  const org = rolled.org;
+  const write = text => save(values.file, text);
   const tag = values.tag ?? [];
   if (command === 'list') return console.log(listPending(org));
   if (command === 'ask') {
     const added = ask(org, archive, { ...values, tag });
-    await writeFile(values.file, added.org);
+    await write(added.org);
     console.log(added.id);
     if (added.similar.length) console.log(`Like-titled cards, decided or pending; do not ask again what is decided:\n${added.similar.map(l => '  ' + l).join('\n')}`);
     return;
   }
   if (command === 'answer') {
-    await writeFile(values.file, answer(org, args[0], { option: values.option, text: values.text }));
+    await write(answer(org, args[0], { option: values.option, text: values.text }));
     return console.log(`${args[0]} is DONE`);
   }
   if (command === 'withdraw') {
-    await writeFile(values.file, withdraw(org, args[0]));
+    await write(withdraw(org, args[0]));
     return console.log(`${args[0]} is CXLD`);
   }
   if (command === 'card') {
     if (verb === 'list') return console.log(listCards(org));
     if (verb === 'add') {
       const added = addCard(org, archive, id, { ...values, tag });
-      await writeFile(values.file, added.org);
+      await write(added.org);
       return console.log(added.id);
     }
-    await writeFile(values.file, setCard(org, id, { status: values.status, note: values.note, due: values.due, to: values.to, done: verb === 'done' }));
+    await write(setCard(org, id, { status: values.status, note: values.note, due: values.due, to: values.to, done: verb === 'done' }));
     return console.log(verb === 'done' ? `${id} is in Done` : `${id} changed`);
   }
   if (command === 'handled') {
-    await writeFile(values.file, markHandled(org, args));
+    await write(markHandled(org, args));
     return console.log(`${args.length} marked handled`);
   }
-  if (command === 'rollover') {
-    const rolled = rollover(org);
-    // The archive first: a failure leaves the cards in relay.org rather than nowhere.
-    if (rolled.archived) await writeFile(archiveFile, (archive || `#    -*- mode: org -*-\n\n\nArchived entries from file ${values.file}\n\n\n`).replace(/\n*$/, '\n\n') + rolled.archived);
-    await writeFile(values.file, rolled.org);
-    return console.log(`${(rolled.archived.match(/^\* /gm) ?? []).length} archived to ${archiveFile}`);
-  }
+  if (command === 'rollover') return console.log(`${count} archived to ${archiveFile}`);
   const html = renderBoard(org, archive);
 
   const out = values.out ? resolve(values.out) : join(await mkdtemp(join(tmpdir(), 'board-')), 'board.html');
