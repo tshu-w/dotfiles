@@ -230,10 +230,10 @@ test('lists messages to the user that may have gone unseen, until the user says 
   assert.equal(parseOrg(markSeen(two, ['call_1', 'call_2'], NOW)).cards.filter(c => c.section === 'Unseen').length, 0);
   assert.equal(replyPrompt([{ card: '另一条', choice: '', text: '', seen: 'call_2' }]), '· 看到了：另一条');
   const quoted = addUnseen(KANBAN, 'call_3', ':codex-annotation{index="1"} 好。现在 Domo 那边\n下一行', at(21, 30));
-  assert.equal(parseOrg(quoted).cards.find(c => c.props.MSG === 'call_3').title, '好。');
-  assert.deepEqual([gist('  \n::note[x]{a=1}\n\n第一行没有句号\n第二行'), gist('推吗？还是等'), gist('好问题，我说不准。已另派'), gist('1. 要不要等测试跑完？再说'), gist('· 你好'), gist('Done. Push now?')], ['第一行没有句号', '推吗？', '好问题，我说不准。', '要不要等测试跑完？', '你好', 'Done.']);
+  assert.equal(parseOrg(quoted).cards.find(c => c.props.MSG === 'call_3').title, '好。现在 Domo 那边');
+  assert.deepEqual([gist('  \n::note[x]{a=1}\n\n第一行没有句号\n第二行'), gist('推吗？还是等'), gist('好问题，我说不准。已另派'), gist('1. 要不要等测试跑完？再说'), gist('· 你好'), gist('Done. Push now?'), gist('好。现在推吗？然后呢'), gist('嗯')], ['第一行没有句号', '推吗？还是等', '好问题，我说不准。', '要不要等测试跑完？', '你好', 'Done.', '好。现在推吗？', '嗯']);
   const old = KANBAN.replace('* Unseen\n', '* Unseen\n** :codex-annotation{index="1"} 好。现在 Domo 那…\n:PROPERTIES:\n:MSG:      call_0\n:SENT:     [2026-12-24 Thu 08:00]\n:END:\n');
-  assert.match(renderBoard(old, '', at(9)), /var unseen=\[\["call_0","08:00","好。"\]\]/);
+  assert.match(renderBoard(old, '', at(9)), /var unseen=\[\["call_0","08:00","好。现在 Domo 那…"\]\]/);
 });
 
 test('drops the messages listed as unseen for over 24 hours, and shows the rest under a 没看到 tab, none while empty', () => {

@@ -364,13 +364,18 @@ function unseenEnd(lines) {
 }
 
 /**
- * A message's gist for the 没看到 list: its first sentence (up to 。！？!? or the line's end), past any directive it
- * starts with (`:codex-annotation{…}`), at most 40 characters.
+ * A message's gist for the 没看到 list: its first sentence (up to 。！？!?, a period before a space, or the line's end),
+ * and the second too when the first is under 4 characters (好。), past any directive (`:codex-annotation{…}`) and list
+ * marker it starts with, at most 40 characters.
  */
 export function gist(text) {
-  const line = one(text.replace(/^(?:\s*:{1,3}[\w-]+(?:\[[^\]\n]*\])?(?:\{[^}\n]*\})?)+/, '').split('\n').find(l => l.trim()) ?? '');
-  const first = Array.from(/^.*?(?:[。！？!?]|$)/u.exec(line)[0]);
-  return first.length > 40 ? first.slice(0, 40).join('') + '…' : first.join('');
+  const line = one(text.replace(/^(?:\s*:{1,3}[\w-]+(?:\[[^\]\n]*\])?(?:\{[^}\n]*\})?)+/, '').split('\n').find(l => l.trim()) ?? '')
+    .replace(/^(?:[-*+•·]|\d+[.)])\s+/, '');
+  const sentence = from => /^.*?(?:[。！？!?]|\.(?=\s)|$)/u.exec(line.slice(from))[0];
+  let first = sentence(0);
+  if (Array.from(first).length < 4) first += sentence(first.length);
+  const chars = Array.from(first.trim());
+  return chars.length > 40 ? chars.slice(0, 40).join('') + '…' : chars.join('');
 }
 
 /** Lists a message to the user as possibly unseen: its id (the message_user call), its first line, when it was sent. */
