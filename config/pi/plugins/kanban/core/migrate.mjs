@@ -5,8 +5,9 @@
 // --apply works in place, under the old board.mjs's lock: it copies projects.org and the old extension's state into
 // <backup>, writes kanban.org, its archive, and projects.org, copies the state into <state-to>, and last moves
 // relay.org and its archive into <backup>, after which the old board.mjs stops with an error.
-// map.json gives a card, by its old id, another `project`, `state`, or `scheduled` (YYYY-MM-DD) than the rules in
-// card() below; it is meant for what the user said outright, such as a card set aside.
+// map.json gives a card, by its old id, another `project`, `state`, `scheduled` (YYYY-MM-DD), or `title` than the rules
+// in card() below; it is meant for what the user said outright, such as a card set aside, and for the name of a card
+// the old `ask --on` renamed to its question (which stays in ASK).
 import { copyFile, cp, mkdir, readFile, readdir, realpath, rename } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -74,7 +75,7 @@ function card(lines, c, from, map = {}) {
   const planning = [closed && `CLOSED: [${closed}]`, deadline && `DEADLINE: ${deadline}`, scheduled && `SCHEDULED: <${scheduled}>`].filter(Boolean).join(' ');
   return {
     keyword, project: map.project ?? projectOf(c), scheduled,
-    lines: [`${'*'.repeat(c.level)} ${keyword} ${c.title}${tags.length ? ` :${tags.join(':')}:` : ''}`, ...(planning ? [planning] : []), ':PROPERTIES:', ...props.map(([k, v]) => prop(k, v)), ':END:',
+    lines: [`${'*'.repeat(c.level)} ${keyword} ${map.title ?? c.title}${tags.length ? ` :${tags.join(':')}:` : ''}`, ...(planning ? [planning] : []), ':PROPERTIES:', ...props.map(([k, v]) => prop(k, v)), ':END:',
       ...(log.length ? [':LOGBOOK:', ...log, ':END:'] : []), ...rest(lines, c)],
   };
 }

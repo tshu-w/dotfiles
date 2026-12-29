@@ -191,6 +191,8 @@ test('the picture keeps the old questions out of 历史 and shows today\'s in �
 test('a map names a project or state the rules would not, and only cards that exist', () => {
   const { org } = migrate({ relay: RELAY, archive: '', projects: PROJECTS, file: '/x/kanban.org', map: { 'C261229-2': { state: 'HOLD', scheduled: '2027-01-05' } } }, NOW);
   assert.deepEqual([byId(org)['C261229-2'].keyword, byId(org)['C261229-2'].scheduled], ['HOLD', '2027-01-05 Tue']);
+  const named = byId(migrate({ relay: RELAY, archive: '', projects: PROJECTS, file: '/x/kanban.org', map: { 'C261229-9': { title: '推送' } } }, NOW).org)['C261229-9'];
+  assert.deepEqual([named.keyword, named.title, named.props.ASK], ['NEXT', '推送', '推不推']);
   assert.throws(() => migrate({ relay: RELAY, archive: '', projects: PROJECTS, file: '/x/kanban.org', map: { 'C261229-2': { project: '没有' } } }, NOW), /No project named 没有 in `projects\.org`/);
 });
 
