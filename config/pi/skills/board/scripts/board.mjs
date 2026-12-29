@@ -2,7 +2,7 @@
 // Renders the user's Relay Org file (~/Documents/Org/relay.org, archived to archive/relay.org_archive) as an HTML
 // fragment and prints the path of the file it wrote; `ask`, `answer`, `list`, and `rollover` keep the file.
 import { createHash } from 'node:crypto';
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -898,5 +898,9 @@ async function act(values, command, args) {
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
-  main().catch(e => { console.error(e.message); process.exit(1); });
+  // After the move to the kanban plugin, relay.org is gone: say so rather than start a new one.
+  main().catch(e => {
+    console.error(e.code === 'ENOENT' && existsSync(join(dirname(FILE), 'kanban.org')) ? 'relay.org has moved to kanban.org; the kanban plugin takes over once the session restarts.' : e.message);
+    process.exit(1);
+  });
 }

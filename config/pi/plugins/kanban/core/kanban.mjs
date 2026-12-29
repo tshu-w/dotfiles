@@ -164,12 +164,15 @@ function setPlanning(own, key, value) {
   if (has) line ? own[1] = line : own.splice(1, 1);
   else if (line) own.splice(1, 0, line);
 }
-// Puts a state change first in the heading's LOGBOOK, as Org writes it, with its note's lines indented under it; a
-// note line that would close or open a drawer gets Org's comma escape.
+/**
+ * A state change's LOGBOOK lines, as Org writes them, with its note's lines indented under it; a note line that would
+ * close or open a drawer gets Org's comma escape.
+ */
+export const stateLines = (to, from, ts, note = []) => [`- State ${`"${to}"`.padEnd(12)} from ${from ? `"${from}"`.padEnd(12) : ' '.repeat(12)} [${ts}]${note.length ? ' \\\\' : ''}`,
+  ...note.flatMap(n => n.split('\n')).map(l => l.trim()).filter(Boolean).map(l => '  ' + l.replace(/^(?=:[\w-]+:\s*$)/, ','))];
+// Puts a state change first in the heading's LOGBOOK.
 function logState(own, to, from, ts, note = []) {
-  const entry = [`- State ${`"${to}"`.padEnd(12)} from ${from ? `"${from}"`.padEnd(12) : ' '.repeat(12)} [${ts}]${note.length ? ' \\\\' : ''}`,
-    ...note.flatMap(n => n.split('\n')).map(l => l.trim()).filter(Boolean).map(l => '  ' + l.replace(/^(?=:[\w-]+:\s*$)/, ','))];
-  const at = afterDrawer(own);
+  const entry = stateLines(to, from, ts, note), at = afterDrawer(own);
   if (/^\s*:LOGBOOK:\s*$/i.test(own[at] ?? '')) own.splice(at + 1, 0, ...entry);
   else own.splice(at, 0, ':LOGBOOK:', ...entry, ':END:');
 }
@@ -595,16 +598,17 @@ export function renderBoard(org, archive = '', now = new Date()) {
     data[tab] = open.filter(c => shows(c, today)).map(c => rowOf(c, now));
     colors[tab] = color;
   }
-  // 已定: the questions answered today, each with what was decided.
-  data['已定'] = open.flatMap(c => logOf(c).filter(e => e.from === 'NEXT' && e.ts.slice(0, 10) === today && e.note.some(n => n.startsWith('定了：')))
-    .map(e => [c.title, e.note.find(n => n.startsWith('定了：')).slice(3), '', '', '', '', false, projectOf(c.section).name]));
+  // 已定: the questions answered today, each with what was decided; the archive holds today's only from a migration.
+  data['已定'] = [...open, ...parseOrg(archive, 0).cards].flatMap(c => logOf(c).filter(e => e.from === 'NEXT' && e.ts.slice(0, 10) === today && e.note.some(n => n.startsWith('定了：')))
+    .map(e => [c.title, e.note.find(n => n.startsWith('定了：')).slice(3), '', '', '', '', false, c.level === 2 ? projectOf(c.section).name : '']));
   colors['已定'] = GRAY;
   // Messages to the user that may have gone unseen: [message id, when sent, first line].
   const unseen = cards.filter(c => c.section === 'Unseen' && c.props.MSG).map(c => [c.props.MSG, sentAt(c.props.SENT ?? '', now), c.title]);
   // 历史: the archived DONE cards by the day they closed, newest first, labelled by the old board's day when kept.
   const days = {}, labels = {};
   for (const c of parseOrg(archive, 0).cards) {
-    if (c.keyword !== 'DONE' || !c.closed) continue;
+    // The old board's question cards, each answered on its own, stay out.
+    if (c.keyword !== 'DONE' || !c.closed || c.props.ARCHIVE_OLPATH === 'Ask') continue;
     const day = c.closed.slice(0, 10);
     (days[day] ??= []).push([c.title, c.props.PROGRESS ?? '']);
     labels[day] ??= c.props.BOARD_DAY ?? day;
@@ -875,7 +879,7 @@ export function renderBoard(org, archive = '', now = new Date()) {
 
 // Writes a file (through a link, the file it points to) whole or not at all: to a new private sibling first, given the file's mode (a new one gets 0644, as
 // the other Org files) once written, then renamed over it; the sibling goes if anything fails.
-async function save(file, text) {
+export async function save(file, text) {
   file = await realpath(file).catch(e => { if (e.code === 'ENOENT') return file; throw e; });
   const mode = ((await stat(file).catch(() => null))?.mode ?? 0o644) & 0o777, temp = `${file}.${process.pid}.tmp`;
   await mkdir(dirname(file), { recursive: true });
@@ -890,10 +894,11 @@ async function save(file, text) {
 }
 
 // One kanban.mjs at a time per file, from reading it to writing it back: a lock directory in the temporary directory
-// holding its owner's pid. A lock whose owner has died is taken over; a run removes only its own. Accepted: two runs
-// finding the same dead lock at once can both take it; closing that needs an OS file lock, which Node lacks natively.
-export async function lock(file) {
-  const dir = join(tmpdir(), `kanban-${createHash('sha256').update(file).digest('hex').slice(0, 16)}.lock`), own = join(dir, 'pid');
+// holding its owner's pid, named by `prefix` (the old board.mjs used `board`). A lock whose owner has died is taken
+// over; a run removes only its own. Accepted: two runs finding the same dead lock at once can both take it; closing
+// that needs an OS file lock, which Node lacks natively.
+export async function lock(file, prefix = 'kanban') {
+  const dir = join(tmpdir(), `${prefix}-${createHash('sha256').update(file).digest('hex').slice(0, 16)}.lock`), own = join(dir, 'pid');
   const alive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
   for (let tries = 0; ; tries++) {
     try {
