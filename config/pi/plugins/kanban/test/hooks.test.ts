@@ -142,7 +142,8 @@ test("showsBoard: visualize named board, or kanban.mjs with options only", () =>
 	assert.ok(showsBoard("visualize", { name: "board" }));
 	assert.ok(!showsBoard("visualize", { name: "other" }));
 	for (const command of ["node ~/.config/pi/plugins/kanban/core/kanban.mjs", "node kanban.mjs --out /tmp/k.html", "node kanban.mjs --preview --out=/tmp/k.html", "cd /tmp && node kanban.mjs --file a.org --out b.html"]) assert.ok(showsBoard("bash", { command }), command);
-	for (const command of ["node kanban.mjs card list", "node kanban.mjs --preview list", "node kanban.mjs --out /tmp/k.html list", "node other.mjs"]) assert.ok(!showsBoard("bash", { command }), command);
+	for (const command of ["node kanban.mjs card list", "node kanban.mjs --preview list", "node kanban.mjs --out /tmp/k.html list", "node other.mjs", "node kanban.mjs -- list", "node kanban.mjs --out 'a;b' list"]) assert.ok(!showsBoard("bash", { command }), command);
+	assert.ok(showsBoard("bash", { command: "echo 'x;y' && node kanban.mjs --out \"/tmp/a b.html\"" }));
 });
 
 test("leaves out the messages of a run that showed the board, also across a reload, and still reads a reply to them", async () => {

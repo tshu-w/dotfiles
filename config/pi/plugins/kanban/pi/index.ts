@@ -40,16 +40,32 @@ const FLAGS = new Set(["--preview", "--queued"]);
 export function showsBoard(tool: string, input: { name?: unknown; command?: unknown } | undefined) {
 	if (tool === "visualize") return input?.name === "board";
 	if (tool !== "bash" || typeof input?.command !== "string") return false;
-	return input.command.split(/[;&|]+/).some(part => {
-		const words = part.trim().split(/\s+/), at = words.findIndex(w => /kanban\.mjs$/.test(w));
+	return commandsOf(input.command).some(words => {
+		const at = words.findIndex(w => /kanban\.mjs$/.test(w));
 		if (at < 0) return false;
 		for (let i = at + 1; i < words.length; i++) {
 			const w = words[i]!;
-			if (!w.startsWith("-")) return false;
+			// A word that is no option, or any after `--`, is a command: kanban.mjs does that, not render.
+			if (!w.startsWith("-") || w === "--") return false;
 			if (!w.includes("=") && !FLAGS.has(w)) i++;
 		}
 		return true;
 	});
+}
+// A shell line's commands, each its words, quotes kept together and separators (; & |) inside them not splitting.
+function commandsOf(line: string) {
+	const commands: string[][] = [[]];
+	let word = "", quote = "", has = false;
+	const end = () => { if (has) commands.at(-1)!.push(word); word = ""; has = false; };
+	for (const ch of line) {
+		if (quote) { if (ch === quote) quote = ""; else word += ch; continue; }
+		if (ch === "'" || ch === '"') { quote = ch; has = true; }
+		else if (/\s/.test(ch)) end();
+		else if (";&|".includes(ch)) { end(); if (commands.at(-1)!.length) commands.push([]); }
+		else { word += ch; has = true; }
+	}
+	end();
+	return commands;
 }
 const clean = (text: string) => text.replace(/[\u2063\u200b]/g, "").replace(/\s+/g, " ");
 const textOf = (content: unknown) => typeof content === "string" ? content

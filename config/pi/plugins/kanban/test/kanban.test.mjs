@@ -470,8 +470,11 @@ test('keeps of an unseen message its first question with the sentence before it;
   assert.deepEqual(unseenOf('要不要先停？还是接着跑？'), { title: '要不要先停？', text: '要不要先停？' });
   assert.deepEqual(unseenOf('- 第一条做完了\n- 第二条：推送吗？'), { title: '第二条：推送吗？', text: '第一条做完了 第二条：推送吗？' });
   assert.deepEqual(unseenOf('Done. Push now? Or wait.'), { title: 'Push now?', text: 'Done. Push now?' });
-  const long = '前情' + '很长'.repeat(120) + '。' + '那就这样定吗？';
-  assert.equal(Array.from(unseenOf(long).text).length, 201);
+  // A long lead-in gives way to the question; a link's query is no question.
+  const long = unseenOf('前情' + '很长'.repeat(120) + '。现在推送吗？');
+  assert.equal(Array.from(long.text).length, 200);
+  assert.match(long.text, /^…(很长)+。现在推送吗？$/);
+  assert.deepEqual(unseenOf('请看 https://example.com/log?job=ship 的日志。现在推送吗？'), { title: '现在推送吗？', text: '请看 https://example.com/log?job=ship 的日志。现在推送吗？' });
   for (const text of ['还没有。现在所有东西都还在老地方，等你说「切」才动。', '看板在下面。', '是这样，同意先不加。', '好。现在 Domo 那边都改完了。']) assert.equal(addUnseen(KANBAN, 'm', text, at(21)), KANBAN, text);
   const listed = addUnseen(KANBAN, 'call_7', '看板在下面。触发的方案你定了吗？另外 Attach 装好了。', at(21));
   const c = parseOrg(listed).cards.find(c => c.props.MSG === 'call_7');

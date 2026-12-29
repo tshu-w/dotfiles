@@ -496,10 +496,11 @@ export function gist(text) {
 
 /** Whether a message asks the user something: a full-width ？, a ? ending a word, or 吗 or 要不要 anywhere in it. */
 export const asks = text => /？|\?(?=\s|$)|吗|要不要/.test(text);
-// A message's sentences, line by line, past any directive and list marker each line starts with.
+// A message's sentences, line by line, past any directive and list marker each line starts with; an ASCII ? or ! ends one
+// only before a space or the line's end, as in asks(), so a link's query does not.
 const sentencesOf = text => text.replace(/^(?:\s*:{1,3}[\w-]+(?:\[[^\]\n]*\])?(?:\{[^}\n]*\})?)+/, '').split('\n')
   .map(l => one(l).replace(/^(?:[-*+•·]|\d+[.)])\s+/, '')).filter(Boolean)
-  .flatMap(l => l.match(/.*?(?:[。！？!?]+|\.(?=\s)|$)/gu).map(s => s.trim()).filter(Boolean));
+  .flatMap(l => l.match(/.*?(?:[。！？]+|[!?](?=\s|$)|\.(?=\s)|$)/gu).map(s => s.trim()).filter(Boolean));
 const cut = (text, n) => { const chars = Array.from(text); return chars.length > n ? chars.slice(0, n).join('') + '…' : text; };
 /**
  * What the 没看到 list keeps of a message that asks something: `{ title, text }`, its first question sentence (at most
@@ -508,7 +509,10 @@ const cut = (text, n) => { const chars = Array.from(text); return chars.length >
 export function unseenOf(text) {
   const all = sentencesOf(text), at = all.findIndex(asks);
   if (at < 0) return { title: gist(text), text: '' };
-  return { title: cut(all[at], 40), text: cut(all.slice(Math.max(0, at - 1), at + 1).join(' ').replace(/([。！？])\s+/gu, '$1'), 200) };
+  // The question first, then what room is left for the sentence before it, cut from its start.
+  const question = cut(all[at], 200), room = 200 - Array.from(question).length, before = at ? Array.from(all[at - 1]) : [];
+  const lead = !before.length || room < 2 ? '' : before.length < room ? before.join('') : '…' + before.slice(before.length - room + 1).join('');
+  return { title: cut(all[at], 40), text: (lead ? lead + ' ' + question : question).replace(/([。！？])\s+/gu, '$1') };
 }
 
 // Whether a message asks what a question card already asks (or names it): the card is there for it.
