@@ -10,7 +10,7 @@ import {
   isRetryableAssistantError, resolveTranscript,
   type AssistantMessage, type AssistantMessageEventStream, type Model, type SimpleStreamOptions, type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { convertPiMessages, toolResultToMcpContent, type McpResult } from "./convert.ts";
+import { convertPiMessages, replayed, toolResultToMcpContent, type McpResult } from "./convert.ts";
 import { bindAbort, digest, finishStream, outputFor, projectSystemPrompt } from "./system-prompt.ts";
 
 export interface ClaudeSession { piSessionId: string; sessionId: string; cwd: string; size: number; tip: string; lastUuid?: string; answered?: boolean; delivered?: Record<string, string>; pending?: string[]; }
@@ -466,7 +466,7 @@ export function createClaudeBridge(options: {
     const startedGeneration = generation, startedMainGeneration = mainGeneration;
     const effective = (await request.onPayload?.(payload, model) ?? payload) as typeof payload;
     const { reasoning, maxTokens } = effective;
-    const messages = effective.messages.filter((m) => m.role !== "assistant" || (m.stopReason !== "aborted" && m.stopReason !== "error"));
+    const messages = replayed(effective.messages);
     const tools = effective.tools.slice().sort((a, b) => a.name.localeCompare(b.name)), names = new Map(tools.map((t) => [`mcp__pi__${t.name}`, t.name]));
     const guidance = names.size ? "Use only the Pi tools exposed through MCP. Short tool names in the following instructions refer to their mcp__pi__<name> counterparts." : "No tools are available for this request.";
     const systemPrompt: Options["systemPrompt"] = effective.systemPrompt !== originalPrompt ? effective.systemPrompt

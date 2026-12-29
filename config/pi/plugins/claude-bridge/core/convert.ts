@@ -29,15 +29,22 @@ export function toolResultToMcpContent(content: RawContent): McpContent {
   return blocks.length ? blocks : [{ type: "text", text: "" }];
 }
 
+// The image types Claude takes; another stops the request ("an image in the conversation could not be processed").
+const IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]), IMAGE_OMITTED = "[Pi omitted an image]";
+
 function toAnthropicBlocks(content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>, includeUnknown: boolean): ContentBlock[] {
   const blocks: ContentBlock[] = [];
   for (const b of content) {
     if (b.type === "text" && b.text) blocks.push({ type: "text", text: b.text });
-    else if (b.type === "image" && b.data && b.mimeType) blocks.push({ type: "image", source: { type: "base64", media_type: b.mimeType, data: b.data } });
+    else if (b.type === "image" && b.data && b.mimeType) blocks.push(IMAGE_TYPES.has(b.mimeType) ? { type: "image", source: { type: "base64", media_type: b.mimeType, data: b.data } } : { type: "text", text: IMAGE_OMITTED });
     else if (includeUnknown && b.type !== "text" && b.type !== "image") blocks.push({ type: "text", text: `[${b.type}]` });
   }
   return blocks;
 }
+
+/** The messages a history replays: all but failed replies, as Pi's providers leave them out. */
+export const replayed = <M extends PiMessage>(messages: readonly M[]): M[] =>
+  messages.filter((m) => m.role !== "assistant" || (m.stopReason !== "aborted" && m.stopReason !== "error"));
 
 export function convertPiMessages(messages: PiMessage[], modelId: string): { anthropicMessages: SessionMessage[] } {
   const anthropicMessages: SessionMessage[] = [], sanitizedIds = new Map<string, string>();
@@ -47,7 +54,7 @@ export function convertPiMessages(messages: PiMessage[], modelId: string): { ant
       const text = renderSystemMessageUpdate({ ...msg, sections: withoutPiDefaults(msg.sections ?? {}) });
       if (text) anthropicMessages.push({ role: "user", content: `<system-reminder>\n${text}\n</system-reminder>` });
     } else if (msg.role === "user") {
-      if (Array.isArray(msg.content)) { const parts = toAnthropicBlocks(msg.content, false); anthropicMessages.push({ role: "user", content: parts.length ? parts : "[image]" }); }
+      if (Array.isArray(msg.content)) { const parts = toAnthropicBlocks(msg.content, false); anthropicMessages.push({ role: "user", content: parts.length ? parts : msg.content.some((b) => b.type === "image") ? "[image]" : "[empty]" }); }
       else anthropicMessages.push({ role: "user", content: (typeof msg.content === "string" && msg.content) || "[empty]" });
     } else if (msg.role === "assistant") {
       const content = Array.isArray(msg.content) ? msg.content : []; if (!content.length) continue;
