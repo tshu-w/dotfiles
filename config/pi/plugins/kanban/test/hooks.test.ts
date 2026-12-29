@@ -10,23 +10,24 @@ import { parseOrg } from "../core/kanban.mjs";
 
 const SCRIPT = fileURLToPath(new URL("../core/kanban.mjs", import.meta.url));
 const today = (() => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; })();
-const RELAY = `#+title: Relay
+const KANBAN = `#+title: Kanban
+#+TODO: HOLD(h!) TODO(t!) WAIT(w!) NEXT(n!) | DONE(d!) CXLD(c!)
+#+STARTUP: logdrawer
 #+ARCHIVE: archive/%s_archive::
 #+UPDATED: ${today} 09:00
 
-* Ask
-* Doing
-* Queued
-* Later
-* Done
+* Others
+* Unseen
 `;
+// A card's place on the board: 等我 (a result back), 排队 (TODO), or 在做.
+const col = (c: { keyword: string; props: Record<string, string> }) => c.props.RETURNED ? "Later" : c.keyword === "TODO" ? "Queued" : "Doing";
 
 type Handler = (event: any, ctx: any) => unknown;
 // A Pi stand-in that keeps the handlers, a session branch, a relay.org of its own, and the board run on it.
 function setup({ main = async () => "main-1" as string | undefined, branch = [] as any[], at = "" } = {}) {
 	// A second setup on the same folder stands for the same session after a reload.
 	const dir = at || mkdtempSync(join(tmpdir(), "board-hooks-")), file = join(dir, "relay.org");
-	if (!at) writeFileSync(file, RELAY);
+	if (!at) writeFileSync(file, KANBAN);
 	const handlers = new Map<string, Handler[]>();
 	const pi = { on: (name: string, fn: Handler) => handlers.set(name, [...handlers.get(name) ?? [], fn]) };
 	const board = (args: string[]) => new Promise<string>((done, fail) =>
@@ -59,7 +60,7 @@ test("does nothing outside the main session", async () => {
 		await s.emit("before_agent_start", { messageType: "user", prompt: "hi" });
 		await s.emit("tool_result", spawned("aaaa1111bbbb", "tg-check"));
 		assert.equal(await settle(s.emit), undefined);
-		assert.equal(readFileSync(s.file, "utf8"), RELAY);
+		assert.equal(readFileSync(s.file, "utf8"), KANBAN);
 	} finally { s.done(); }
 });
 
@@ -83,10 +84,10 @@ test("reminds once of a helper handed work without a card, and says nothing once
 		const first = await settle(s.emit) as { entries: { content: string; customType: string; display: boolean }[]; continue: boolean };
 		assert.equal(first.continue, true);
 		assert.deepEqual([first.entries.length, first.entries[0]!.customType, first.entries[0]!.display], [1, "kanban", false]);
-		assert.equal(first.entries[0]!.content, "No board card for: tg-check (aaaa1111-bbbb-cccc). Add a card with `board.mjs card add Doing --title <title> --agent <agent id>`, or attach to an existing card with `board.mjs card set <card id> --agent <agent id>`.");
+		assert.equal(first.entries[0]!.content, "No board card for: tg-check (aaaa1111-bbbb-cccc). Add a card with `kanban.mjs card add WAIT --title <title> --agent <agent id>`, or attach to an existing card with `kanban.mjs card set <card id> --agent <agent id>`.");
 		assert.equal(await settle(s.emit), undefined);
 		await s.emit("agent_settled", { aborted: false });
-		await s.board(["card", "add", "Doing", "--title", "查 Telegram", "--agent", "aaaa1111"]);
+		await s.board(["card", "add", "WAIT", "--title", "查 Telegram", "--agent", "aaaa1111"]);
 		await s.emit("tool_result", sentTo("aaaa1111-bbbb-cccc", "aaaa1111"));
 		await s.emit("tool_result", told("m2", "又交代了一句"));
 		assert.equal(await settle(s.emit), undefined);
@@ -97,27 +98,27 @@ test("moves a helper's card to 等我 when its result comes, and back to 在做 
 	const s = setup();
 	try {
 		await s.emit("session_start", { reason: "startup" });
-		await s.board(["card", "add", "Doing", "--title", "查 Telegram", "--agent", "aaaa1111-bbbb-cccc"]);
+		await s.board(["card", "add", "WAIT", "--title", "查 Telegram", "--agent", "aaaa1111-bbbb-cccc"]);
 		await s.emit("tool_result", spawned("aaaa1111-bbbb-cccc", "tg-check", true));
 		await settle(s.emit);
-		assert.equal(s.cards()[0]!.section, "Queued");
+		assert.equal(col(s.cards()[0]!), "Queued");
 		s.notice(...result("aaaa1111", "tg-check"));
 		await settle(s.emit);
-		assert.equal(s.cards()[0]!.section, "Later");
-		assert.match(s.cards()[0]!.props.RESULT!, /^\[\d{4}-\d{2}-\d{2} \w{3} \d{2}:\d{2}\]$/);
+		assert.equal(col(s.cards()[0]!), "Later");
+		assert.match(s.cards()[0]!.props.RETURNED!, /^\[\d{4}-\d{2}-\d{2} \w{3} \d{2}:\d{2}\]$/);
 		await s.emit("tool_result", sentTo("aaaa1111-bbbb-cccc", "aaaa1111"));
 		await settle(s.emit);
-		assert.deepEqual([s.cards()[0]!.section, s.cards()[0]!.props.RESULT], ["Doing", undefined]);
+		assert.deepEqual([col(s.cards()[0]!), s.cards()[0]!.props.RETURNED], ["Doing", undefined]);
 		s.notice(...result("aaaa1111", "tg-check"));
 		await s.emit("before_agent_start", { messageType: "custom", message: {} });
 		await s.emit("tool_result", told("m1", "Telegram 查完了"));
 		await settle(s.emit);
-		assert.deepEqual([s.cards()[0]!.section, s.cards()[0]!.props.RESULT], ["Later", undefined]);
+		assert.deepEqual([col(s.cards()[0]!), s.cards()[0]!.props.RETURNED], ["Doing", undefined]);
 		// A note, and a message that only quotes a result, move nothing of their own.
 		s.notice('<agent-message name="tg-check" id="aaaa1111">\n顺便说一句\n</agent-message>', { delivery: "write", sender: { id: "aaaa1111", name: "tg-check" } });
 		s.notice('<agent-message name="other" id="ffff0000">\n它说 <agent-result name="tg-check" id="aaaa1111" status="completed">\n</agent-message>', { delivery: "followUp", sender: { id: "ffff0000", name: "other" } });
 		await settle(s.emit);
-		assert.equal(s.cards()[0]!.props.RESULT, undefined);
+		assert.equal(s.cards()[0]!.props.RETURNED, undefined);
 	} finally { s.done(); }
 });
 
@@ -129,11 +130,11 @@ test("puts a helper's last event on the card it gets later", async () => {
 		s.notice(...result("aaaa1111", "tg-check"));
 		await settle(s.emit);
 		await s.emit("agent_settled", { aborted: false });
-		await s.board(["card", "add", "Doing", "--title", "查 Telegram", "--agent", "tg-check"]);
+		await s.board(["card", "add", "WAIT", "--title", "查 Telegram", "--agent", "tg-check"]);
 		await s.emit("before_agent_start", { messageType: "custom", message: {} });
 		await settle(s.emit);
-		assert.equal(s.cards()[0]!.section, "Later");
-		assert.ok(s.cards()[0]!.props.RESULT);
+		assert.equal(col(s.cards()[0]!), "Later");
+		assert.ok(s.cards()[0]!.props.RETURNED);
 	} finally { s.done(); }
 });
 
@@ -189,22 +190,22 @@ test("reads the result that started a run before the assistant's reply to it, an
 	const s = setup();
 	try {
 		await s.emit("session_start", { reason: "startup" });
-		await s.board(["card", "add", "Doing", "--title", "查 Telegram", "--agent", "tg-check"]);
+		await s.board(["card", "add", "WAIT", "--title", "查 Telegram", "--agent", "tg-check"]);
 		await s.emit("before_agent_start", { messageType: "custom", message: {} });
 		s.notice(...result("aaaa1111", "tg-check"));
 		await s.emit("tool_result", told("m1", "Telegram 查完了"));
 		await settle(s.emit);
-		assert.deepEqual([s.cards()[0]!.section, s.cards()[0]!.props.RESULT], ["Later", undefined]);
+		assert.deepEqual([col(s.cards()[0]!), s.cards()[0]!.props.RETURNED], ["Doing", undefined]);
 		await s.emit("agent_settled", { aborted: false });
 		// Work handed out by full id while the helper had no card, then its result by short id: the result wins.
 		await s.emit("tool_result", spawned("bbbb2222-cccc-dddd", "pd-run", true));
 		s.notice(...result("bbbb2222", "pd-run"));
 		await settle(s.emit);
-		await s.board(["card", "add", "Doing", "--title", "跑 pd", "--agent", "bbbb2222"]);
+		await s.board(["card", "add", "WAIT", "--title", "跑 pd", "--agent", "bbbb2222"]);
 		await s.emit("agent_settled", { aborted: false });
 		await s.emit("before_agent_start", { messageType: "custom", message: {} });
 		await settle(s.emit);
-		assert.deepEqual(s.cards().filter(c => c.title === "跑 pd").map(c => [c.section, !!c.props.RESULT]), [["Later", true]]);
+		assert.deepEqual(s.cards().filter(c => c.title === "跑 pd").map(c => [col(c), !!c.props.RETURNED]), [["Later", true]]);
 	} finally { s.done(); }
 });
 
@@ -217,13 +218,13 @@ test("after a restart, counts the results no run saw and knows its helpers' name
 	];
 	const s = setup({ branch });
 	try {
-		await s.board(["card", "add", "Doing", "--title", "查 Telegram", "--agent", "tg-check"]);
+		await s.board(["card", "add", "WAIT", "--title", "查 Telegram", "--agent", "tg-check"]);
 		await s.emit("session_start", { reason: "startup" });
 		await settle(s.emit);
-		assert.equal(s.cards()[0]!.section, "Later");
+		assert.equal(col(s.cards()[0]!), "Later");
 		await s.emit("tool_result", sentTo("aaaa1111-bbbb-cccc", "aaaa1111"));
 		await settle(s.emit);
-		assert.equal(s.cards()[0]!.section, "Doing");
+		assert.equal(col(s.cards()[0]!), "Doing");
 	} finally { s.done(); }
 });
 
@@ -231,18 +232,18 @@ test("counts the result before the run's first tool, and not again after a reloa
 	const s = setup();
 	try {
 		await s.emit("session_start", { reason: "startup" });
-		const id = (await s.board(["card", "add", "Doing", "--title", "查 Telegram", "--agent", "tg-check"])).trim();
+		const id = (await s.board(["card", "add", "WAIT", "--title", "查 Telegram", "--agent", "tg-check"])).trim();
 		await s.emit("before_agent_start", { messageType: "custom", message: {} });
 		s.notice(...result("aaaa1111", "tg-check"));
-		await s.emit("tool_call", { toolName: "bash", toolCallId: "b1", input: { command: "board.mjs card ack" } });
+		await s.emit("tool_call", { toolName: "bash", toolCallId: "b1", input: { command: "kanban.mjs card ack" } });
 		await s.board(["card", "ack", id]);
 		await s.emit("tool_result", { toolName: "bash", toolCallId: "b1", isError: false, input: {}, details: {} });
 		await settle(s.emit);
-		assert.deepEqual([s.cards()[0]!.section, s.cards()[0]!.props.RESULT], ["Later", undefined]);
+		assert.deepEqual([col(s.cards()[0]!), s.cards()[0]!.props.RETURNED], ["Doing", undefined]);
 		await s.emit("agent_settled", { aborted: false });
 		await s.emit("session_start", { reason: "reload" });
 		await settle(s.emit);
-		assert.equal(s.cards()[0]!.props.RESULT, undefined);
+		assert.equal(s.cards()[0]!.props.RETURNED, undefined);
 	} finally { s.done(); }
 });
 
@@ -258,20 +259,20 @@ test("keeps a result that found no card across a restart, and lets a later ack s
 		// The first tool adds the card, the second answers the result.
 		await s.emit("before_agent_start", { messageType: "user", prompt: "处理一下" });
 		await s.emit("tool_call", { toolName: "bash", toolCallId: "b1", input: {} });
-		const id = (await s.board(["card", "add", "Doing", "--title", "查 Telegram", "--agent", "tg-check"])).trim();
+		const id = (await s.board(["card", "add", "WAIT", "--title", "查 Telegram", "--agent", "tg-check"])).trim();
 		await s.emit("tool_result", { toolName: "bash", toolCallId: "b1", isError: false, input: {}, details: {} });
 		await s.emit("tool_call", { toolName: "bash", toolCallId: "b2", input: {} });
-		assert.deepEqual([s.cards()[0]!.section, !!s.cards()[0]!.props.RESULT], ["Later", true]);
+		assert.deepEqual([col(s.cards()[0]!), !!s.cards()[0]!.props.RETURNED], ["Later", true]);
 		await s.board(["card", "ack", id]);
 		await s.emit("tool_result", { toolName: "bash", toolCallId: "b2", isError: false, input: {}, details: {} });
 		await s.emit("tool_result", told("m1", "处理了"));
 		await settle(s.emit);
-		assert.equal(s.cards()[0]!.props.RESULT, undefined);
+		assert.equal(s.cards()[0]!.props.RETURNED, undefined);
 		// A message from a root Agent names it by its full id.
-		await s.board(["card", "add", "Doing", "--title", "另一个", "--agent", "cccc3333-dddd-eeee-ffff-000000000000"]);
+		await s.board(["card", "add", "WAIT", "--title", "另一个", "--agent", "cccc3333-dddd-eeee-ffff-000000000000"]);
 		s.notice('<agent-message name="side" id="cccc3333">\n好了\n</agent-message>', { delivery: "followUp", sender: { id: "cccc3333", name: "side", fullId: "cccc3333-dddd-eeee-ffff-000000000000" } });
 		await settle(s.emit);
-		assert.equal(s.cards().find(c => c.title === "另一个")!.section, "Later");
+		assert.equal(col(s.cards().find(c => c.title === "另一个")!), "Later");
 	} finally { s.done(); }
 });
 
@@ -282,16 +283,16 @@ test("records each result as handled once it reaches a card, so a reload after t
 		s.branch.push({ id: "a0", type: "message", message: { role: "assistant", content: [] } });
 		s.notice(...result("aaaa1111", "tg-check"));
 		await settle(s.emit);
-		const id = (await s.board(["card", "add", "Doing", "--title", "查 Telegram", "--agent", "tg-check"])).trim();
+		const id = (await s.board(["card", "add", "WAIT", "--title", "查 Telegram", "--agent", "tg-check"])).trim();
 		await s.emit("tool_call", { toolName: "bash", toolCallId: "b1", input: {} });
 		await s.board(["card", "ack", id]);
 		await settle(s.emit);
 		await s.emit("agent_settled", { aborted: false });
-		assert.equal(s.cards()[0]!.props.RESULT, undefined);
+		assert.equal(s.cards()[0]!.props.RETURNED, undefined);
 		const again = setup({ at: s.dir, branch: s.branch });
 		await again.emit("session_start", { reason: "reload" });
 		await settle(again.emit);
-		assert.equal(again.cards()[0]!.props.RESULT, undefined);
+		assert.equal(again.cards()[0]!.props.RETURNED, undefined);
 		const state = JSON.parse(readFileSync(join(s.dir, "state", "main-1.json"), "utf8"));
 		assert.deepEqual(state, { mark: s.branch.at(-1).id, done: [] });
 	} finally { s.done(); }
@@ -302,15 +303,15 @@ test("moves the mark past handled notices, reads an unreadable state file as non
 	try {
 		await s.emit("session_start", { reason: "startup" });
 		writeFileSync(join(s.dir, "state", "main-1.json"), "{not json");
-		await s.board(["card", "add", "Doing", "--title", "查 Telegram", "--agent", "tg-check"]);
+		await s.board(["card", "add", "WAIT", "--title", "查 Telegram", "--agent", "tg-check"]);
 		s.notice(...result("aaaa1111", "tg-check"));
 		s.branch.push({ id: "a0", type: "message", message: { role: "assistant", content: [] } });
 		await s.emit("session_start", { reason: "reload" });
 		await settle(s.emit);
-		assert.equal(s.cards()[0]!.section, "Doing");
+		assert.equal(col(s.cards()[0]!), "Doing");
 		s.notice(...result("aaaa1111", "tg-check"));
 		await settle(s.emit);
-		assert.equal(s.cards()[0]!.section, "Later");
+		assert.equal(col(s.cards()[0]!), "Later");
 		await s.emit("session_start", { reason: "reload" });
 		assert.deepEqual(JSON.parse(readFileSync(join(s.dir, "state", "main-1.json"), "utf8")), { mark: s.branch.at(-1).id, done: [] });
 		await s.emit("tool_result", told("toolu_01aa", "第一条：Telegram 迁移做完了"));
@@ -325,7 +326,7 @@ test("on another branch of the session, takes the notices before its last assist
 	const s = setup();
 	try {
 		await s.emit("session_start", { reason: "startup" });
-		await s.board(["card", "add", "Doing", "--title", "查 Telegram", "--agent", "tg-check"]);
+		await s.board(["card", "add", "WAIT", "--title", "查 Telegram", "--agent", "tg-check"]);
 		s.branch.push({ id: "x1", type: "message", message: { role: "user", content: "别的分支" } });
 		await s.emit("session_start", { reason: "reload" });
 		// The kept mark (x1) is not on the branch now in view.
@@ -334,6 +335,6 @@ test("on another branch of the session, takes the notices before its last assist
 		s.branch.push({ id: "a1", type: "message", message: { role: "assistant", content: [] } });
 		await s.emit("session_start", { reason: "reload" });
 		await settle(s.emit);
-		assert.equal(s.cards()[0]!.section, "Doing");
+		assert.equal(col(s.cards()[0]!), "Doing");
 	} finally { s.done(); }
 });

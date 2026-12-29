@@ -5,14 +5,14 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-// Keeps the board (relay.org, through skills/board/scripts/board.mjs) in step with what the main Agent does, in the
+// Keeps the kanban (kanban.org, through core/kanban.mjs) in step with what the main Agent does, in the
 // main session only: work handed to a helper moves its card, a helper's result moves the card to 等我 with a timer, and
 // messages to the user that a reply did not pick up are listed as possibly unseen. At the end of a run it reminds the
 // main Agent, once, of helpers without a card and of a user turn it never answered.
 // It loads only when settings list it.
 
 export interface Options {
-	/** Runs board.mjs with these arguments and resolves with what it printed. */
+	/** Runs kanban.mjs with these arguments and resolves with what it printed. */
 	board?: (args: string[]) => Promise<string>;
 	/** The main session's id, or undefined when there is none. */
 	mainId?: () => Promise<string | undefined>;
@@ -20,7 +20,7 @@ export interface Options {
 	stateDir?: string;
 }
 
-const BOARD = fileURLToPath(new URL("../core/kanban.mjs", import.meta.url));
+const KANBAN = fileURLToPath(new URL("../core/kanban.mjs", import.meta.url));
 const run = (command: string, args: string[]) => new Promise<string>((done, fail) =>
 	execFile(command, args, { encoding: "utf8" }, (error, out) => error ? fail(error) : done(out)));
 
@@ -52,12 +52,12 @@ function handedBack(entry: Entry): { id: string; name: string }[] {
 }
 
 export function boardHooks(pi: ExtensionAPI, {
-	board = args => run(process.execPath, [BOARD, ...args]),
+	board = args => run(process.execPath, [KANBAN, ...args]),
 	mainId = () => run("pd", ["main", "--id"]).then(out => out.trim() || undefined, () => undefined),
 	stateDir = join(homedir(), ".local/state/pi/kanban"),
 }: Options = {}) {
 	let active = false;
-	// board.mjs runs one at a time, in the order the events came; a failed run is skipped, as the board is not the work.
+	// kanban.mjs runs one at a time, in the order the events came; a failed run is skipped, as the kanban is not the work.
 	let queue: Promise<unknown> = Promise.resolve();
 	const later = (args: string[]) => (queue = queue.then(() => board(args)).catch(() => "")) as Promise<string>;
 	// One key per helper: its events carry its full id or its short one. A full id is a key of its own; a short one (a
@@ -102,7 +102,7 @@ export function boardHooks(pi: ExtensionAPI, {
 			return card.trim();
 		});
 	};
-	// Events still without a card, tried again; one on its way to board.mjs waits for its answer.
+	// Events still without a card, tried again; one on its way to kanban.mjs waits for its answer.
 	const replay = () => { for (const [id, e] of [...pending]) if (!inFlight.has(e)) apply(id, e); };
 	// The session entries already read, so each pi-agents notice moves a card once.
 	const read = new Set<string>();
@@ -234,7 +234,7 @@ export function boardHooks(pi: ExtensionAPI, {
 		if (touched.size) {
 			const missing = (await later(["agent", "missing", ...[...touched].map(([id, name]) => `${id}:${name}`)]))
 				.split("\n").filter(Boolean).map(h => { const [id, name] = h.split(":"); return name ? `${name} (${id})` : id; });
-			if (missing.length) lines.push(`No board card for: ${missing.join(", ")}. Add a card with \`board.mjs card add Doing --title <title> --agent <agent id>\`, or attach to an existing card with \`board.mjs card set <card id> --agent <agent id>\`.`);
+			if (missing.length) lines.push(`No board card for: ${missing.join(", ")}. Add a card with \`kanban.mjs card add WAIT --title <title> --agent <agent id>\`, or attach to an existing card with \`kanban.mjs card set <card id> --agent <agent id>\`.`);
 		}
 		if (userTurn && !told) lines.push("The user sent a message this turn that has no reply yet. Reply with message_user before ending the turn.");
 		if (!lines.length) return;
