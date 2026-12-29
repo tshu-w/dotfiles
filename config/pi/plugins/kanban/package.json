@@ -1,0 +1,9 @@
+{
+  "name": "kanban",
+  "private": true,
+  "type": "module",
+  "pi": {
+    "extensions": ["pi/index.ts"],
+    "skills": ["skill"]
+  }
+}

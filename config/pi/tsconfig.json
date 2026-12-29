@@ -31,6 +31,6 @@
       ]
     }
   },
-  "include": ["extensions/**/*.ts"],
+  "include": ["extensions/**/*.ts", "plugins/kanban/**/*.ts"],
   "exclude": ["extensions/official", "**/node_modules"]
 }
