@@ -602,8 +602,8 @@ export const TABS = [
  * project, version]; any other card, [title, (its day and) progress, '', '', '', result line, late, project, '', id], the
  * result line counting the minutes since the helper handed back. Bodies (internal notes) stay out.
  */
-// A section's name as the picture shows it: Others as 其他.
-const label = section => section === 'Others' ? '其他' : projectOf(section).name;
+// A section's name as the picture marks a card with it: none for Others.
+const label = section => section === 'Others' ? '' : projectOf(section).name;
 
 function rowOf(c, now) {
   const project = label(c.section), today = ymd(now);
@@ -682,8 +682,7 @@ export function renderBoard(org, archive = '', now = new Date()) {
   .bd .unv.none{margin-top:1px;font-size:11px;color:var(--muted-foreground,light-dark(#6b7280,#9ca3af))}
   .bd .head{display:flex;align-items:flex-start;gap:4px}
   .bd .head>:first-child{flex:1;min-width:0}
-  .bd .grp{margin:10px 0 4px 2px;font-size:12px}
-  .bd .grp:first-child{margin-top:0}
+  .bd .pj{display:inline-block;margin-right:6px;padding:0 5px;border-radius:4px;font-size:11px;line-height:16px;font-weight:400;vertical-align:1px;background:light-dark(#f3f4f6,#374151);color:var(--muted-foreground,light-dark(#6b7280,#9ca3af))}
   .bd .opts{display:flex;flex:none;margin:-6px -8px -4px 0}
   .bd .opts button{width:32px;height:30px;padding:0;display:flex;align-items:center;justify-content:center;border:none;border-radius:8px;background:none;color:var(--muted-foreground,light-dark(#9ca3af,#6b7280))}
   .bd .opts button.picked{color:var(--foreground,light-dark(#1f2937,#e5e7eb));background:var(--border,light-dark(#e5e7eb,#374151))}
@@ -803,14 +802,7 @@ export function renderBoard(org, archive = '', now = new Date()) {
       // A small faint legend of the marks at the bottom right, under 发送, while decision cards show.
       legend.style.display=cur!=='历史'&&data[cur].some(function(r){return r[2];})?'flex':'none';
       if(cur!=='历史'){
-        // The cards come by project, as in the file; each project's run starts with its name and count.
-        data[cur].forEach(function(r,i){
-          if(r[7]&&(i===0||data[cur][i-1][7]!==r[7])){
-            var g=document.createElement('div');g.className='grp mut';
-            g.textContent=r[7]+' · '+data[cur].filter(function(x){return x[7]===r[7];}).length;list.appendChild(g);
-          }
-          list.appendChild(card(r,cur));
-        });return;
+        data[cur].forEach(function(r){list.appendChild(card(r,cur));});return;
       }
       // One collapsed line per day, then one per item that opens to its status; days past the first 7 wait behind 更多.
       var dets=data[cur].map(function(d,i){
@@ -864,6 +856,12 @@ export function renderBoard(org, archive = '', now = new Date()) {
         var c=document.createElement('div');c.className='rec';c.textContent='建议：'+r[3];d.appendChild(c);
       }
       if(r[1]){var s=document.createElement('div');s.className='sub';s.textContent=r[1];d.appendChild(s);}
+      // The card's project, if any, as a small grey tag at the start of its progress line (on a question, of its
+      // recommendation).
+      if(r[7]){
+        var pj=document.createElement('span');pj.className='pj';pj.textContent=r[7];
+        var at=r[2]?c:s;if(!at){at=document.createElement('div');at.className='sub';d.insertBefore(at,h.nextSibling);}at.insertBefore(pj,at.firstChild);
+      }
       if(r[5]){var lv=document.createElement('div');lv.className=r[6]?'live late':'live';lv.textContent=r[5];d.appendChild(lv);}
       var line=document.createElement('div');line.className='sub';d.appendChild(line);
       function mark(){
