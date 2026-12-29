@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { boardHooks } from "../pi/index.ts";
+import { asks, boardHooks } from "../pi/index.ts";
 import { parseOrg } from "../core/kanban.mjs";
 
 const SCRIPT = fileURLToPath(new URL("../core/kanban.mjs", import.meta.url));
@@ -138,38 +138,43 @@ test("puts a helper's last event on the card it gets later", async () => {
 	} finally { s.done(); }
 });
 
-test("lists the messages a reply did not pick up as possibly unseen, also across a reload", async () => {
+test("asks: a question mark, 吗, or 要不要 make a question; a ? inside a link does not", () => {
+	for (const text of ["推送吗", "这样可以吗", "要不要先停", "先停？", "Push now?", "第一句。第二句要推吗？后面还有", "选 A\n还是 B ?\n"]) assert.ok(asks(text), text);
+	for (const text of ["pd 的验证还在排队", "看 https://x.com/a?b=1 的结果", "已推送。", "- Telegram 迁移已经做完，旧服务留到月底"]) assert.ok(!asks(text), text);
+});
+
+test("lists the messages that ask something and a reply did not pick up as possibly unseen, also across a reload", async () => {
 	const s = setup();
 	try {
 		await s.emit("session_start", { reason: "startup" });
 		const three = async (prefix: string) => {
-			await s.emit("tool_result", told(`${prefix}1`, "- Telegram 迁移已经做完，旧服务留到月底"));
+			await s.emit("tool_result", told(`${prefix}1`, "- Telegram 旧服务留到月底再清，可以吗"));
 			await s.emit("tool_result", told(`${prefix}2`, "看板的历史页签可以按天折叠了，你看看"));
-			await s.emit("tool_result", told(`${prefix}3`, "pd 的验证还在排队"));
+			await s.emit("tool_result", told(`${prefix}3`, "pd 的验证要不要等明早再跑？"));
 		};
 		const unseen = () => s.cards().filter(c => c.section === "Unseen").map(c => c.props.MSG);
 		await three("a");
 		await s.emit("message_end", user("看板的历史页签可以按天折叠挺好"));
 		await settle(s.emit);
 		assert.deepEqual(unseen(), ["a1", "a3"]);
-		assert.equal(s.cards().find(c => c.props.MSG === "a1")!.title, "- Telegram 迁移已经做完，旧服务留到月底");
+		assert.equal(s.cards().find(c => c.props.MSG === "a1")!.title, "- Telegram 旧服务留到月底再清，可以吗");
 		await three("b");
 		await s.emit("message_end", user("关于 b1 那条：好的"));
 		await settle(s.emit);
-		assert.deepEqual(unseen(), ["a1", "a3", "b2", "b3"]);
+		assert.deepEqual(unseen(), ["a1", "a3", "b3"]);
 		await three("c");
 		await s.emit("message_end", user("嗯⁣​"));
 		await settle(s.emit);
-		assert.deepEqual(unseen(), ["a1", "a3", "b2", "b3", "c1", "c2"]);
+		assert.deepEqual(unseen(), ["a1", "a3", "b3", "c1"]);
 		// After a reload, the messages since the user last wrote come back from the session.
 		const r = { role: "toolResult", toolName: "message_user", isError: false };
 		s.branch.push({ id: "u1", type: "message", message: { role: "user", content: "早" } },
-			{ id: "t1", type: "message", message: { ...r, toolCallId: "d1", details: { toUser: { text: "第一条" } } } },
+			{ id: "t1", type: "message", message: { ...r, toolCallId: "d1", details: { toUser: { text: "第一条要不要改" } } } },
 			{ id: "t2", type: "message", message: { ...r, toolCallId: "d2", details: { toUser: { text: "第二条" } } } });
 		await s.emit("session_start", { reason: "reload" });
 		await s.emit("message_end", user("好"));
 		await settle(s.emit);
-		assert.deepEqual(unseen().slice(6), ["d1"]);
+		assert.deepEqual(unseen().slice(4), ["d1"]);
 	} finally { s.done(); }
 });
 
@@ -315,7 +320,7 @@ test("moves the mark past handled notices, reads an unreadable state file as non
 		await s.emit("session_start", { reason: "reload" });
 		assert.deepEqual(JSON.parse(readFileSync(join(s.dir, "state", "main-1.json"), "utf8")), { mark: s.branch.at(-1).id, done: [] });
 		await s.emit("tool_result", told("toolu_01aa", "第一条：Telegram 迁移做完了"));
-		await s.emit("tool_result", told("toolu_01bb", "第二条：看板改好了"));
+		await s.emit("tool_result", told("toolu_01bb", "第二条：看板改好了，看看吗"));
 		await s.emit("message_end", user('<response-annotations>[{"id":"x","text":"做完了","annotation":"好","source":{"messageId":"toolu_01aa","turnId":"t","startOffset":0,"endOffset":3}}]</response-annotations>'));
 		await settle(s.emit);
 		assert.deepEqual(s.cards().filter(c => c.section === "Unseen").map(c => c.props.MSG), ["toolu_01bb"]);

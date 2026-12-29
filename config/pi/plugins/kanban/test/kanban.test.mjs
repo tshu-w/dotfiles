@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  ackCard, addCard, addUnseen, agentEvent, answer, archivePath, ask, defaultTab, escapeHtml, fillIds, listCards, listPending, logOf,
+  ackCard, addCard, addUnseen, agentEvent, answer, archivePath, ask, defaultTab, dropStale, escapeHtml, fillIds, gist, listCards, listPending, logOf,
   markHandled, markSeen, missingCards, orgStamp, parseOrg, projectIn, renderBoard, replyPrompt, rollover, setCard, similar, versionOf, withdraw,
 } from '../core/kanban.mjs';
 
@@ -222,6 +222,21 @@ test('lists messages to the user that may have gone unseen, until the user says 
   assert.doesNotMatch(listCards(two), /另一条/);
   assert.equal(parseOrg(markSeen(two, ['call_1', 'call_2'], NOW)).cards.filter(c => c.section === 'Unseen').length, 0);
   assert.equal(replyPrompt([{ card: '另一条', choice: '', text: '', seen: 'call_2' }]), '· 看到了：另一条');
+  const quoted = addUnseen(KANBAN, 'call_3', ':codex-annotation{index="1"} 好。现在 Domo 那边\n下一行', at(21, 30));
+  assert.equal(parseOrg(quoted).cards.find(c => c.props.MSG === 'call_3').title, '好。');
+  assert.deepEqual([gist('  \n::note[x]{a=1}\n\n第一行没有句号\n第二行'), gist('推吗？还是等'), gist('好问题，我说不准。已另派')], ['第一行没有句号', '推吗？', '好问题，我说不准。']);
+  const old = KANBAN.replace('* Unseen\n', '* Unseen\n** :codex-annotation{index="1"} 好。现在 Domo 那…\n:PROPERTIES:\n:MSG:      call_0\n:SENT:     [2026-12-24 Thu 08:00]\n:END:\n');
+  assert.match(renderBoard(old, '', at(9)), /var unseen=\[\["call_0","08:00","好。"\]\]/);
+});
+
+test('drops the messages listed as unseen for over 24 hours, and shows the rest under a 没看到 tab, none while empty', () => {
+  const two = addUnseen(addUnseen(KANBAN, 'call_1', '旧的要不要', at(9)), 'call_2', '新的吗', at(21));
+  assert.equal(dropStale(two, new Date(2026, 11, 25, 8, 59)), two);
+  assert.deepEqual(parseOrg(dropStale(two, new Date(2026, 11, 25, 9, 1))).cards.filter(c => c.section === 'Unseen').map(c => c.props.MSG), ['call_2']);
+  const script = scriptOf(renderBoard(two, '', at(22)));
+  assert.match(script, /UNSEEN='没看到'/);
+  assert.match(script, /var n=openUnseen\(\)\.length;\s+if\(n\)\{\s*var u=document\.createElement\('button'\);u\.textContent=UNSEEN\+' '\+n;/);
+  assert.doesNotMatch(renderBoard(two, '', at(22)), /id="unseen"|可能没看到/);
 });
 
 test('archives the cards closed before today, as org-archive-subtree does', () => {

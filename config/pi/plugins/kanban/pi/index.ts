@@ -33,6 +33,9 @@ const shares = (a: string, b: string, n: number) => {
 	return false;
 };
 // What the App adds to a message from it, invisible.
+// Whether a message asks the user something, the only kind worth listing as unseen: a full-width ？, a ? ending a word,
+// or 吗 or 要不要 anywhere in it.
+export const asks = (text: string) => /？|\?(?=\s|$)|吗|要不要/.test(text);
 const clean = (text: string) => text.replace(/[\u2063\u200b]/g, "").replace(/\s+/g, " ");
 const textOf = (content: unknown) => typeof content === "string" ? content
 	: Array.isArray(content) ? content.map(p => (p as { text?: string }).text ?? "").join("\n") : "";
@@ -177,8 +180,8 @@ export function boardHooks(pi: ExtensionAPI, {
 		replay();
 	});
 
-	// The user's message as Pi took it: the message it answers is picked up, the others sent since the user last spoke may
-	// have gone unseen.
+	// The user's message as Pi took it: the message it answers is picked up, the others sent since the user last spoke that
+	// ask something may have gone unseen.
 	pi.on("message_end", event => {
 		const message = event.message as { role?: string; content?: unknown };
 		if (!active || message.role !== "user") return;
@@ -188,7 +191,7 @@ export function boardHooks(pi: ExtensionAPI, {
 		// An App annotation names the message it quotes in source.messageId; an older one only quotes its text.
 		const quoted = new Set([...text.matchAll(/"messageId"\s*:\s*"([^"]+)"/g)].map(m => m[1]!));
 		const picked = sent.filter(m => quoted.has(m.id) || text.includes(m.id) || shares(text, clean(m.text), SHARED));
-		for (const m of sent) if (!(picked.length ? picked : [sent.at(-1)!]).includes(m)) later(["unseen", "add", `--msg=${m.id}`, `--text=${m.text}`]);
+		for (const m of sent) if (!(picked.length ? picked : [sent.at(-1)!]).includes(m) && asks(m.text)) later(["unseen", "add", `--msg=${m.id}`, `--text=${m.text}`]);
 		sent = [];
 	});
 
