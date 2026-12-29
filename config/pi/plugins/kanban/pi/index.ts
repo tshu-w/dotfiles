@@ -41,9 +41,10 @@ export function showsBoard(tool: string, input: { name?: unknown; command?: unkn
 	if (tool === "visualize") return input?.name === "board";
 	if (tool !== "bash" || typeof input?.command !== "string") return false;
 	return commandsOf(input.command).some(words => {
-		// kanban.mjs as the script run: right after node, or as the command itself.
-		const at = words.findIndex((w, i) => /kanban\.mjs$/.test(w) && (i === 0 || /(^|\/)node$/.test(words[i - 1]!)));
-		if (at < 0) return false;
+		// kanban.mjs as the script run: the command itself, or node's first word past its own options.
+		let at = 0;
+		if (/(^|\/)node$/.test(words[0] ?? "")) do at++; while (words[at]?.startsWith("-"));
+		if (!/kanban\.mjs$/.test(words[at] ?? "")) return false;
 		for (let i = at + 1; i < words.length; i++) {
 			const w = words[i]!;
 			// A word that is no option, or any after `--`, is a command: kanban.mjs does that, not render.
@@ -55,14 +56,18 @@ export function showsBoard(tool: string, input: { name?: unknown; command?: unkn
 	});
 }
 // A shell line's commands, each its words, quotes kept together and separators (; & |) inside them not splitting; a
-// backslash escapes the next character, as the shell has it (in double quotes only before " \ $ `).
+// backslash escapes the next character, as the shell has it (in double quotes only before " \ $ ` or a line break),
+// and before a line break joins the two lines.
 function commandsOf(line: string) {
 	const commands: string[][] = [[]];
 	let word = "", quote = "", has = false;
 	const end = () => { if (has) commands.at(-1)!.push(word); word = ""; has = false; };
 	for (let i = 0; i < line.length; i++) {
 		const ch = line[i]!;
-		if (ch === "\\" && quote !== "'" && (quote !== "\"" || "\"\\$`".includes(line[i + 1] ?? ""))) { word += line[++i] ?? ""; has = true; continue; }
+		if (ch === "\\" && quote !== "'" && (quote !== "\"" || "\"\\$`\n".includes(line[i + 1] ?? ""))) {
+			if (line[++i] !== "\n") { word += line[i] ?? ""; has = true; }
+			continue;
+		}
 		if (quote) { if (ch === quote) quote = ""; else word += ch; continue; }
 		if (ch === "'" || ch === "\"") { quote = ch; has = true; }
 		else if (/\s/.test(ch)) end();

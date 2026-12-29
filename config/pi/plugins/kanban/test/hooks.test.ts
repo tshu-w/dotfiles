@@ -144,6 +144,9 @@ test("showsBoard: visualize named board, or kanban.mjs with options only", () =>
 	for (const command of ["node ~/.config/pi/plugins/kanban/core/kanban.mjs", "node kanban.mjs --out /tmp/k.html", "node kanban.mjs --preview --out=/tmp/k.html", "cd /tmp && node kanban.mjs --file a.org --out b.html"]) assert.ok(showsBoard("bash", { command }), command);
 	for (const command of ["node kanban.mjs card list", "node kanban.mjs --preview list", "node kanban.mjs --out /tmp/k.html list", "node other.mjs", "node kanban.mjs -- list", "node kanban.mjs --out 'a;b' list", 'echo "kanban.mjs"', 'node kanban.mjs --out "a\\"b.html" card list']) assert.ok(!showsBoard("bash", { command }), command);
 	assert.ok(showsBoard("bash", { command: "node kanban.mjs --" }));
+	assert.ok(showsBoard("bash", { command: "node --no-warnings ./kanban.mjs" }));
+	assert.ok(showsBoard("bash", { command: "node kanban.\\\nmjs --out /tmp/k.html" }));
+	assert.ok(!showsBoard("bash", { command: "echo node ./kanban.mjs" }));
 	assert.ok(showsBoard("bash", { command: "~/.config/pi/plugins/kanban/core/kanban.mjs --out /tmp/k.html" }));
 	assert.ok(showsBoard("bash", { command: "echo 'x;y' && node kanban.mjs --out \"/tmp/a b.html\"" }));
 });
