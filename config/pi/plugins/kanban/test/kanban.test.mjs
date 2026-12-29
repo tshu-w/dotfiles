@@ -284,7 +284,7 @@ test('renders the tabs from the states, days, and results, with each card\'s pro
   assert.deepEqual(dataOf(renderBoard(KANBAN, '', NOW))['排队'].map(r => r[0]), ['只有事', '定期看']);
   assert.deepEqual(dataOf(renderBoard(KANBAN, '', new Date(2027, 0, 2)))['排队'].map(r => r.slice(0, 2)), [['定期看', '12-31 到日子了'], ['只有事', '']]);
   assert.deepEqual(holdOf(html).map(r => r[0]), ['以后']);
-  // 做完: today's, then the days before with their decisions.
+  // 做完: today's; 历史: the days before, with their decisions.
   assert.deepEqual(data['做完'], [['收尾', '好了', '', '', '', '', false, 'pi-domo', '', 'C261224-5', '']]);
   assert.deepEqual(historyOf(html), [['2026-12-23', [['迁移', '删了', '']]], ['2026-12-22', [['旧事', '', '不进历史']]]]);
   assert.doesNotMatch(html, /128f5559|内部|子标题|eeed2922|<html|<body|<head/);
@@ -309,7 +309,9 @@ test('keeps card notes in the visual\'s saved state, a pick carrying the questio
   assert.equal(script.match(/sendFollowUpMessage\(/g).length, 1);
   assert.ok(script.includes("sm.textContent='以后再说 '+hold.length;"));
   assert.ok(script.includes("var pj=document.createElement('span');pj.className='pj';pj.textContent=r[7];"));
-  assert.ok(script.includes("b.textContent=k+' '+data[k].length;"));
+  assert.ok(script.includes("Object.keys(data).concat(history.length?['历史']:[]).forEach(function(k){"));
+  assert.ok(script.includes("b.textContent=k==='历史'?k:k+' '+data[k].length;"));
+  assert.ok(script.includes("if(cur!=='历史')return;"));
   assert.doesNotMatch(script, /if\(!data\[k\]\.length/);
   assert.match(script, /d\.className='card fold'/);
   assert.ok(script.includes("if(n.ref&&(!(n.ref in vers)||vers[n.ref]!==n.ver))done=true;"));

@@ -23,6 +23,7 @@ const RANK = { NEXT: 0, WAIT: 1, TODO: 2, '': 2, HOLD: 3, DONE: 4, CXLD: 4 };
 const PLANNING = /^\s*(CLOSED|SCHEDULED|DEADLINE):/;
 // Latest archive days embedded in the picture, keeping it well under visualize's 5 MB.
 const HISTORY_DAYS = 30;
+const HISTORY_COLOR = 'light-dark(#7c3aed,#a78bfa)';
 // Every question has the same three answers.
 export const ANSWERS = ['同意建议', '不同意', '再讲讲'];
 
@@ -659,7 +660,7 @@ export function renderBoard(org, archive = '', now = new Date(), { preview = fal
   const hold = held.map(c => rowOf(c, now));
   // Messages to the user that may have gone unseen: [message id, when sent, first line].
   const unseen = cards.filter(c => c.section === 'Unseen' && c.props.MSG && !onCard(cards, c.title)).map(c => [c.props.MSG, sentAt(c.props.SENT ?? '', now), gist(c.title)]);
-  // Under 做完, the archived DONE cards by the day they closed, newest first, labelled by the old board's day when kept:
+  // 历史: the archived DONE cards by the day they closed, newest first, labelled by the old board's day when kept:
   // [title, progress, decision].
   const days = {}, labels = {};
   for (const c of archivedCards(archive, org)) {
@@ -802,13 +803,15 @@ export function renderBoard(org, archive = '', now = new Date(), { preview = fal
       });
     }
     var hold=${scriptJson(hold)},history=${scriptJson(history)},holdOpen=false;
+    colors['历史']=${scriptJson(HISTORY_COLOR)};
     var tabs=document.getElementById('tabs'),list=document.getElementById('list'),cur=${scriptJson(defaultTab(data, unseen.length))};
     function draw(){
-      // The four tabs always, each with its count: questions, cards with a helper, queued (less 以后再说), done today.
+      // The four tabs always, each with its count: questions, cards with a helper, queued (less 以后再说), done today;
+      // then 历史, while there is any.
       tabs.innerHTML='';
-      Object.keys(data).forEach(function(k){
+      Object.keys(data).concat(history.length?['历史']:[]).forEach(function(k){
         var b=document.createElement('button');
-        b.textContent=k+' '+data[k].length;
+        b.textContent=k==='历史'?k:k+' '+data[k].length;
         b.style.color=colors[k];
         if(k===cur){b.className='on';b.style.background=colors[k];b.style.borderColor=colors[k];}
         b.onclick=function(){cur=k;draw();};
@@ -816,8 +819,8 @@ export function renderBoard(org, archive = '', now = new Date(), { preview = fal
       });
       list.innerHTML='';
       // A small faint legend of the marks at the bottom right, under 发送, while decision cards show.
-      legend.style.display=data[cur].some(function(r){return r[2];})?'flex':'none';
-      data[cur].forEach(function(r){list.appendChild(card(r,cur));});
+      legend.style.display=cur!=='历史'&&data[cur].some(function(r){return r[2];})?'flex':'none';
+      if(cur!=='历史')data[cur].forEach(function(r){list.appendChild(card(r,cur));});
       // Under 等你, the messages that may have gone unseen.
       if(cur==='等你'&&openUnseen().length){
         var g=document.createElement('div');g.className='grp mut';g.textContent=UNSEEN;list.appendChild(g);seenRows();
@@ -830,9 +833,9 @@ export function renderBoard(org, archive = '', now = new Date(), { preview = fal
         hold.forEach(function(r){det.appendChild(card(r,'以后再说'));});
         list.appendChild(det);
       }
-      // Under 做完, the days before: one collapsed line per day, then one per item that opens to its progress and
-      // decision; days past the first 7 wait behind 更多.
-      if(cur!=='做完')return;
+      // 历史: one collapsed line per day, then one per item that opens to its progress and decision; days past the first
+      // 7 wait behind 更多.
+      if(cur!=='历史')return;
       var dets=history.map(function(d,i){
         var det=document.createElement('details');det.hidden=i>=7;
         var s=document.createElement('summary');s.textContent=d[0]+' ';
