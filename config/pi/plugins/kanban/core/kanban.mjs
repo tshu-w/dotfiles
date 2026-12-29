@@ -494,22 +494,39 @@ export function gist(text) {
   return chars.length > 40 ? chars.slice(0, 40).join('') + '…' : chars.join('');
 }
 
+/** Whether a message asks the user something: a full-width ？, a ? ending a word, or 吗 or 要不要 anywhere in it. */
+export const asks = text => /？|\?(?=\s|$)|吗|要不要/.test(text);
+// A message's sentences, line by line, past any directive and list marker each line starts with.
+const sentencesOf = text => text.replace(/^(?:\s*:{1,3}[\w-]+(?:\[[^\]\n]*\])?(?:\{[^}\n]*\})?)+/, '').split('\n')
+  .map(l => one(l).replace(/^(?:[-*+•·]|\d+[.)])\s+/, '')).filter(Boolean)
+  .flatMap(l => l.match(/.*?(?:[。！？!?]+|\.(?=\s)|$)/gu).map(s => s.trim()).filter(Boolean));
+const cut = (text, n) => { const chars = Array.from(text); return chars.length > n ? chars.slice(0, n).join('') + '…' : text; };
 /**
- * Lists a message to the user as possibly unseen: its id (the message_user call), its gist, when it was sent; not one
- * a question card already asks.
+ * What the 没看到 list keeps of a message that asks something: `{ title, text }`, its first question sentence (at most
+ * 40 characters) and that sentence with the one before it (at most 200); its gist when no one sentence asks.
  */
+export function unseenOf(text) {
+  const all = sentencesOf(text), at = all.findIndex(asks);
+  if (at < 0) return { title: gist(text), text: '' };
+  return { title: cut(all[at], 40), text: cut(all.slice(Math.max(0, at - 1), at + 1).join(' ').replace(/([。！？])\s+/gu, '$1'), 200) };
+}
+
 // Whether a message asks what a question card already asks (or names it): the card is there for it.
 const onCard = (cards, text) => cards.some(c => c.keyword === 'NEXT' && c.section !== 'Unseen'
-  && ((c.props.ID && text.includes(c.props.ID)) || similar(gist(text), c.props.ASK || c.title)));
+  && ((c.props.ID && text.includes(c.props.ID)) || similar(unseenOf(text).title, c.props.ASK || c.title)));
 
+/**
+ * Lists a message to the user as possibly unseen, when it asks something no question card already asks: its id (the
+ * message_user call), its question (see `unseenOf`), when it was sent.
+ */
 export function addUnseen(org, msg, text, now = new Date()) {
   if (!msg?.trim() || !text?.trim()) throw new Error('`--msg` and `--text` are required for `unseen add`.');
   const { cards } = parseOrg(org);
-  if (cards.some(c => c.section === 'Unseen' && c.props.MSG === msg) || onCard(cards, text)) return org;
-  const lines = org.split('\n');
+  if (!asks(text) || cards.some(c => c.section === 'Unseen' && c.props.MSG === msg) || onCard(cards, text)) return org;
+  const lines = org.split('\n'), kept = unseenOf(text);
   // A first word Org would read as a state gets a word joiner before it, invisible and not a space.
-  const title = gist(text).replace(new RegExp(`^(?=(?:${KEYWORDS.join('|')})(?:\\s|$))`), '\u2060');
-  place(lines, 'Unseen', cardLines({ title, props: { MSG: msg, SENT: `[${orgStamp(now)}]` } }), '');
+  const title = kept.title.replace(new RegExp(`^(?=(?:${KEYWORDS.join('|')})(?:\\s|$))`), '\u2060');
+  place(lines, 'Unseen', cardLines({ title, props: { MSG: msg, SENT: `[${orgStamp(now)}]`, TEXT: kept.text } }), '');
   touch(lines, now);
   return lines.join('\n');
 }
@@ -659,7 +676,7 @@ export function renderBoard(org, archive = '', now = new Date(), { preview = fal
   }
   const hold = held.map(c => rowOf(c, now));
   // Messages to the user that may have gone unseen: [message id, when sent, first line].
-  const unseen = cards.filter(c => c.section === 'Unseen' && c.props.MSG && !onCard(cards, c.title)).map(c => [c.props.MSG, sentAt(c.props.SENT ?? '', now), gist(c.title)]);
+  const unseen = cards.filter(c => c.section === 'Unseen' && c.props.MSG && !onCard(cards, c.title)).map(c => [c.props.MSG, sentAt(c.props.SENT ?? '', now), c.props.TEXT || gist(c.title)]);
   // 历史: the archived DONE cards by the day they closed, newest first, labelled by the old board's day when kept:
   // [title, progress, decision].
   const days = {}, labels = {};
@@ -714,8 +731,11 @@ export function renderBoard(org, archive = '', now = new Date(), { preview = fal
   .bd .legend svg{width:10px;height:10px}
   .bd .live{margin-top:2px;font-size:12px;color:var(--muted-foreground,light-dark(#6b7280,#9ca3af))}
   .bd .live.late{color:light-dark(#dc2626,#f87171)}
-  .bd .unseen{display:flex;align-items:center;gap:6px;margin-bottom:4px;padding:2px 0 2px 10px;font-size:13px}
-  .bd .unseen .txt{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .bd .unseen{display:flex;align-items:flex-start;gap:6px;margin-bottom:4px;padding:2px 0 2px 10px;font-size:13px}
+  /* Two lines, the rest behind a tap. */
+  .bd .unseen .txt{flex:1;min-width:0;padding-top:5px;cursor:pointer;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
+  .bd .unseen .txt.open{display:block}
+  .bd .unseen>.mut{padding-top:5px}
   .bd .unseen button{flex:none;width:30px;height:28px;padding:0;border:none;background:none;display:flex;align-items:center;justify-content:center;color:var(--muted-foreground,light-dark(#9ca3af,#6b7280))}
   /* A folded card: its title in two lines at most, its status and recommendation in one; what is not verified shows whole. */
   .bd .fold .tt{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
@@ -790,7 +810,7 @@ export function renderBoard(org, archive = '', now = new Date(), { preview = fal
       openUnseen().forEach(function(u){
         var row=document.createElement('div'),t=document.createElement('span'),b=document.createElement('button');
         row.className='unseen';
-        t.className='txt';t.textContent=u[2];row.appendChild(t);
+        t.className='txt';t.textContent=u[2];t.onclick=function(e){e.stopPropagation();t.classList.toggle('open');};row.appendChild(t);
         var w=document.createElement('span');w.className='mut';w.textContent=u[1];row.appendChild(w);
         b.innerHTML=icon('同意建议');b.title='看到了';b.setAttribute('aria-label','看到了');row.appendChild(b);
         b.onclick=function(e){

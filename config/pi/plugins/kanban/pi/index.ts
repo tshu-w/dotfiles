@@ -33,13 +33,24 @@ const shares = (a: string, b: string, n: number) => {
 	return false;
 };
 // What the App adds to a message from it, invisible.
-// Whether a message asks the user something, the only kind worth listing as unseen: a full-width ？, a ? ending a word,
-// or 吗 or 要不要 anywhere in it.
-export const asks = (text: string) => /？|\?(?=\s|$)|吗|要不要/.test(text);
-// Whether a tool call shows the board: visualize named board, or kanban.mjs run with options only, which renders it.
-// The messages of a run that does are about the picture, not worth listing as unseen.
-const showsBoard = (tool: string, input: { name?: unknown; command?: unknown } | undefined) => tool === "visualize" ? input?.name === "board"
-	: tool === "bash" && typeof input?.command === "string" && /kanban\.mjs(?:\s+--?[\w-]+(?:[ =](?!-)\S+)?)*\s*(?:$|[;&|)])/.test(input.command);
+// kanban.mjs's options that take no value.
+const FLAGS = new Set(["--preview", "--queued"]);
+// Whether a tool call shows the board: visualize named board, or kanban.mjs run with options only (no command), which
+// renders it. The messages of a run that does are about the picture, not worth listing as unseen.
+export function showsBoard(tool: string, input: { name?: unknown; command?: unknown } | undefined) {
+	if (tool === "visualize") return input?.name === "board";
+	if (tool !== "bash" || typeof input?.command !== "string") return false;
+	return input.command.split(/[;&|]+/).some(part => {
+		const words = part.trim().split(/\s+/), at = words.findIndex(w => /kanban\.mjs$/.test(w));
+		if (at < 0) return false;
+		for (let i = at + 1; i < words.length; i++) {
+			const w = words[i]!;
+			if (!w.startsWith("-")) return false;
+			if (!w.includes("=") && !FLAGS.has(w)) i++;
+		}
+		return true;
+	});
+}
 const clean = (text: string) => text.replace(/[\u2063\u200b]/g, "").replace(/\s+/g, " ");
 const textOf = (content: unknown) => typeof content === "string" ? content
 	: Array.isArray(content) ? content.map(p => (p as { text?: string }).text ?? "").join("\n") : "";
@@ -80,9 +91,11 @@ export function boardHooks(pi: ExtensionAPI, {
 	// The notice results handled, kept on disk per session so a reload does not count them again: a mark, the entry up to
 	// which every notice is handled, and the keys handled after it.
 	let mark: string | undefined, done = new Set<string>(), stateFile = "", saving: Promise<unknown> = Promise.resolve();
+	// The messages sent in a run that showed the board, the latest 50, kept on disk too.
+	let boardIds: string[] = [];
 	// Saves are written one after another, each whole (a temporary file renamed over the last).
 	const persist = () => {
-		const snapshot = JSON.stringify({ mark, done: [...done] }), file = stateFile;
+		const snapshot = JSON.stringify({ mark, done: [...done], board: boardIds }), file = stateFile;
 		saving = saving.then(() => mkdir(stateDir, { recursive: true }))
 			.then(() => writeFile(`${file}.tmp`, snapshot)).then(() => rename(`${file}.tmp`, file)).catch(() => {});
 	};
@@ -113,10 +126,11 @@ export function boardHooks(pi: ExtensionAPI, {
 	const replay = () => { for (const [id, e] of [...pending]) if (!inFlight.has(e)) apply(id, e); };
 	// The session entries already read, so each pi-agents notice moves a card once.
 	const read = new Set<string>();
-	// Messages to the user since the user last spoke: the message_user call's id, its text, and the run it came in.
-	let sent: { id: string; text: string; run: number }[] = [];
-	// The run now (counted from the session's start), and whether it showed the board.
-	let run = 0, shown = false;
+	// Messages to the user since the user last spoke: the message_user call's id, its text, the run it came in, and
+	// whether that run showed the board (such a message still counts as one the user can answer).
+	let sent: { id: string; text: string; run: number; board?: boolean }[] = [];
+	// The run now, and whether it showed the board.
+	let runNo = 0, shown = false;
 	// This run, from its start until it settles.
 	let userTurn = false, told = 0, reminded = false;
 	let touched = new Map<string, string>(), results = new Set<string>();
@@ -142,8 +156,11 @@ export function boardHooks(pi: ExtensionAPI, {
 
 	pi.on("session_start", async (_event, ctx) => {
 		active = await isMain(ctx);
+		// A save still on its way (a run that just settled) lands before the file is read back.
+		await saving;
 		stateFile = join(stateDir, `${ctx.sessionManager.getSessionId()}.json`);
-		const kept = await readFile(stateFile, "utf8").then(t => JSON.parse(t) as { mark?: string; done?: string[] }).catch(() => undefined);
+		const kept = await readFile(stateFile, "utf8").then(t => JSON.parse(t) as { mark?: string; done?: string[]; board?: string[] }).catch(() => undefined);
+		boardIds = Array.isArray(kept?.board) ? kept.board : [];
 		const branch = ctx.sessionManager.getBranch() as Entry[];
 		// With nothing kept for this session yet, or a mark not on this branch (another branch of the tree), the notices before
 		// the last assistant message are taken as handled.
@@ -152,26 +169,18 @@ export function boardHooks(pi: ExtensionAPI, {
 		done = new Set(kept && Array.isArray(kept.done) ? kept.done : []);
 		read.clear();
 		sent = [];
-		run = 0;
-		const boardRuns = new Set<number>();
 		// What the session already holds: the helpers' names, the messages to the user since they last spoke (still waiting
 		// for a reply), and the notices after the mark not yet handled, which count now.
 		const notices: [Entry, number][] = [];
 		branch.forEach((entry, i) => {
 			read.add(entry.id);
 			const m = entry.type === "message" ? entry.message : undefined;
-			// A run starts with a user message or a notice.
-			if (m?.role === "user" || entry.type === "custom_message") run++;
 			if (m?.role === "user") sent = [];
-			if (m?.role === "assistant" && Array.isArray(m.content)) for (const c of m.content as { type?: string; name?: string; arguments?: { name?: unknown; command?: unknown } }[]) {
-				if (c.type === "toolCall" && showsBoard(c.name ?? "", c.arguments)) boardRuns.add(run);
-			}
 			const details = m?.details as { toUser?: { text?: unknown }; id?: string; name?: string } | undefined;
-			if (m?.role === "toolResult" && m.toolName === "message_user" && !m.isError && typeof details?.toUser?.text === "string") sent.push({ id: m.toolCallId ?? "", text: details.toUser.text, run });
+			if (m?.role === "toolResult" && m.toolName === "message_user" && !m.isError && typeof details?.toUser?.text === "string") sent.push({ id: m.toolCallId ?? "", text: details.toUser.text, run: runNo, board: boardIds.includes(m.toolCallId ?? "") });
 			if (m?.role === "toolResult" && m.toolName === "agent" && !m.isError && details?.id && details.name) names.set(keyOf(details.id), details.name);
 			if (i > markAt && entry.type === "custom_message" && entry.customType === "pi-agents") notices.push([entry, i]);
 		});
-		sent = sent.filter(m => !boardRuns.has(m.run));
 		// The mark moves up to just before the first notice with a result not handled; the keys before it are dropped.
 		const open = notices.filter(([e]) => handedBack(e).some((_, n) => !done.has(`${e.id}#${n}`)));
 		const upTo = open.length ? open[0]![1] - 1 : branch.length - 1;
@@ -190,14 +199,14 @@ export function boardHooks(pi: ExtensionAPI, {
 		active = await isMain(ctx);
 		if (!active) return;
 		if (event.messageType === "user") userTurn = true;
-		run++;
+		runNo++;
 		shown = false;
 		scan(ctx);
 		replay();
 	});
 
-	// The user's message as Pi took it: the message it answers is picked up, the others sent since the user last spoke that
-	// ask something may have gone unseen.
+	// The user's message as Pi took it: the message it answers is picked up, the others sent since the user last spoke
+	// may have gone unseen (kanban.mjs keeps those that ask something).
 	pi.on("message_end", event => {
 		const message = event.message as { role?: string; content?: unknown };
 		if (!active || message.role !== "user") return;
@@ -207,7 +216,7 @@ export function boardHooks(pi: ExtensionAPI, {
 		// An App annotation names the message it quotes in source.messageId; an older one only quotes its text.
 		const quoted = new Set([...text.matchAll(/"messageId"\s*:\s*"([^"]+)"/g)].map(m => m[1]!));
 		const picked = sent.filter(m => quoted.has(m.id) || text.includes(m.id) || shares(text, clean(m.text), SHARED));
-		for (const m of sent) if (!(picked.length ? picked : [sent.at(-1)!]).includes(m) && asks(m.text)) later(["unseen", "add", `--msg=${m.id}`, `--text=${m.text}`]);
+		for (const m of sent) if (!(picked.length ? picked : [sent.at(-1)!]).includes(m) && !m.board) later(["unseen", "add", `--msg=${m.id}`, `--text=${m.text}`]);
 		sent = [];
 	});
 
@@ -235,7 +244,7 @@ export function boardHooks(pi: ExtensionAPI, {
 		} else if (event.toolName === "message_user") {
 			const text = (event.details as { toUser?: { text?: unknown } } | undefined)?.toUser?.text;
 			if (typeof text !== "string") return;
-			sent.push({ id: event.toolCallId, text, run });
+			sent.push({ id: event.toolCallId, text, run: runNo });
 			told++;
 			// Telling the user is the assistant's answer to the results that came in this run.
 			for (const key of results) apply(key, { kind: "ack", name: names.get(key) ?? "" });
@@ -263,7 +272,11 @@ export function boardHooks(pi: ExtensionAPI, {
 	});
 
 	pi.on("agent_settled", () => {
-		if (shown) sent = sent.filter(m => m.run !== run);
+		if (shown) {
+			for (const m of sent) if (m.run === runNo) { m.board = true; boardIds.push(m.id); }
+			boardIds = boardIds.slice(-50);
+			persist();
+		}
 		userTurn = false; told = 0; reminded = false; shown = false;
 		touched = new Map(); results = new Set();
 	});

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  ackCard, addCard, addUnseen, archivedCards, agentEvent, answer, archivePath, ask, defaultTab, dropStale, escapeHtml, fillIds, gist, listCards, listPending, logOf,
+  ackCard, addCard, addUnseen, archivedCards, asks, unseenOf, agentEvent, answer, archivePath, ask, defaultTab, dropStale, escapeHtml, fillIds, gist, listCards, listPending, logOf,
   markHandled, markSeen, missingCards, orgStamp, parseOrg, projectIn, renderBoard, replyPrompt, rollover, setCard, similar, versionOf, withdraw,
 } from '../core/kanban.mjs';
 
@@ -234,17 +234,15 @@ test('moves a helper\'s card by its events: work handed out, a result handed bac
 });
 
 test('lists messages to the user that may have gone unseen, until the user says they saw them', () => {
-  const one = addUnseen(KANBAN, 'call_1', '第一句话很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长\n第二行', at(21, 30));
-  assert.match(one, /\n\* Unseen\n\*\* 第一句话(很长){18}…\n:PROPERTIES:\n:MSG: {6}call_1\n:SENT: {5}\[2026-12-24 Thu 21:30\]\n:END:\n?$/);
-  assert.equal(addUnseen(one, 'call_1', '又一次', at(21, 30)), one);
-  const two = addUnseen(one, 'call_2', 'NEXT 另一条', at(21, 30));
+  const one = addUnseen(KANBAN, 'call_1', '第一句话很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长吗\n第二行', at(21, 30));
+  assert.match(one, /\n\* Unseen\n\*\* 第一句话(很长){18}…\n:PROPERTIES:\n:MSG: {6}call_1\n:SENT: {5}\[2026-12-24 Thu 21:30\]\n:TEXT: {5}第一句话(很长){19}吗\n:END:\n?$/);
+  assert.equal(addUnseen(one, 'call_1', '又一次吗', at(21, 30)), one);
+  const two = addUnseen(one, 'call_2', 'NEXT 另一条吗', at(21, 30));
   assert.equal(parseOrg(two).cards.find(c => c.props.MSG === 'call_2').keyword, '');
-  assert.match(renderBoard(two, '', at(21, 40)), /var unseen=\[\["call_1","21:30","第一句话(很长){18}…"\],\["call_2","21:30","⁠NEXT 另一条"\]\]/);
+  assert.match(renderBoard(two, '', at(21, 40)), /var unseen=\[\["call_1","21:30","第一句话(很长){19}吗"\],\["call_2","21:30","NEXT 另一条吗"\]\]/);
   assert.doesNotMatch(listCards(two), /另一条/);
   assert.equal(parseOrg(markSeen(two, ['call_1', 'call_2'], NOW)).cards.filter(c => c.section === 'Unseen').length, 0);
   assert.equal(replyPrompt([{ card: '另一条', choice: '', text: '', seen: 'call_2' }]), '· 看到了：另一条');
-  const quoted = addUnseen(KANBAN, 'call_3', ':codex-annotation{index="1"} 好。现在 Domo 那边\n下一行', at(21, 30));
-  assert.equal(parseOrg(quoted).cards.find(c => c.props.MSG === 'call_3').title, '好。现在 Domo 那边');
   assert.deepEqual([gist('  \n::note[x]{a=1}\n\n第一行没有句号\n第二行'), gist('推吗？还是等'), gist('好问题，我说不准。已另派'), gist('1. 要不要等测试跑完？再说'), gist('· 你好'), gist('Done. Push now?'), gist('好。现在推吗？然后呢'), gist('嗯')], ['第一行没有句号', '推吗？还是等', '好问题，我说不准。', '要不要等测试跑完？', '你好', 'Done.', '好。现在推吗？', '嗯']);
   const old = KANBAN.replace('* Unseen\n', '* Unseen\n** :codex-annotation{index="1"} 好。现在 Domo 那…\n:PROPERTIES:\n:MSG:      call_0\n:SENT:     [2026-12-24 Thu 08:00]\n:END:\n');
   assert.match(renderBoard(old, '', at(9)), /var unseen=\[\["call_0","08:00","好。现在 Domo 那…"\]\]/);
@@ -458,4 +456,26 @@ test('counts the questions asked per day and how long each took to decide', () =
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('asks: a question mark, 吗, or 要不要 make a question; a ? inside a link does not', () => {
+  for (const text of ['推送吗', '这样可以吗', '要不要先停', '先停？', 'Push now?', '第一句。第二句要推吗？后面还有', '选 A\n还是 B ?\n']) assert.ok(asks(text), text);
+  for (const text of ['pd 的验证还在排队', '看 https://x.com/a?b=1 的结果', '已推送。', '- Telegram 迁移已经做完，旧服务留到月底']) assert.ok(!asks(text), text);
+});
+
+test('keeps of an unseen message its first question with the sentence before it; one asking nothing is not listed', () => {
+  // The openings seen on 12-29: with a question after them, the question and its lead-in; without one, nothing.
+  assert.deepEqual(unseenOf(':codex-annotation{index="1"} 好。现在 Domo 那边还剩两件，先做哪件？然后我去跑测试。'), { title: '现在 Domo 那边还剩两件，先做哪件？', text: '好。现在 Domo 那边还剩两件，先做哪件？' });
+  assert.deepEqual(unseenOf('看板在下面。触发的方案你定了吗？另外 Attach 装好了。'), { title: '触发的方案你定了吗？', text: '看板在下面。触发的方案你定了吗？' });
+  assert.deepEqual(unseenOf('要不要先停？还是接着跑？'), { title: '要不要先停？', text: '要不要先停？' });
+  assert.deepEqual(unseenOf('- 第一条做完了\n- 第二条：推送吗？'), { title: '第二条：推送吗？', text: '第一条做完了 第二条：推送吗？' });
+  assert.deepEqual(unseenOf('Done. Push now? Or wait.'), { title: 'Push now?', text: 'Done. Push now?' });
+  const long = '前情' + '很长'.repeat(120) + '。' + '那就这样定吗？';
+  assert.equal(Array.from(unseenOf(long).text).length, 201);
+  for (const text of ['还没有。现在所有东西都还在老地方，等你说「切」才动。', '看板在下面。', '是这样，同意先不加。', '好。现在 Domo 那边都改完了。']) assert.equal(addUnseen(KANBAN, 'm', text, at(21)), KANBAN, text);
+  const listed = addUnseen(KANBAN, 'call_7', '看板在下面。触发的方案你定了吗？另外 Attach 装好了。', at(21));
+  const c = parseOrg(listed).cards.find(c => c.props.MSG === 'call_7');
+  assert.deepEqual([c.title, c.props.TEXT], ['触发的方案你定了吗？', '看板在下面。触发的方案你定了吗？']);
+  assert.match(renderBoard(listed, '', at(22)), /var unseen=\[\["call_7","21:00","看板在下面。触发的方案你定了吗？"\]\]/);
+  assert.ok(scriptOf(renderBoard(listed, '', at(22))).includes("t.onclick=function(e){e.stopPropagation();t.classList.toggle('open');};"));
 });

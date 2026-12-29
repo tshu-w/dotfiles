@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { asks, boardHooks } from "../pi/index.ts";
+import { boardHooks, showsBoard } from "../pi/index.ts";
 import { parseOrg } from "../core/kanban.mjs";
 
 const SCRIPT = fileURLToPath(new URL("../core/kanban.mjs", import.meta.url));
@@ -138,50 +138,51 @@ test("puts a helper's last event on the card it gets later", async () => {
 	} finally { s.done(); }
 });
 
-test("asks: a question mark, 吗, or 要不要 make a question; a ? inside a link does not", () => {
-	for (const text of ["推送吗", "这样可以吗", "要不要先停", "先停？", "Push now?", "第一句。第二句要推吗？后面还有", "选 A\n还是 B ?\n"]) assert.ok(asks(text), text);
-	for (const text of ["pd 的验证还在排队", "看 https://x.com/a?b=1 的结果", "已推送。", "- Telegram 迁移已经做完，旧服务留到月底"]) assert.ok(!asks(text), text);
+test("showsBoard: visualize named board, or kanban.mjs with options only", () => {
+	assert.ok(showsBoard("visualize", { name: "board" }));
+	assert.ok(!showsBoard("visualize", { name: "other" }));
+	for (const command of ["node ~/.config/pi/plugins/kanban/core/kanban.mjs", "node kanban.mjs --out /tmp/k.html", "node kanban.mjs --preview --out=/tmp/k.html", "cd /tmp && node kanban.mjs --file a.org --out b.html"]) assert.ok(showsBoard("bash", { command }), command);
+	for (const command of ["node kanban.mjs card list", "node kanban.mjs --preview list", "node kanban.mjs --out /tmp/k.html list", "node other.mjs"]) assert.ok(!showsBoard("bash", { command }), command);
 });
 
-test("leaves out the messages of a run that showed the board, also across a reload", async () => {
+test("leaves out the messages of a run that showed the board, also across a reload, and still reads a reply to them", async () => {
 	const s = setup();
 	try {
 		await s.emit("session_start", { reason: "startup" });
 		const unseen = () => s.cards().filter(c => c.section === "Unseen").map(c => c.props.MSG);
 		const shown = (id: string, toolName: string, input: object) => s.emit("tool_result", { toolName, toolCallId: id, isError: false, input, details: {} });
+		const runOf = async (kind: string, body: () => Promise<unknown>) => {
+			await s.emit("before_agent_start", { messageType: kind, prompt: "2", message: {} });
+			await body();
+			await settle(s.emit);
+			await s.emit("agent_settled", { aborted: false });
+		};
 		// A run that sends the picture: its words about the board are not listed, even quoting questions.
-		await s.emit("before_agent_start", { messageType: "user", prompt: "2" });
-		await s.emit("tool_result", told("e1", "看板在下面：等你 2 件，推送吗、装上试吗"));
-		await shown("v1", "visualize", { name: "board", path: "/tmp/kanban.html" });
-		await settle(s.emit);
-		await s.emit("agent_settled", { aborted: false });
+		await runOf("user", async () => { await s.emit("tool_result", told("e1", "看板在下面：等你 2 件，推送吗、装上试吗")); await shown("v1", "visualize", { name: "board", path: "/tmp/kanban.html" }); });
 		// One that renders with kanban.mjs (no command) counts the same; one that only lists cards does not.
-		await s.emit("before_agent_start", { messageType: "custom", message: {} });
-		await s.emit("tool_result", told("e2", "又出了一张，看看吗"));
-		await shown("b1", "bash", { command: "node ~/.config/pi/plugins/kanban/core/kanban.mjs --out /tmp/k.html" });
-		await settle(s.emit);
-		await s.emit("agent_settled", { aborted: false });
-		await s.emit("before_agent_start", { messageType: "custom", message: {} });
-		await s.emit("tool_result", told("e3", "这个要不要先停"));
-		await shown("b2", "bash", { command: "node ~/.config/pi/plugins/kanban/core/kanban.mjs card list" });
-		await settle(s.emit);
-		await s.emit("agent_settled", { aborted: false });
+		await runOf("custom", async () => { await s.emit("tool_result", told("e2", "又出了一张，看看吗")); await shown("b1", "bash", { command: "node kanban.mjs --out /tmp/k.html" }); });
+		await runOf("custom", async () => { await s.emit("tool_result", told("e3", "这个要不要先停")); await shown("b2", "bash", { command: "node kanban.mjs card list" }); });
 		await s.emit("tool_result", told("e4", "最后一句"));
 		await s.emit("message_end", user("嗯"));
 		await settle(s.emit);
 		assert.deepEqual(unseen(), ["e3"]);
-		// After a reload, the session tells the same: a run that showed the board starts at a user message or a notice.
-		const r = { role: "toolResult", isError: false };
+		// A reply quoting the board message picks it: the question before it may have gone unseen.
+		await runOf("custom", async () => { await s.emit("tool_result", told("q1", "先推哪个？")); });
+		await runOf("custom", async () => { await s.emit("tool_result", told("q2", "看板在下面，等你 1 件")); await shown("v2", "visualize", { name: "board" }); });
+		await s.emit("message_end", user("关于 q2：好"));
+		await settle(s.emit);
+		assert.deepEqual(unseen(), ["e3", "q1"]);
+		// After a reload, the state kept on disk tells the board's messages.
+		await runOf("user", async () => { await s.emit("tool_result", told("g1", "看板在下面，推吗")); await shown("v3", "visualize", { name: "board" }); });
+		const r = { role: "toolResult", toolName: "message_user", isError: false };
 		s.branch.push({ id: "u1", type: "message", message: { role: "user", content: "2" } },
-			{ id: "t1", type: "message", message: { ...r, toolName: "message_user", toolCallId: "f1", details: { toUser: { text: "看板在下面，试吗" } } } },
-			{ id: "t2", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "w1", name: "visualize", arguments: { name: "board", path: "/tmp/k.html" } }] } },
-			{ id: "n1", type: "custom_message", customType: "pi-agents", content: "" },
-			{ id: "t3", type: "message", message: { ...r, toolName: "message_user", toolCallId: "f2", details: { toUser: { text: "结果回来了，推吗" } } } },
-			{ id: "t4", type: "message", message: { ...r, toolName: "message_user", toolCallId: "f3", details: { toUser: { text: "最后" } } } });
+			{ id: "t1", type: "message", message: { ...r, toolCallId: "g1", details: { toUser: { text: "看板在下面，推吗" } } } },
+			{ id: "t2", type: "message", message: { ...r, toolCallId: "g2", details: { toUser: { text: "结果回来了，推吗" } } } },
+			{ id: "t3", type: "message", message: { ...r, toolCallId: "g3", details: { toUser: { text: "最后" } } } });
 		await s.emit("session_start", { reason: "reload" });
 		await s.emit("message_end", user("好"));
 		await settle(s.emit);
-		assert.deepEqual(unseen(), ["e3", "f2"]);
+		assert.deepEqual(unseen(), ["e3", "q1", "g2"]);
 	} finally { s.done(); }
 });
 
@@ -341,7 +342,7 @@ test("records each result as handled once it reaches a card, so a reload after t
 		await settle(again.emit);
 		assert.equal(again.cards()[0]!.props.RETURNED, undefined);
 		const state = JSON.parse(readFileSync(join(s.dir, "state", "main-1.json"), "utf8"));
-		assert.deepEqual(state, { mark: s.branch.at(-1).id, done: [] });
+		assert.deepEqual(state, { mark: s.branch.at(-1).id, done: [], board: [] });
 	} finally { s.done(); }
 });
 
@@ -360,7 +361,7 @@ test("moves the mark past handled notices, reads an unreadable state file as non
 		await settle(s.emit);
 		assert.equal(col(s.cards()[0]!), "Later");
 		await s.emit("session_start", { reason: "reload" });
-		assert.deepEqual(JSON.parse(readFileSync(join(s.dir, "state", "main-1.json"), "utf8")), { mark: s.branch.at(-1).id, done: [] });
+		assert.deepEqual(JSON.parse(readFileSync(join(s.dir, "state", "main-1.json"), "utf8")), { mark: s.branch.at(-1).id, done: [], board: [] });
 		await s.emit("tool_result", told("toolu_01aa", "第一条：Telegram 迁移做完了"));
 		await s.emit("tool_result", told("toolu_01bb", "第二条：看板改好了，看看吗"));
 		await s.emit("message_end", user('<response-annotations>[{"id":"x","text":"做完了","annotation":"好","source":{"messageId":"toolu_01aa","turnId":"t","startOffset":0,"endOffset":3}}]</response-annotations>'));
