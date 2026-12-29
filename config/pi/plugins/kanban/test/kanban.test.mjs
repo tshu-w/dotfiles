@@ -312,6 +312,7 @@ test('keeps card notes in the visual\'s saved state, a pick carrying the questio
   assert.ok(script.includes("b.textContent=k+' '+data[k].length;"));
   assert.ok(script.includes("var days=(data['做完'].length?[['今天',data['做完']]]:[]).concat(history);"));
   assert.doesNotMatch(script, /'历史'/);
+  assert.ok(script.includes("s.textContent=d[0].replace(/^\\d{4}-/,'')+' ';"));
   assert.doesNotMatch(script, /if\(!data\[k\]\.length/);
   assert.match(script, /d\.className='card fold'/);
   assert.ok(script.includes("if(n.ref&&(!(n.ref in vers)||vers[n.ref]!==n.ver))done=true;"));

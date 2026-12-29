@@ -837,7 +837,7 @@ export function renderBoard(org, archive = '', now = new Date(), { preview = fal
       var dets=days.map(function(d,i){
         var det=document.createElement('details');det.hidden=i>=7;det.open=!!openDays[d[0]];
         det.ontoggle=function(){openDays[d[0]]=det.open;};
-        var s=document.createElement('summary');s.textContent=d[0].replace(/^\d{4}-/,'')+' ';
+        var s=document.createElement('summary');s.textContent=d[0].replace(/^\\d{4}-/,'')+' ';
         var n=document.createElement('span');n.className='mut';n.textContent=d[1].length+' 件';
         s.appendChild(n);det.appendChild(s);
         if(d[0]==='今天')d[1].forEach(function(r){det.appendChild(card(r,'做完'));});
