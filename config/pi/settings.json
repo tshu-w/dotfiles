@@ -17,7 +17,11 @@
     "extensions/pi-custom/title-status.ts",
     "plugins/web/pi/index.ts",
     "plugins/secret-guard/pi/index.ts",
-    "extensions/telegram/pi/index.ts"
+    "extensions/telegram/pi/index.ts",
+    "plugins/kanban/pi/index.ts"
+  ],
+  "skills": [
+    "plugins/kanban/skill"
   ],
   "packages": [
     {
