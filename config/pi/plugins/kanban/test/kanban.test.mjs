@@ -104,6 +104,8 @@ CLOSED: [2026-12-22 Tue 10:00]
 const NOW = new Date(2026, 11, 24, 20, 5);
 const at = (h, m = 0) => new Date(2026, 11, 24, h, m);
 const dataOf = html => JSON.parse(html.match(/var data=(.*);/)[1]);
+const holdOf = html => JSON.parse(html.match(/var hold=(.*?),history=/)[1]);
+const historyOf = html => JSON.parse(html.match(/,history=(.*?),holdOpen=/)[1]);
 const scriptOf = html => html.match(/<script>([\s\S]*)<\/script>/)[1];
 const card = (org, id) => parseOrg(org).cards.find(c => c.props.ID === id);
 const order = org => parseOrg(org).cards.filter(c => c.section !== 'Unseen').map(c => `${c.keyword}:${c.title}`);
@@ -236,13 +238,19 @@ test('lists messages to the user that may have gone unseen, until the user says 
   assert.match(renderBoard(old, '', at(9)), /var unseen=\[\["call_0","08:00","好。现在 Domo 那…"\]\]/);
 });
 
-test('drops the messages listed as unseen for over 24 hours, and shows the rest under a 没看到 tab, none while empty', () => {
+test('drops the messages listed as unseen for over 24 hours, shows the rest under 等你, and leaves out what a question card asks', () => {
   const two = addUnseen(addUnseen(KANBAN, 'call_1', '旧的要不要', at(9)), 'call_2', '新的吗', at(21));
   assert.equal(dropStale(two, new Date(2026, 11, 25, 8, 59)), two);
   assert.deepEqual(parseOrg(dropStale(two, new Date(2026, 11, 25, 9, 1))).cards.filter(c => c.section === 'Unseen').map(c => c.props.MSG), ['call_2']);
   const script = scriptOf(renderBoard(two, '', at(22)));
   assert.match(script, /UNSEEN='没看到'/);
-  assert.match(script, /var n=openUnseen\(\)\.length;\s+if\(n\)\{\s*var u=document\.createElement\('button'\);u\.textContent=UNSEEN\+' '\+n;/);
+  assert.ok(script.includes("if(cur==='等你'&&openUnseen().length){"));
+  assert.match(script, /cur="等你"/);
+  // A message asking what a question card asks, or naming it, is not listed; one already listed stops showing.
+  assert.equal(addUnseen(KANBAN, 'call_9', '贴不贴 </script><b>？我建议贴', at(21)), KANBAN);
+  assert.equal(addUnseen(KANBAN, 'call_9', '关于 C261224-1：看一下', at(21)), KANBAN);
+  const listed = KANBAN.replace('* Unseen\n', '* Unseen\n** 贴不贴 </script><b>？\n:PROPERTIES:\n:MSG:      call_8\n:SENT:     [2026-12-24 Thu 21:00]\n:END:\n');
+  assert.match(renderBoard(listed, '', at(22)), /var unseen=\[\],/);
   assert.doesNotMatch(renderBoard(two, '', at(22)), /id="unseen"|可能没看到/);
 });
 
@@ -262,22 +270,33 @@ test('renders the tabs from the states, days, and results, with each card\'s pro
   const answered = answer(back, 'C261224-1', { option: '不同意', text: '先别' }, at(19, 30));
   const asked = ask(answered, '', { on: 'C261224-3', ask: '做不做', recommend: '做', unverified: '无' }, at(19, 40)).org;
   const html = renderBoard(asked, ARCHIVE, NOW), data = dataOf(html);
-  assert.deepEqual(Object.keys(data), ['等你', '在做', '等我', '排队', '到日子', '以后再说', '今天做完', '已定', '历史']);
+  assert.deepEqual(Object.keys(data), ['等你', '在做', '排队', '做完']);
   assert.deepEqual(data['等你'], [['做不做', '', 'C261224-3', '做', '无', '', false, 'pi-domo', versionOf(card(asked, 'C261224-3'))]]);
-  assert.deepEqual(data['在做'].map(r => r[0]), ['桥补 显示', 'BotFather']);
-  assert.deepEqual(data['等我'], [['跑 pd', '', '', '', '', '45 分钟前交回', true, 'pi-domo', '', 'C261224-7']]);
-  assert.deepEqual(data['排队'], []);
-  assert.deepEqual(data['到日子'], [['定期看', '12-31 再看', '', '', '', '', false, '', '', 'C261224-6']]);
-  assert.equal(dataOf(renderBoard(setCard(KANBAN, 'C261224-6', { progress: '看新插件稳不稳' }, NOW).org, '', NOW))['到日子'][0][1], '12-31 再看 · 看新插件稳不稳');
-  assert.deepEqual(data['以后再说'].map(r => r[0]), ['以后']);
-  assert.deepEqual(data['今天做完'], [['收尾', '好了', '', '', '', '', false, 'pi-domo', '', 'C261224-5']]);
-  assert.deepEqual(data['已定'], [['BotFather', '不同意；先别', '', '', '', '', false, 'pi-domo']]);
-  assert.deepEqual(data['历史'], [['2026-12-23', [['迁移', '删了']]], ['2026-12-22', [['旧事', '']]]]);
-  assert.deepEqual(dataOf(renderBoard(KANBAN, '', new Date(2027, 0, 2)))['排队'].map(r => r.slice(0, 2)), [['只有事', ''], ['定期看', '12-31 到日子了']]);
+  // 在做: what a helper handed back first, with its time, then WAIT; a decision shows when the card opens.
+  assert.deepEqual(data['在做'], [
+    ['跑 pd', '', '', '', '', '45 分钟前交回', true, 'pi-domo', '', 'C261224-7', ''],
+    ['桥补 显示', '写完，a | b', '', '', '', '', false, 'pi-domo', '', 'C261224-2', ''],
+    ['BotFather', '', '', '', '', '', false, 'pi-domo', '', 'C261224-1', '不同意；先别'],
+  ]);
+  // 排队: the day first; days come before, days ahead after; HOLD apart, under 以后再说.
+  assert.deepEqual(data['排队'].map(r => r.slice(0, 2)), [['定期看', '12-31 再看']]);
+  assert.equal(dataOf(renderBoard(setCard(KANBAN, 'C261224-6', { progress: '看新插件稳不稳' }, NOW).org, '', NOW))['排队'].find(r => r[0] === '定期看')[1], '12-31 再看 · 看新插件稳不稳');
+  assert.deepEqual(dataOf(renderBoard(KANBAN, '', NOW))['排队'].map(r => r[0]), ['只有事', '定期看']);
+  assert.deepEqual(dataOf(renderBoard(KANBAN, '', new Date(2027, 0, 2)))['排队'].map(r => r.slice(0, 2)), [['定期看', '12-31 到日子了'], ['只有事', '']]);
+  assert.deepEqual(holdOf(html).map(r => r[0]), ['以后']);
+  // 做完: today's, then the days before with their decisions.
+  assert.deepEqual(data['做完'], [['收尾', '好了', '', '', '', '', false, 'pi-domo', '', 'C261224-5', '']]);
+  assert.deepEqual(historyOf(html), [['2026-12-23', [['迁移', '删了', '']]], ['2026-12-22', [['旧事', '', '不进历史']]]]);
   assert.doesNotMatch(html, /128f5559|内部|子标题|eeed2922|<html|<body|<head/);
   assert.match(renderBoard(KANBAN), />12-24 19:50</);
   assert.equal(defaultTab(data), '等你');
   assert.equal(defaultTab({ '等你': [] }), '在做');
+  assert.equal(defaultTab({ '等你': [] }, 1), '等你');
+  // A preview says so and takes no picks, notes, or 发送.
+  const preview = renderBoard(KANBAN, '', NOW, { preview: true });
+  assert.match(preview, /<div class="bd pv" id="board-root">\n  <div class="mut" style="font-size:12px;margin-bottom:8px">预览，点了不算<\/div>/);
+  assert.ok(scriptOf(preview).includes('var PREVIEW=true;'));
+  assert.ok(scriptOf(renderBoard(KANBAN)).includes('var PREVIEW=false;'));
 });
 
 test('keeps card notes in the visual\'s saved state, a pick carrying the question\'s version, sent once from 发送', () => {
@@ -288,9 +307,10 @@ test('keeps card notes in the visual\'s saved state, a pick carrying the questio
   assert.ok(script.includes("var key=r[2]||k+'\\n'+(r[9]||r[0]);"));
   assert.match(script, /setWidgetState\(\{modelContent:all\.length\?\{board_notes:all\}:null\}\)/);
   assert.equal(script.match(/sendFollowUpMessage\(/g).length, 1);
-  assert.doesNotMatch(script, /className='grp/);
+  assert.ok(script.includes("sm.textContent='以后再说 '+hold.length;"));
   assert.ok(script.includes("var pj=document.createElement('span');pj.className='pj';pj.textContent=r[7];"));
-  assert.ok(script.includes("if(!data[k].length&&k!=='等你'&&k!=='在做'&&k!==cur)return;"));
+  assert.ok(script.includes("b.textContent=k+' '+data[k].length;"));
+  assert.doesNotMatch(script, /if\(!data\[k\]\.length/);
   assert.match(script, /d\.className='card fold'/);
   assert.ok(script.includes("if(n.ref&&(!(n.ref in vers)||vers[n.ref]!==n.ver))done=true;"));
   assert.doesNotMatch(script, /fetch\(|XMLHttpRequest|WebSocket|localStorage/);
@@ -307,10 +327,10 @@ test('reads the archive by each card\'s latest copy, less the cards kanban.org h
   const archive = rollover(v1, new Date(2026, 11, 25)).archived + '\n' + rollover(v2, new Date(2026, 11, 25)).archived;
   assert.deepEqual(archivedCards(archive).filter(c => c.props.ID === 'C261224-1').map(c => logOf(c)[0].note.at(-1)), ['原话「新决定」']);
   assert.deepEqual(archivedCards(archive, KANBAN).map(c => c.props.ID), []);
-  assert.deepEqual(dataOf(renderBoard('', archive, at(12)))['已定'].map(r => r[1]), ['不同意；新决定']);
+  assert.deepEqual(historyOf(renderBoard('', archive, at(12)))[0][1].filter(r => r[0] === 'BotFather').map(r => r[2]), ['不同意；新决定']);
   const done = rollover(setCard(KANBAN, 'C261224-2', { done: true }, at(9)).org, new Date(2026, 11, 25)).archived;
-  assert.equal(dataOf(renderBoard('', done, at(12)))['历史'][0][1].length, 2);
-  assert.equal(dataOf(renderBoard(KANBAN, done, at(12)))['历史'], undefined);
+  assert.equal(historyOf(renderBoard('', done, at(12)))[0][1].length, 2);
+  assert.deepEqual(historyOf(renderBoard(KANBAN, done, at(12))), []);
 });
 
 test('handled note ids keep the latest 50', () => {
@@ -400,7 +420,7 @@ test('writes one command at a time, keeps the file\'s mode and link, and archive
     const archived = readFileSync(join(dir, 'archive/kanban.org_archive'), 'utf8');
     assert.deepEqual(parseOrg(archived, 0).cards.filter(c => c.props.ID === 'C261224-5').map(c => c.props.PROGRESS), ['好了', '好了，又补一句', '好了']);
     assert.match(parseOrg(archived, 0).cards.find(c => c.title === '手写的').props.ID, /^C\d{6}-\d+$/);
-    assert.deepEqual(dataOf(renderBoard('', archived, NOW))['历史'][0][1].map(r => r.join('|')).sort(), ['手写的|', '收尾|好了']);
+    assert.deepEqual(historyOf(renderBoard('', archived, NOW))[0][1].map(r => r.join('|')).sort(), ['手写的||', '收尾|好了|']);
     assert.ok(!existsSync(join(dir, 'kanban.org.tmp')));
   } finally {
     rmSync(dir, { recursive: true, force: true });

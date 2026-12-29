@@ -21,7 +21,6 @@ const OPEN = ['HOLD', 'TODO', 'WAIT', ''];
 // The order of cards within a project.
 const RANK = { NEXT: 0, WAIT: 1, TODO: 2, '': 2, HOLD: 3, DONE: 4, CXLD: 4 };
 const PLANNING = /^\s*(CLOSED|SCHEDULED|DEADLINE):/;
-const HISTORY_COLOR = 'light-dark(#7c3aed,#a78bfa)';
 // Latest archive days embedded in the picture, keeping it well under visualize's 5 MB.
 const HISTORY_DAYS = 30;
 // Every question has the same three answers.
@@ -494,10 +493,18 @@ export function gist(text) {
   return chars.length > 40 ? chars.slice(0, 40).join('') + '…' : chars.join('');
 }
 
-/** Lists a message to the user as possibly unseen: its id (the message_user call), its gist, when it was sent. */
+/**
+ * Lists a message to the user as possibly unseen: its id (the message_user call), its gist, when it was sent; not one
+ * a question card already asks.
+ */
+// Whether a message asks what a question card already asks (or names it): the card is there for it.
+const onCard = (cards, text) => cards.some(c => c.keyword === 'NEXT' && c.section !== 'Unseen'
+  && ((c.props.ID && text.includes(c.props.ID)) || similar(gist(text), c.props.ASK || c.title)));
+
 export function addUnseen(org, msg, text, now = new Date()) {
   if (!msg?.trim() || !text?.trim()) throw new Error('`--msg` and `--text` are required for `unseen add`.');
-  if (parseOrg(org).cards.some(c => c.section === 'Unseen' && c.props.MSG === msg)) return org;
+  const { cards } = parseOrg(org);
+  if (cards.some(c => c.section === 'Unseen' && c.props.MSG === msg) || onCard(cards, text)) return org;
   const lines = org.split('\n');
   // A first word Org would read as a state gets a word joiner before it, invisible and not a space.
   const title = gist(text).replace(new RegExp(`^(?=(?:${KEYWORDS.join('|')})(?:\\s|$))`), '\u2060');
@@ -583,24 +590,38 @@ export const escapeHtml = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;
 // JSON inside <script>: escaping `<` keeps `</script>` and `<!--` in cells from ending or confusing it.
 const scriptJson = v => JSON.stringify(v).replace(/</g, "\\u003c");
 
-const RED = 'light-dark(#dc2626,#f87171)', BLUE = 'light-dark(#2563eb,#60a5fa)', AMBER = 'light-dark(#d97706,#fbbf24)', GRAY = 'light-dark(#6b7280,#9ca3af)', GREEN = 'light-dark(#059669,#34d399)';
+const RED = 'light-dark(#dc2626,#f87171)', BLUE = 'light-dark(#2563eb,#60a5fa)', GRAY = 'light-dark(#6b7280,#9ca3af)', GREEN = 'light-dark(#059669,#34d399)';
 // Whether a card waits for a day still to come.
 const ahead = (c, today) => !!c.scheduled && c.scheduled.slice(0, 10) > today;
-// The tabs in order, each with its color and the cards it shows, given today's date.
-export const TABS = [
-  ['等你', RED, c => c.keyword === 'NEXT'],
-  ['在做', BLUE, (c, t) => c.keyword === 'WAIT' && !c.props.RETURNED && !ahead(c, t)],
-  ['等我', AMBER, c => ['HOLD', 'TODO', 'WAIT', ''].includes(c.keyword) && !!c.props.RETURNED],
-  ['排队', GRAY, (c, t) => ['TODO', ''].includes(c.keyword) && !c.props.RETURNED && !ahead(c, t)],
-  ['到日子', GRAY, (c, t) => ['HOLD', 'TODO', 'WAIT', ''].includes(c.keyword) && !c.props.RETURNED && ahead(c, t)],
-  ['以后再说', GRAY, (c, t) => c.keyword === 'HOLD' && !c.props.RETURNED && !ahead(c, t)],
-  ['今天做完', GREEN, c => c.keyword === 'DONE'],
-];
+/**
+ * The four tabs, always in this order, each with its color and its cards in order, given today's date: 等你 the
+ * questions; 在做 the cards a helper handed back (oldest first, waiting on the assistant), then WAIT; 排队 TODO, those
+ * whose day came first, then those without a day, then those with a day ahead (soonest first); 做完 what closed today.
+ * HOLD goes under 排队's folded 以后再说.
+ */
+export function tabsOf(open, today) {
+  const back = open.filter(c => [...OPEN, 'NEXT'].includes(c.keyword) && c.keyword !== 'NEXT' && c.props.RETURNED)
+    .sort((a, b) => orgDate(a.props.RETURNED) - orgDate(b.props.RETURNED));
+  const queued = open.filter(c => ['TODO', ''].includes(c.keyword) && !c.props.RETURNED);
+  const rank = c => !c.scheduled ? 1 : ahead(c, today) ? 2 : 0;
+  return {
+    tabs: [
+      ['等你', RED, open.filter(c => c.keyword === 'NEXT')],
+      ['在做', BLUE, [...back, ...open.filter(c => c.keyword === 'WAIT' && !c.props.RETURNED)]],
+      ['排队', GRAY, queued.map((c, i) => [c, i]).sort(([a, i], [b, j]) => rank(a) - rank(b) || (rank(a) === 2 ? a.scheduled.localeCompare(b.scheduled) : 0) || i - j).map(([c]) => c)],
+      ['做完', GREEN, open.filter(c => c.keyword === 'DONE')],
+    ],
+    hold: open.filter(c => c.keyword === 'HOLD' && !c.props.RETURNED),
+  };
+}
+// The decision a card's LOGBOOK holds last, if any.
+const decisionOf = c => logOf(c).flatMap(e => e.note).find(n => n.startsWith('定了：'))?.slice(3) ?? '';
 
 /**
  * A card as the picture shows it: a question, [what to decide, '', id, recommendation, not verified, '', false,
- * project, version]; any other card, [title, (its day and) progress, '', '', '', result line, late, project, '', id], the
- * result line counting the minutes since the helper handed back. Bodies (internal notes) stay out.
+ * project, version]; any other card, [title, (its day and) progress, '', '', '', result line, late, project, '', id,
+ * decision], the result line counting the minutes since the helper handed back, the decision the last one its LOGBOOK
+ * holds. Bodies (internal notes) stay out.
  */
 // A section's name as the picture marks a card with it: none for Others.
 const label = section => section === 'Others' ? '' : projectOf(section).name;
@@ -610,15 +631,15 @@ function rowOf(c, now) {
   if (c.keyword === 'NEXT' && c.props.ID) return [c.props.ASK || c.title, '', c.props.ID, c.props.RECOMMEND ?? '', c.props.UNVERIFIED ?? '', '', false, project, versionOf(c)];
   const when = c.scheduled && (ahead(c, today) ? `${c.scheduled.slice(5, 10)} 再看` : `${c.scheduled.slice(5, 10)} 到日子了`);
   const sub = [c.keyword !== 'DONE' && when, c.props.PROGRESS].filter(Boolean).join(' · ');
-  if (!c.props.RETURNED) return [c.title, sub, '', '', '', '', false, project, '', c.props.ID ?? ''];
-  const m = Math.max(0, Math.floor((now - orgDate(c.props.RETURNED)) / 60000));
-  return [c.title, sub, '', '', '', `${ago(m)}前交回`, m > RESULT_LATE, project, '', c.props.ID ?? ''];
+  const m = c.props.RETURNED && Math.max(0, Math.floor((now - orgDate(c.props.RETURNED)) / 60000));
+  return [c.title, sub, '', '', '', c.props.RETURNED ? `${ago(m)}前交回` : '', m > RESULT_LATE, project, '', c.props.ID ?? '', decisionOf(c)];
 }
 // When a message went out: its time today, else its day too.
 const sentAt = (ts, now) => !ts ? '' : ts.slice(1, 11) === ymd(now) ? ts.slice(16, 21) : `${ts.slice(6, 11)} ${ts.slice(16, 21)}`;
 
-export function defaultTab(data) {
-  return data['等你']?.length ? '等你' : '在做';
+// 等你 when there is a question or a message that may have gone unseen, else 在做.
+export function defaultTab(data, unseen = 0) {
+  return data['等你']?.length || unseen ? '等你' : '在做';
 }
 
 // How long ago, in minutes, said as 25 分钟 or 1 小时 5 分钟.
@@ -626,34 +647,29 @@ const ago = m => m < 60 ? `${m} 分钟` : `${Math.floor(m / 60)} 小时${m % 60 
 // A handed-back result goes red when it has waited this long for the assistant.
 const RESULT_LATE = 30;
 
-export function renderBoard(org, archive = '', now = new Date()) {
+export function renderBoard(org, archive = '', now = new Date(), { preview = false } = {}) {
   const { keywords, cards } = parseOrg(org);
   const handled = (keywords.HANDLED_NOTES ?? '').split(/\s+/).filter(Boolean), updated = keywords.UPDATED ?? '';
   const data = {}, colors = {}, today = ymd(now), open = cards.filter(c => c.section !== 'Unseen');
-  for (const [tab, color, shows] of TABS) {
-    data[tab] = open.filter(c => shows(c, today)).map(c => rowOf(c, now));
+  const { tabs, hold: held } = tabsOf(open, today);
+  for (const [tab, color, shown] of tabs) {
+    data[tab] = shown.map(c => rowOf(c, now));
     colors[tab] = color;
   }
-  // 已定: the questions answered today, each with what was decided; the archive holds today's only from a migration.
-  data['已定'] = [...open, ...archivedCards(archive, org)].flatMap(c => logOf(c).filter(e => e.from === 'NEXT' && e.ts.slice(0, 10) === today && e.note.some(n => n.startsWith('定了：')))
-    .map(e => [c.title, e.note.find(n => n.startsWith('定了：')).slice(3), '', '', '', '', false, c.level === 2 ? label(c.section) : '']));
-  colors['已定'] = GRAY;
+  const hold = held.map(c => rowOf(c, now));
   // Messages to the user that may have gone unseen: [message id, when sent, first line].
-  const unseen = cards.filter(c => c.section === 'Unseen' && c.props.MSG).map(c => [c.props.MSG, sentAt(c.props.SENT ?? '', now), gist(c.title)]);
-  // 历史: the archived DONE cards by the day they closed, newest first, labelled by the old board's day when kept.
+  const unseen = cards.filter(c => c.section === 'Unseen' && c.props.MSG && !onCard(cards, c.title)).map(c => [c.props.MSG, sentAt(c.props.SENT ?? '', now), gist(c.title)]);
+  // Under 做完, the archived DONE cards by the day they closed, newest first, labelled by the old board's day when kept:
+  // [title, progress, decision].
   const days = {}, labels = {};
   for (const c of archivedCards(archive, org)) {
     // The old board's question cards, each answered on its own, stay out.
     if (c.keyword !== 'DONE' || !c.closed || c.props.ARCHIVE_OLPATH === 'Ask') continue;
     const day = c.closed.slice(0, 10);
-    (days[day] ??= []).push([c.title, c.props.PROGRESS ?? '']);
+    (days[day] ??= []).push([c.title, c.props.PROGRESS ?? '', decisionOf(c)]);
     labels[day] ??= c.props.BOARD_DAY ?? day;
   }
-  const history = Object.keys(days).sort().reverse().slice(0, HISTORY_DAYS);
-  if (history.length) {
-    data['历史'] = history.map(day => [labels[day], days[day]]);
-    colors['历史'] = HISTORY_COLOR;
-  }
+  const history = Object.keys(days).sort().reverse().slice(0, HISTORY_DAYS).map(day => [labels[day], days[day]]);
   const shown = updated.replace(/^\d{4}-/, '');
   return `<style>
   :root{color-scheme:light dark}
@@ -682,6 +698,12 @@ export function renderBoard(org, archive = '', now = new Date()) {
   .bd .unv.none{margin-top:1px;font-size:11px;color:var(--muted-foreground,light-dark(#6b7280,#9ca3af))}
   .bd .head{display:flex;align-items:flex-start;gap:4px}
   .bd .head>:first-child{flex:1;min-width:0}
+  /* A preview (from a copy) takes no picks, notes, or 发送. */
+  .bd.pv .opts,.bd.pv .unseen button{display:none}
+  .bd .grp{margin:12px 0 4px 2px;font-size:12px}
+  .bd .dec{margin-top:3px;font-size:13px}
+  .bd .fold .dec{display:none}
+  .bd .hold>summary{font-weight:400;font-size:13px;padding:8px 2px 4px}
   .bd .pj{display:inline-block;margin-right:6px;padding:0 5px;border-radius:4px;font-size:11px;line-height:16px;font-weight:400;vertical-align:1px;background:light-dark(#f3f4f6,#374151);color:var(--muted-foreground,light-dark(#6b7280,#9ca3af))}
   .bd .opts{display:flex;flex:none;margin:-6px -8px -4px 0}
   .bd .opts button{width:32px;height:30px;padding:0;display:flex;align-items:center;justify-content:center;border:none;border-radius:8px;background:none;color:var(--muted-foreground,light-dark(#9ca3af,#6b7280))}
@@ -698,13 +720,13 @@ export function renderBoard(org, archive = '', now = new Date()) {
   .bd .fold .tt{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
   .bd .fold .sub,.bd .fold .rec{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 </style>
-<div class="bd" id="board-root">
+<div class="bd${preview ? ' pv' : ''}" id="board-root">${preview ? '\n  <div class="mut" style="font-size:12px;margin-bottom:8px">预览，点了不算</div>' : ''}
   <div style="display:flex;gap:6px;align-items:center;margin-bottom:12px">
     <div id="tabs" style="display:flex;gap:6px;flex-wrap:wrap;flex:1;min-width:0"></div>
     <span class="mut" style="font-size:11px;white-space:nowrap">${escapeHtml(shown)}</span>
   </div>
   <div id="list"></div>
-  <div id="send" style="display:none;justify-content:flex-end;align-items:center;gap:8px;margin-top:2px"><span class="mut" style="font-size:12px"></span><button style="font-size:13px;color:var(--foreground,light-dark(#1f2937,#e5e7eb))"></button></div>
+  <div id="send" style="display:none;justify-content:flex-end;align-items:center;gap:8px;margin-top:2px"><span class="mut" style="font-size:12px"></span><button style="font-size:13px;font-weight:600;color:#fff;background:light-dark(#2563eb,#3b82f6);border-color:transparent"></button></div>
   <div id="legend" class="legend mut" style="display:none"></div>
   <div id="note-err" class="mut" style="font-size:12px;margin-top:8px" hidden>批注存不住</div>
   <script>
@@ -718,10 +740,12 @@ export function renderBoard(org, archive = '', now = new Date()) {
     var batch=Date.now().toString(36)+Math.random().toString(36).slice(2,6),seq=0,notes={};
     var saved=window.openai&&window.openai.widgetState&&window.openai.widgetState.modelContent,done=false;
     // A note on a question counts only for the version it was written on, and only while the question is pending.
-    var vers={};Object.keys(data).forEach(function(k){if(k!=='历史')data[k].forEach(function(r){if(r[2])vers[r[2]]=r[8];});});
+    var vers={};Object.keys(data).forEach(function(k){data[k].forEach(function(r){if(r[2])vers[r[2]]=r[8];});});
     (saved&&saved.board_notes||[]).forEach(function(n){if(n.ref&&(!(n.ref in vers)||vers[n.ref]!==n.ver))done=true;else if(handled.indexOf(n.id)<0)notes[n.seen?'seen\\n'+n.seen:n.ref||n.tab+'\\n'+(n.cardId||n.card)]=n;else done=true;});
     // A save the host refuses (no persistence, over 16 KiB) is undone and shown as 批注存不住.
+    var PREVIEW=${preview};
     function save(undo){
+      if(PREVIEW)return;
       var all=Object.keys(notes).map(function(key){return notes[key];});
       Promise.resolve().then(function(){return window.openai.setWidgetState({modelContent:all.length?{board_notes:all}:null});})
         .then(function(){document.getElementById('note-err').hidden=true;},function(){if(undo)undo();document.getElementById('note-err').hidden=false;});
@@ -732,7 +756,7 @@ export function renderBoard(org, archive = '', now = new Date()) {
     // copy arriving with a later message is known for one.
     var replyPrompt=${replyPrompt};
     var sendBar=document.getElementById('send'),sendMsg=sendBar.querySelector('span'),sendBtn=sendBar.querySelector('button');
-    var canSend=!!(window.openai&&typeof window.openai.sendFollowUpMessage==='function');
+    var canSend=!PREVIEW&&!!(window.openai&&typeof window.openai.sendFollowUpMessage==='function');
     function unsent(){return Object.keys(notes).map(function(key){return notes[key];}).filter(function(n){return !n.sent;});}
     function bar(){
       var n=unsent().length;
@@ -759,7 +783,7 @@ export function renderBoard(org, archive = '', now = new Date()) {
     legend.innerHTML=ANSWERS.map(function(a){return '<span>'+icon(a)+a+'</span>';}).join('');
     // Messages that may have gone unseen, under their own tab (none while there are none), each with a ✓ that says it was
     // seen; that goes out as a note like the others.
-    var unseen=${scriptJson(unseen)},UNSEEN='没看到',UNSEEN_COLOR='light-dark(#6b7280,#9ca3af)';
+    var unseen=${scriptJson(unseen)},UNSEEN='没看到';
     function openUnseen(){return unseen.filter(function(u){return !notes['seen\\n'+u[0]];});}
     function seenRows(){
       openUnseen().forEach(function(u){
@@ -777,43 +801,49 @@ export function renderBoard(org, archive = '', now = new Date()) {
         list.appendChild(row);
       });
     }
-    var tabs=document.getElementById('tabs'),list=document.getElementById('list'),cur=${scriptJson(defaultTab(data))};
+    var hold=${scriptJson(hold)},history=${scriptJson(history)},holdOpen=false;
+    var tabs=document.getElementById('tabs'),list=document.getElementById('list'),cur=${scriptJson(defaultTab(data, unseen.length))};
     function draw(){
+      // The four tabs always, each with its count: questions, cards with a helper, queued (less 以后再说), done today.
       tabs.innerHTML='';
-      // An empty tab stays out, but for 等你 and 在做 and the one open.
       Object.keys(data).forEach(function(k){
-        if(!data[k].length&&k!=='等你'&&k!=='在做'&&k!==cur)return;
         var b=document.createElement('button');
-        b.textContent=k==='历史'?k:k+' '+data[k].length;
+        b.textContent=k+' '+data[k].length;
         b.style.color=colors[k];
         if(k===cur){b.className='on';b.style.background=colors[k];b.style.borderColor=colors[k];}
         b.onclick=function(){cur=k;draw();};
         tabs.appendChild(b);
       });
-      var n=openUnseen().length;
-      if(n){
-        var u=document.createElement('button');u.textContent=UNSEEN+' '+n;u.style.color=UNSEEN_COLOR;
-        if(cur===UNSEEN){u.className='on';u.style.background=UNSEEN_COLOR;u.style.borderColor=UNSEEN_COLOR;}
-        u.onclick=function(){cur=UNSEEN;draw();};
-        tabs.appendChild(u);
-      }else if(cur===UNSEEN){cur=${scriptJson(defaultTab(data))};return draw();}
       list.innerHTML='';
-      if(cur===UNSEEN){legend.style.display='none';return seenRows();}
       // A small faint legend of the marks at the bottom right, under 发送, while decision cards show.
-      legend.style.display=cur!=='历史'&&data[cur].some(function(r){return r[2];})?'flex':'none';
-      if(cur!=='历史'){
-        data[cur].forEach(function(r){list.appendChild(card(r,cur));});return;
+      legend.style.display=data[cur].some(function(r){return r[2];})?'flex':'none';
+      data[cur].forEach(function(r){list.appendChild(card(r,cur));});
+      // Under 等你, the messages that may have gone unseen.
+      if(cur==='等你'&&openUnseen().length){
+        var g=document.createElement('div');g.className='grp mut';g.textContent=UNSEEN;list.appendChild(g);seenRows();
       }
-      // One collapsed line per day, then one per item that opens to its status; days past the first 7 wait behind 更多.
-      var dets=data[cur].map(function(d,i){
+      // Under 排队, 以后再说 (HOLD), folded until tapped.
+      if(cur==='排队'&&hold.length){
+        var det=document.createElement('details');det.className='hold';det.open=holdOpen;
+        var sm=document.createElement('summary');sm.className='mut';sm.textContent='以后再说 '+hold.length;det.appendChild(sm);
+        det.ontoggle=function(){holdOpen=det.open;};
+        hold.forEach(function(r){det.appendChild(card(r,'以后再说'));});
+        list.appendChild(det);
+      }
+      // Under 做完, the days before: one collapsed line per day, then one per item that opens to its progress and
+      // decision; days past the first 7 wait behind 更多.
+      if(cur!=='做完')return;
+      var dets=history.map(function(d,i){
         var det=document.createElement('details');det.hidden=i>=7;
         var s=document.createElement('summary');s.textContent=d[0]+' ';
         var n=document.createElement('span');n.className='mut';n.textContent=d[1].length+' 件';
         s.appendChild(n);det.appendChild(s);
         d[1].forEach(function(r){
-          var it=document.createElement(r[1]?'details':'div');it.className='it';it.style.borderLeftColor=colors['今天做完'];
-          var t=document.createElement(r[1]?'summary':'div');t.textContent=r[0];it.appendChild(t);
+          var more=r[1]||r[2];
+          var it=document.createElement(more?'details':'div');it.className='it';it.style.borderLeftColor=colors['做完'];
+          var t=document.createElement(more?'summary':'div');t.textContent=r[0];it.appendChild(t);
           if(r[1]){var s=document.createElement('div');s.className='sub';s.textContent=r[1];it.appendChild(s);}
+          if(r[2]){var dc=document.createElement('div');dc.className='sub';dc.textContent='定了：'+r[2];it.appendChild(dc);}
           det.appendChild(it);
         });
         list.appendChild(det);
@@ -862,6 +892,7 @@ export function renderBoard(org, archive = '', now = new Date()) {
         var pj=document.createElement('span');pj.className='pj';pj.textContent=r[7];
         var at=r[2]?c:s;if(!at){at=document.createElement('div');at.className='sub';d.insertBefore(at,h.nextSibling);}at.insertBefore(pj,at.firstChild);
       }
+      if(r[10]){var dc=document.createElement('div');dc.className='dec';dc.textContent='定了：'+r[10];d.appendChild(dc);}
       if(r[5]){var lv=document.createElement('div');lv.className=r[6]?'live late':'live';lv.textContent=r[5];d.appendChild(lv);}
       var line=document.createElement('div');line.className='sub';d.appendChild(line);
       function mark(){
@@ -869,14 +900,15 @@ export function renderBoard(org, archive = '', now = new Date()) {
         opts.forEach(function(b){b.className=notes[key]&&notes[key].choice===b.dataset.label?'picked':'';});
       }
       mark();
-      // A tap unfolds the card and opens its note box (one at a time), focused with any note selected, except in 已定, where
-      // a tap is mostly for reading the card in full; another tap closes and folds it.
+      // A tap unfolds the card and opens its note box (one at a time), focused with any note selected, except in 做完, where
+      // a tap is mostly for reading the card in full; another tap closes and folds it. A preview only unfolds.
       d.onclick=function(){
         var mine=!!list.querySelector('.note')&&list.querySelector('.note').parentNode===d;
         close();
+        if(PREVIEW){d.classList.toggle('fold');return;}
         if(!mine){
           d.classList.remove('fold');d.appendChild(editor(r,k,key,mark));
-          if(k!=='已定'){var ta=d.querySelector('textarea');ta.focus();ta.setSelectionRange(0,ta.value.length);}
+          if(k!=='做完'){var ta=d.querySelector('textarea');ta.focus();ta.setSelectionRange(0,ta.value.length);}
         }
       };
       return d;
@@ -977,7 +1009,7 @@ async function main() {
       agent: { type: 'string' }, scheduled: { type: 'string' }, state: { type: 'string' },
       on: { type: 'string' }, ask: { type: 'string' }, recommend: { type: 'string' }, unverified: { type: 'string' },
       option: { type: 'string' }, text: { type: 'string' }, ver: { type: 'string' }, to: { type: 'string' },
-      queued: { type: 'boolean' }, msg: { type: 'string' },
+      queued: { type: 'boolean' }, msg: { type: 'string' }, preview: { type: 'boolean' },
     },
   });
   // How many words each command takes after its name, as [least, most].
@@ -987,7 +1019,7 @@ async function main() {
   const grouped = ['card', 'agent', 'unseen'].includes(command), name = grouped ? `${command} ${args[0] ?? ''}` : command ?? '';
   const [least, most] = SHAPES[name] ?? [1, 0], count = args.length - (grouped ? 1 : 0);
   if (count < least || count > most) {
-    throw new Error('usage: kanban.mjs [--out <file>]\n'
+    throw new Error('usage: kanban.mjs [--out <file>] [--preview]\n'
       + '  | card add WAIT|TODO|HOLD --title … [--project …] [--progress …] [--note …] [--agent <agent id>] [--scheduled YYYY-MM-DD]\n'
       + '  | card set <card id> [--progress …] [--note …] [--state WAIT|TODO|HOLD] [--scheduled YYYY-MM-DD|none] [--agent …] [--project …]\n'
       + '  | card done <card id> [--progress …] | card cancel <card id> | card ack <card id> | card list\n'
@@ -1098,7 +1130,7 @@ async function act(values, command, args) {
     return console.log(`${args.length} marked handled`);
   }
   if (command === 'rollover') return console.log(`${count} archived to ${archiveFile}`);
-  const html = renderBoard(org, archive);
+  const html = renderBoard(org, archive, new Date(), { preview: values.preview });
   const out = values.out ? resolve(values.out) : join(await mkdtemp(join(tmpdir(), 'kanban-')), 'kanban.html');
   await writeFile(out, html);
   console.log(out);

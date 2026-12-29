@@ -180,11 +180,10 @@ test('maps the old sections to states, the old properties to the new, and each c
   assert.deepEqual(rows.find(r => r[0] === 'C261228-1').slice(2, 5), ['DONE', 'Others', 'archive']);
 });
 
-test('the picture keeps the old questions out of 历史 and shows today\'s in 已定', () => {
+test('the picture keeps the old question cards out of 做完\'s days before', () => {
   const { org, archive } = migrate({ relay: RELAY, archive: ARCHIVE, projects: PROJECTS, file: '/x/kanban.org' }, NOW);
-  const data = JSON.parse(renderBoard(org, archive, NOW).match(/var data=(.*);/)[1]);
-  assert.deepEqual(data['已定'], [['定了吗', '同意建议：定；快', '', '', '', '', false, '']]);
-  assert.deepEqual(data['历史'], [['2026-12-28', [['昨天做完', '']]], ['2026-12-24（含 12-23）', [['旧卡', '删了']]]]);
+  const html = renderBoard(org, archive, NOW), data = JSON.parse(html.match(/var data=(.*);/)[1]);
+  assert.deepEqual(JSON.parse(html.match(/,history=(.*?),holdOpen=/)[1]), [['2026-12-28', [['昨天做完', '', '']]], ['2026-12-24（含 12-23）', [['旧卡', '删了', '']]]]);
   assert.equal(data['等你'][0][0], '推不推');
 });
 
