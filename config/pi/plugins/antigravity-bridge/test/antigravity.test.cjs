@@ -362,8 +362,8 @@ test("a session pointing to saved results that cannot be imported again goes on 
     const ask = () => h.bridge.streamSimple(model, ai.normalizeContext({ systemPrompt: "Use Pi tools only.", tools: [tool, read], messages }), h.settings);
     let stream = ask();
     await until(() => h.connections[1]?.prompts.length > 0);
-    // A reply the history import refuses (one still deferred), the session's history otherwise unchanged.
-    messages.push({ ...await finishTurn({ stream, connection: h.connections[1] }), deferred: { id: "later" } });
+    // A reply the history import refuses (one still streaming), the session's history otherwise unchanged.
+    messages.push({ ...await finishTurn({ stream, connection: h.connections[1] }), stopReason: "pending" });
     h.bridge.settle();
     assert.equal(saved.pointers, true);
     if (restore) { h.bridge.reset(); h.bridge.restore(saved); }

@@ -8,7 +8,7 @@ import {
   type AssistantMessage, type AssistantMessageEventStream, type Model, type SimpleStreamOptions, type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { AGENT_DEFINITION, createAcpConnection, mcpServerName, requireWorkingDirectory } from "./transport.ts";
-import { HISTORY_IMPORT_POLICY, MAX_PROMPT_TEXT_BYTES, NO_RESULT, PROMPT_TOO_LONG, boundedToolResultText, prepareHistory, splitPromptText, writeHistory, type ImportLosses } from "./history.ts";
+import { HISTORY_IMPORT_POLICY, MAX_PROMPT_TEXT_BYTES, NO_RESULT, PROMPT_TOO_LONG, boundedToolResultText, prepareHistory, replayed, splitPromptText, writeHistory, type ImportLosses } from "./history.ts";
 import { createNativeUsageReader, type NativeContextIntegrity, type NativeUsageSnapshot } from "./usage.ts";
 import { bindAbort, digest, finishStream, outputFor, projectSystemPrompt } from "./system-prompt.ts";
 
@@ -302,7 +302,7 @@ export function createAntigravityBridge(options: {
     const effective = payload as { systemPrompt: string; tools: any[]; messages: any[] };
     const serverName = mcpServerName(effective.tools);
     const systemPrompt = effective.systemPrompt === originalPrompt && system?.sections ? projectSystemPrompt(system, new Map(effective.tools.map((t) => [`mcp_${serverName}_${t.name}`, t.name]))) : effective.systemPrompt;
-    const messages = effective.messages.filter((m) => m.role !== "assistant" || (m.stopReason !== "error" && m.stopReason !== "aborted"));
+    const messages = replayed(effective.messages);
     const interrupted = interruptedTool; interruptedTool = undefined;
     if (interrupted && messages.some((m) => m.role === "toolResult" && m.toolCallId === interrupted.id)) throw interrupted.error;
     if (startedGeneration !== generation && !resumes) throw new Error("Pi session context changed before the request started");

@@ -184,13 +184,17 @@ export function boundedToolResultText(text: string, isError: boolean, reserve = 
   return `${bytes.subarray(0, head).toString("utf8")}\n${formatOmission(tail - head, bytes.length)}\n${bytes.subarray(tail).toString("utf8")}`;
 }
 
+/** The messages a history replays: all but failed and still deferred replies, which Pi Durable's context leaves out. */
+export const replayed = <M extends Message>(messages: readonly M[]): M[] =>
+  messages.filter((m) => m.role !== "assistant" || (m.stopReason !== "error" && m.stopReason !== "aborted" && m.stopReason !== "deferred"));
+
 export function prepareHistory(messages: readonly Message[]): { steps: PreparedHistory; losses: ImportLosses } | undefined {
   const steps: PreparedHistory[number][] = [], losses: ImportLosses = { toolResultsTruncated: 0, toolResultsMissing: 0, toolImagesOmitted: 0, userImagesOmitted: 0 }, pairedIds = new Set<string>();
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i]!;
     if (m.role === "user") {
       if (typeof m.content === "string") steps.push({ role: "user", text: m.content });
-      else if (m.content.length && m.content.every((b) => b.type === "text" || b.type === "image")) {
+      else if (m.content.every((b) => b.type === "text" || b.type === "image")) {
         // Text blocks are joined in order; an image agy would refuse is a placeholder where it was.
         const images: { mimeType: string; data: Buffer }[] = [];
         let text = "", total = 0;
@@ -207,7 +211,6 @@ export function prepareHistory(messages: readonly Message[]): { steps: PreparedH
         steps.push(images.length ? { role: "image", text, images } : { role: "user", text });
       } else return;
     } else if (m.role === "assistant") {
-      if (m.deferred !== undefined || m.errorMessage !== undefined) return;
       const visible = m.content.filter((b) => b.type !== "thinking"), blocks = visible.filter((b) => b.type === "toolCall");
       if (!visible.every((b) => b.type === "text" || b.type === "toolCall")) return;
       // Text blocks are joined in order, a call between two of them ending a paragraph.
@@ -221,11 +224,13 @@ export function prepareHistory(messages: readonly Message[]): { steps: PreparedH
         if (m.stopReason !== "stop" && m.stopReason !== "length") return;
         if (text) steps.push({ role: "assistant", text });
       } else {
-        if (m.stopReason !== "toolUse") return;
+        // A reply cut off at its length limit keeps its calls, each answered by Pi with an error: it ran none of them.
+        if (m.stopReason !== "toolUse" && m.stopReason !== "length") return;
         const pending = new Map<string, Call>();
-        // A call's namespace (OpenAI Responses') is not kept, as Pi's other providers do.
+        // A call's namespace (OpenAI Responses') is not kept, as Pi's other providers do; one whose arguments were not
+        // JSON keeps the `{}` Pi gave it, its result Pi's error.
         for (const b of blocks) {
-          if (typeof b.id !== "string" || !b.id || pairedIds.has(b.id) || typeof b.name !== "string" || !b.name || b.argumentsError !== undefined) return;
+          if (typeof b.id !== "string" || !b.id || pairedIds.has(b.id) || typeof b.name !== "string" || !b.name) return;
           let args: JsonObject;
           try { if (!losslessJson(b.arguments)) return; args = structuredClone(b.arguments); JSON.stringify(args); } catch { return; }
           pending.set(b.id, { id: randomUUID(), name: b.name, arguments: args }); pairedIds.add(b.id);

@@ -388,11 +388,9 @@ test("rejects the entire history for unsupported visible layouts, states, argume
     [pair()[0], { ...pair()[1], isError: undefined }],
     [...pair(), ...pair()],
     [assistant([text("partial")], "pending")],
-    [{ ...assistant([text("deferred")]), deferred: { id: "token" } }],
     [assistant([{ ...pair()[0].content[0], arguments: { count: NaN } }], "toolUse"), pair()[1]],
     [assistant([{ ...pair()[0].content[0], arguments: { count: -0 } }], "toolUse"), pair()[1]],
     [assistant([{ ...pair()[0].content[0], arguments: deepArguments }], "toolUse"), pair()[1]],
-    [assistant([{ ...pair()[0].content[0], argumentsError: "invalid JSON" }], "toolUse"), pair()[1]],
     pair(""),
   ];
   invalid.forEach((messages, i) => assert.equal(prepareSteps([user("valid prefix"), ...messages]), undefined, `case ${i}`));
@@ -598,12 +596,8 @@ test("omits validated empty assistant text but preserves whitespace and empty ca
   assert.equal(prepared[1].text, " \n");
   assert.equal(prepared[2].text, "");
   assert.deepEqual(input, before);
-  for (const invalid of [assistant([text("")], "toolUse"),
-    { ...assistant([text("")]), errorMessage: "metadata" },
-    { ...assistant([text("")]), deferred: { id: "token" } }]) {
-    assert.equal(prepareSteps([user("task"), invalid]), undefined);
-  }
-  for (const empty of [assistant([text("")], "length"), assistant([text(""), text("")])]) assert.deepEqual(prepareSteps([user("task"), empty]), [{ role: "user", text: "task" }]);
+  assert.equal(prepareSteps([user("task"), assistant([text("")], "toolUse")]), undefined);
+  for (const empty of [assistant([text("")], "length"), assistant([text(""), text("")]), { ...assistant([text("")]), errorMessage: "metadata" }, { ...assistant([text("")]), deferred: { id: "token" } }]) assert.deepEqual(prepareSteps([user("task"), empty]), [{ role: "user", text: "task" }]);
   assert.equal(prepareSteps([assistant([text("")])]), undefined);
 });
 
