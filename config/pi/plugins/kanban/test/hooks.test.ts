@@ -138,27 +138,10 @@ test("puts a helper's last event on the card it gets later", async () => {
 	} finally { s.done(); }
 });
 
-test("showsBoard: visualize named board, or kanban.mjs with options only", () => {
+test("showsBoard: visualize named board, nothing else", () => {
 	assert.ok(showsBoard("visualize", { name: "board" }));
 	assert.ok(!showsBoard("visualize", { name: "other" }));
-	for (const command of ["node ~/.config/pi/plugins/kanban/core/kanban.mjs", "node kanban.mjs --out /tmp/k.html", "node kanban.mjs --preview --out=/tmp/k.html", "cd /tmp && node kanban.mjs --file a.org --out b.html"]) assert.ok(showsBoard("bash", { command }), command);
-	for (const command of ["node kanban.mjs card list", "node kanban.mjs --preview list", "node kanban.mjs --out /tmp/k.html list", "node other.mjs", "node kanban.mjs -- list", "node kanban.mjs --out 'a;b' list", 'echo "kanban.mjs"', 'node kanban.mjs --out "a\\"b.html" card list']) assert.ok(!showsBoard("bash", { command }), command);
-	assert.ok(showsBoard("bash", { command: "node kanban.mjs --" }));
-	assert.ok(showsBoard("bash", { command: "node --no-warnings ./kanban.mjs" }));
-	assert.ok(showsBoard("bash", { command: "node kanban.\\\nmjs --out /tmp/k.html" }));
-	assert.ok(!showsBoard("bash", { command: "echo node ./kanban.mjs" }));
-	for (const command of ["cd /tmp\nnode ./kanban.mjs", "NODE_NO_WARNINGS=1 node ./kanban.mjs", "node --env-file .env ./kanban.mjs --out /tmp/k.html"]) assert.ok(showsBoard("bash", { command }), command);
-	// A heredoc's body is text; the line after its tag is a command again.
-	assert.ok(!showsBoard("bash", { command: "cat > /tmp/s.sh <<'EOF'\nnode ./kanban.mjs\nEOF\nchmod +x /tmp/s.sh" }));
-	assert.ok(showsBoard("bash", { command: "cat > /tmp/s.sh <<-EOF\n\tnode ./kanban.mjs card list\n\tEOF\nnode ./kanban.mjs --out /tmp/k.html" }));
-	assert.ok(showsBoard("bash", { command: "echo $((1<<2))\nnode ./kanban.mjs" }));
-	assert.ok(showsBoard("bash", { command: "node --env-file-if-exists .env ./kanban.mjs" }));
-	assert.ok(showsBoard("bash", { command: "cat <<< \"hello\"\nnode ./kanban.mjs" }));
-	assert.ok(showsBoard("bash", { command: "bits=10\nsize=$((1 << bits))\nnode ./kanban.mjs" }));
-	// A render on any line of a script counts.
-	assert.ok(showsBoard("bash", { command: "node ./kanban.mjs --out /tmp/k.html\nnode ./kanban.mjs list" }));
-	assert.ok(showsBoard("bash", { command: "~/.config/pi/plugins/kanban/core/kanban.mjs --out /tmp/k.html" }));
-	assert.ok(showsBoard("bash", { command: "echo 'x;y' && node kanban.mjs --out \"/tmp/a b.html\"" }));
+	assert.ok(!showsBoard("bash", { name: "board" }));
 });
 
 test("leaves out the messages of a run that showed the board, also across a reload, and still reads a reply to them", async () => {
@@ -175,19 +158,19 @@ test("leaves out the messages of a run that showed the board, also across a relo
 		};
 		// A run that sends the picture: its words about the board are not listed, even quoting questions.
 		await runOf("user", async () => { await s.emit("tool_result", told("e1", "看板在下面：等你 2 件，推送吗、装上试吗")); await shown("v1", "visualize", { name: "board", path: "/tmp/kanban.html" }); });
-		// One that renders with kanban.mjs (no command) counts the same; one that only lists cards does not.
+		// One that only renders the picture with kanban.mjs, never showing it, counts as any other.
 		await runOf("custom", async () => { await s.emit("tool_result", told("e2", "又出了一张，看看吗")); await shown("b1", "bash", { command: "node kanban.mjs --out /tmp/k.html" }); });
 		await runOf("custom", async () => { await s.emit("tool_result", told("e3", "这个要不要先停")); await shown("b2", "bash", { command: "node kanban.mjs card list" }); });
 		await s.emit("tool_result", told("e4", "最后一句"));
 		await s.emit("message_end", user("嗯"));
 		await settle(s.emit);
-		assert.deepEqual(unseen(), ["e3"]);
+		assert.deepEqual(unseen(), ["e2", "e3"]);
 		// A reply quoting the board message picks it: the question before it may have gone unseen.
 		await runOf("custom", async () => { await s.emit("tool_result", told("q1", "先推哪个？")); });
 		await runOf("custom", async () => { await s.emit("tool_result", told("q2", "看板在下面，等你 1 件")); await shown("v2", "visualize", { name: "board" }); });
 		await s.emit("message_end", user("关于 q2：好"));
 		await settle(s.emit);
-		assert.deepEqual(unseen(), ["e3", "q1"]);
+		assert.deepEqual(unseen(), ["e2", "e3", "q1"]);
 		// After a reload, the state kept on disk tells the board's messages.
 		await runOf("user", async () => { await s.emit("tool_result", told("g1", "看板在下面，推吗")); await shown("v3", "visualize", { name: "board" }); });
 		const r = { role: "toolResult", toolName: "message_user", isError: false };
@@ -198,7 +181,7 @@ test("leaves out the messages of a run that showed the board, also across a relo
 		await s.emit("session_start", { reason: "reload" });
 		await s.emit("message_end", user("好"));
 		await settle(s.emit);
-		assert.deepEqual(unseen(), ["e3", "q1", "g2"]);
+		assert.deepEqual(unseen(), ["e2", "e3", "q1", "g2"]);
 	} finally { s.done(); }
 });
 
