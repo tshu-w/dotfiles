@@ -19,6 +19,7 @@ description: "Maintains the user's global board, the Org file `~/Documents/Org/r
   - `card set <id> [--status …] [--note …] [--due …] [--to Doing|Queued|Later] [--agent …]`, `card done <id> [--status …]` (moves it to Done and stamps :FINISHED:), `card ack <id>`, `card list`;
   - `withdraw <id>` for a decision card no longer needed.
 - Update it on the spot when dispatching, receiving results, or the user decides.
+- Keep a card short: a title of at most 16 characters and a status of at most 24, one sentence on where it stands now; details go in `--note`, which the picture does not show.
 - Every Agent you hand work to has one card, with its id or name in `--agent`; more work for that Agent goes on the same card. In the main session the `board-hooks` extension moves it: work handed out puts it under Doing (Queued while it waits for a slot); a result puts it under Later. You don't move these cards yourself. A result does not finish the card: answer it by telling the user, handing out more work, changing the card (`card set`, `card done`, `ask --on`), or `card ack` when nothing more is needed.
 - A topic has one card: before adding a card, find the topic's existing card (`card list`, `list`) and change or move it. When a result arrives, also finish or change the cards it finishes or supersedes.
 - The script archives on its own: every command first moves the decision cards closed and the Done cards finished before today to `~/Documents/Org/archive/relay.org_archive`, as Org's own archiving does (`rollover` does just that).

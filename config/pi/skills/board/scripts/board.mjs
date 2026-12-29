@@ -514,7 +514,7 @@ export function renderBoard(org, archive = '', now = new Date()) {
   .bd .note textarea{display:block;width:123.077%;transform:scale(.8125);transform-origin:0 0;box-sizing:border-box;padding:6px 10px;border-radius:10px;font:16px/1.35 -apple-system,system-ui,sans-serif;color:inherit;background:var(--background,light-dark(#fff,#111827));border:1px solid var(--border,light-dark(#e5e7eb,#374151));resize:none;overflow:hidden}
   .bd .note .go{flex:none;width:22px;height:22px;margin-bottom:3px;padding:0;border:none;border-radius:0;display:flex;align-items:center;justify-content:center;background:none;color:var(--foreground,light-dark(#1f2937,#e5e7eb))}
   .bd .note .go:disabled{color:var(--muted-foreground,light-dark(#6b7280,#9ca3af));opacity:.5;cursor:default}
-  .bd .rec,.bd .unv{margin-top:3px;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
+  .bd .rec,.bd .unv{margin-top:3px}
   .bd .unv{color:light-dark(#b45309,#fbbf24)}
   .bd .unv.none{margin-top:1px;font-size:11px;color:var(--muted-foreground,light-dark(#6b7280,#9ca3af))}
   .bd .head{display:flex;align-items:flex-start;gap:4px}
@@ -531,7 +531,9 @@ export function renderBoard(org, archive = '', now = new Date()) {
   .bd .unseen>div{display:flex;align-items:center;gap:6px}
   .bd .unseen .txt{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .bd .unseen button{flex:none;width:30px;height:28px;padding:0;border:none;background:none;display:flex;align-items:center;justify-content:center;color:var(--muted-foreground,light-dark(#9ca3af,#6b7280))}
-  .bd .two>*{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:1;overflow:hidden}
+  /* A folded card: its title in two lines at most, its status and recommendation in one; what is not verified shows whole. */
+  .bd .fold .tt{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
+  .bd .fold .sub,.bd .fold .rec{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 </style>
 <div class="bd" id="board-root">
   <div style="display:flex;gap:6px;align-items:center;margin-bottom:12px">
@@ -661,8 +663,9 @@ export function renderBoard(org, archive = '', now = new Date()) {
     }
     function card(r,k){
       var key=r[2]||k+'\\n'+r[0];
-      var d=document.createElement('div');d.className='card';d.style.borderLeftColor=colors[k];
-      var t=document.createElement('div');t.style.fontWeight='600';t.textContent=r[0];
+      // Folded until tapped open, which shows it whole.
+      var d=document.createElement('div');d.className='card fold';d.style.borderLeftColor=colors[k];
+      var t=document.createElement('div');t.className='tt';t.style.fontWeight='600';t.textContent=r[0];
       var opts=[];
       if(r[2]){
         // The answers sit as three light marks at the right of the title, named on hover or long press; the content
@@ -678,8 +681,6 @@ export function renderBoard(org, archive = '', now = new Date()) {
         var u=document.createElement('div');u.className=r[4]==='无'?'unv none':'unv';u.textContent='还没验证：'+r[4];d.appendChild(u);
         var c=document.createElement('div');c.className='rec';c.textContent='建议：'+r[3];d.appendChild(c);
       }else d.appendChild(t);
-      // 已定 keeps each card to two lines (事, then what was decided) until it is tapped open.
-      if(k==='已定'){d.className+=' two';d.dataset.two='1';}
       if(r[1]){var s=document.createElement('div');s.className='sub';s.textContent=r[1];d.appendChild(s);}
       if(r[5]){var lv=document.createElement('div');lv.className=r[6]?'live late':'live';lv.textContent=r[5];d.appendChild(lv);}
       var line=document.createElement('div');line.className='sub';d.appendChild(line);
@@ -688,13 +689,13 @@ export function renderBoard(org, archive = '', now = new Date()) {
         opts.forEach(function(b){b.className=notes[key]&&notes[key].choice===b.dataset.label?'picked':'';});
       }
       mark();
-      // A tap opens the card's note box (one at a time), focused with any note selected, except in 已定, where a tap is
-      // mostly for reading the card in full; another tap closes it.
+      // A tap unfolds the card and opens its note box (one at a time), focused with any note selected, except in 已定, where
+      // a tap is mostly for reading the card in full; another tap closes and folds it.
       d.onclick=function(){
         var mine=!!list.querySelector('.note')&&list.querySelector('.note').parentNode===d;
         close();
         if(!mine){
-          d.classList.remove('two');d.appendChild(editor(r,k,key,mark));
+          d.classList.remove('fold');d.appendChild(editor(r,k,key,mark));
           if(k!=='已定'){var ta=d.querySelector('textarea');ta.focus();ta.setSelectionRange(0,ta.value.length);}
         }
       };
@@ -703,7 +704,7 @@ export function renderBoard(org, archive = '', now = new Date()) {
     // Closing a box without Enter or its ✓ drops what was typed in it.
     function close(){
       var f=list.querySelector('.note');if(!f)return;
-      var d=f.parentNode;f.remove();if(d.dataset.two)d.classList.add('two');
+      var d=f.parentNode;f.remove();d.classList.add('fold');
     }
     document.getElementById('board-root').addEventListener('click',function(e){if(!e.target.closest('.card'))close();});
     // Enter (Shift+Enter for a new line) or ✓ keeps the text as the card's note; ✓ fades when there is no change to keep.

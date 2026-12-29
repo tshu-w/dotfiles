@@ -83,7 +83,7 @@ test("reminds once of a helper handed work without a card, and says nothing once
 		const first = await settle(s.emit) as { entries: { content: string; customType: string; display: boolean }[]; continue: boolean };
 		assert.equal(first.continue, true);
 		assert.deepEqual([first.entries.length, first.entries[0]!.customType, first.entries[0]!.display], [1, "board-hooks", false]);
-		assert.equal(first.entries[0]!.content, "These Agents have no card on the board: tg-check (aaaa1111-bbbb-cccc). Add one with `board.mjs card add Doing --title <title> --agent <agent id>`, or attach one to an existing card with `board.mjs card set <card id> --agent <agent id>`.");
+		assert.equal(first.entries[0]!.content, "No board card for: tg-check (aaaa1111-bbbb-cccc). Add a card with `board.mjs card add Doing --title <title> --agent <agent id>`, or attach to an existing card with `board.mjs card set <card id> --agent <agent id>`.");
 		assert.equal(await settle(s.emit), undefined);
 		await s.emit("agent_settled", { aborted: false });
 		await s.board(["card", "add", "Doing", "--title", "查 Telegram", "--agent", "aaaa1111"]);

@@ -446,3 +446,16 @@ test('lists messages to the user that may have gone unseen, until the user says 
   const todo = addUnseen(RELAY, 'call_3', 'NEXT 先做这个', at);
   assert.deepEqual(parseOrg(todo).cards.filter(x => x.section === 'Unseen').map(x => [x.keyword, x.title]), [['', '\u2060NEXT 先做这个']]);
 });
+
+test('folds each card to a two-line title and one-line status and recommendation, whole once tapped, what is not verified always whole', () => {
+  const html = renderBoard(RELAY);
+  assert.match(html, /\.bd \.fold \.tt\{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden\}/);
+  assert.match(html, /\.bd \.fold \.sub,\.bd \.fold \.rec\{white-space:nowrap;overflow:hidden;text-overflow:ellipsis\}/);
+  assert.match(html, /\.bd \.rec,\.bd \.unv\{margin-top:3px\}/);
+  const script = scriptOf(html);
+  assert.match(script, /d\.className='card fold'/);
+  assert.match(script, /t\.className='tt'/);
+  assert.match(script, /d\.classList\.remove\('fold'\);d\.appendChild\(editor/);
+  assert.match(script, /f\.remove\(\);d\.classList\.add\('fold'\);/);
+  assert.doesNotMatch(script, /'two'/);
+});

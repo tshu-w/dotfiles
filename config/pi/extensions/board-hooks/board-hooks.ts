@@ -233,7 +233,7 @@ export function boardHooks(pi: ExtensionAPI, {
 		if (touched.size) {
 			const missing = (await later(["agent", "missing", ...[...touched].map(([id, name]) => `${id}:${name}`)]))
 				.split("\n").filter(Boolean).map(h => { const [id, name] = h.split(":"); return name ? `${name} (${id})` : id; });
-			if (missing.length) lines.push(`These Agents have no card on the board: ${missing.join(", ")}. Add one with \`board.mjs card add Doing --title <title> --agent <agent id>\`, or attach one to an existing card with \`board.mjs card set <card id> --agent <agent id>\`.`);
+			if (missing.length) lines.push(`No board card for: ${missing.join(", ")}. Add a card with \`board.mjs card add Doing --title <title> --agent <agent id>\`, or attach to an existing card with \`board.mjs card set <card id> --agent <agent id>\`.`);
 		}
 		if (userTurn && !told) lines.push("The user sent a message this turn that has no reply yet. Reply with message_user before ending the turn.");
 		if (!lines.length) return;
