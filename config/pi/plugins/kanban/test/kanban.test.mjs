@@ -219,6 +219,14 @@ test('moves a helper\'s card by its events: work handed out, a result handed bac
   assert.equal(agentEvent(two, 'result', 'abcdef', '', {}, at(11)), two);
   const named = addCard(addCard(KANBAN, '', 'WAIT', { title: '名字', agent: 'review' }, at(10)).org, '', 'WAIT', { title: '全号', agent: 'ffff0000-1111' }, at(10)).org;
   assert.equal(titleOf(agentEvent(named, 'result', 'ffff0000-1111', 'review', {}, at(11))), '全号');
+  // One helper on a question card and a WAIT card, by its short id or in full: it has a card, and its result goes to
+  // the WAIT one.
+  for (const agent of ['698b9b69', '698b9b69-e1d0-4e76']) {
+    const asked = ask(KANBAN, '', { on: 'C261224-2', ask: '有空吗', recommend: '有', unverified: '无' }, at(9)).org;
+    const shared = addCard(asked.replace(':ID:       C261224-2', ':ID:       C261224-2\n:AGENT:    ' + agent), '', 'WAIT', { title: '核对队列', agent }, at(10)).org;
+    assert.deepEqual(missingCards(shared, ['698b9b69-e1d0-4e76:pi-domo']), [], agent);
+    assert.equal(titleOf(agentEvent(shared, 'result', '698b9b69-e1d0-4e76', 'pi-domo', {}, at(11))), '核对队列', agent);
+  }
 });
 
 test('lists messages to the user that may have gone unseen, until the user says they saw them', () => {

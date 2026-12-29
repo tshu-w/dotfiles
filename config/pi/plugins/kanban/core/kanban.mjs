@@ -426,17 +426,18 @@ export function fillIds(org, archive, now = new Date()) {
 }
 
 // The helper's open card: an open card or a question naming the helper in :AGENT: exactly first (its id before its
-// name), else by a shortened
-// form of its id (the card's or the event's), when that picks one card.
+// name), else by the longest shortened form of its id, else by a longer form of it when that is one helper. Of several
+// cards naming the helper the same way, a card it works on before a question on it.
 const helperCard = (cards, id, name) => {
   const open = cards.filter(c => c.props.AGENT && c.section !== 'Unseen' && [...OPEN, 'NEXT'].includes(c.keyword));
-  const exact = open.find(c => c.props.AGENT === id) ?? (name ? open.find(c => c.props.AGENT === name) : undefined);
+  const pick = list => list.find(c => c.keyword !== 'NEXT') ?? list[0];
+  const exact = pick(open.filter(c => c.props.AGENT === id)) ?? (name ? pick(open.filter(c => c.props.AGENT === name)) : undefined);
   if (exact) return exact;
-  // A card naming a shortened form of this id: the longest such, as the most specific.
+  // Shortened forms of one id of the same length are the same text, so the longest names one helper.
   const shorter = open.filter(c => c.props.AGENT.length >= 6 && id.startsWith(c.props.AGENT)).sort((a, b) => b.props.AGENT.length - a.props.AGENT.length);
-  if (shorter.length && shorter[0].props.AGENT.length !== shorter[1]?.props.AGENT.length) return shorter[0];
+  if (shorter.length) return pick(shorter.filter(c => c.props.AGENT === shorter[0].props.AGENT));
   const longer = id.length >= 6 ? open.filter(c => c.props.AGENT.startsWith(id)) : [];
-  return longer.length === 1 ? longer[0] : undefined;
+  return new Set(longer.map(c => c.props.AGENT)).size === 1 ? pick(longer) : undefined;
 };
 
 /**
