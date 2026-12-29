@@ -709,7 +709,7 @@ export function renderBoard(org, archive = '', now = new Date(), { preview = fal
   .bd .opts{display:flex;flex:none;margin:-6px -8px -4px 0}
   .bd .opts button{width:32px;height:30px;padding:0;display:flex;align-items:center;justify-content:center;border:none;border-radius:8px;background:none;color:var(--muted-foreground,light-dark(#9ca3af,#6b7280))}
   .bd .opts button.picked{color:var(--foreground,light-dark(#1f2937,#e5e7eb));background:var(--border,light-dark(#e5e7eb,#374151))}
-  .bd .legend{margin-top:6px;font-size:10px;opacity:.7;justify-content:flex-end;gap:8px}
+  .bd .legend{margin:-2px 0 4px;font-size:10px;opacity:.7;justify-content:flex-end;gap:8px}
   .bd .legend span{display:inline-flex;align-items:center;gap:1px}
   .bd .legend svg{width:10px;height:10px}
   .bd .live{margin-top:2px;font-size:12px;color:var(--muted-foreground,light-dark(#6b7280,#9ca3af))}
@@ -816,12 +816,13 @@ export function renderBoard(org, archive = '', now = new Date(), { preview = fal
         tabs.appendChild(b);
       });
       list.innerHTML='';
-      // A small faint legend of the marks at the bottom right, under 发送, while decision cards show.
-      legend.style.display=data[cur].some(function(r){return r[2];})?'flex':'none';
       if(cur!=='做完')data[cur].forEach(function(r){list.appendChild(card(r,cur));});
+      // A small faint legend of the marks, right under the question cards, while they show.
+      var asks=data[cur].some(function(r){return r[2];});
+      legend.style.display=asks?'flex':'none';if(asks)list.appendChild(legend);
       // Under 等你, the messages that may have gone unseen.
       if(cur==='等你'&&openUnseen().length){
-        var g=document.createElement('div');g.className='grp mut';g.textContent=UNSEEN;list.appendChild(g);seenRows();
+        var g=document.createElement('div');g.className='grp mut';g.textContent=UNSEEN+' · 点 ✓ 表示看过了';list.appendChild(g);seenRows();
       }
       // Under 排队, 以后再说 (HOLD), folded until tapped.
       if(cur==='排队'&&hold.length){

@@ -143,6 +143,48 @@ test("asks: a question mark, 吗, or 要不要 make a question; a ? inside a lin
 	for (const text of ["pd 的验证还在排队", "看 https://x.com/a?b=1 的结果", "已推送。", "- Telegram 迁移已经做完，旧服务留到月底"]) assert.ok(!asks(text), text);
 });
 
+test("leaves out the messages of a run that showed the board, also across a reload", async () => {
+	const s = setup();
+	try {
+		await s.emit("session_start", { reason: "startup" });
+		const unseen = () => s.cards().filter(c => c.section === "Unseen").map(c => c.props.MSG);
+		const shown = (id: string, toolName: string, input: object) => s.emit("tool_result", { toolName, toolCallId: id, isError: false, input, details: {} });
+		// A run that sends the picture: its words about the board are not listed, even quoting questions.
+		await s.emit("before_agent_start", { messageType: "user", prompt: "2" });
+		await s.emit("tool_result", told("e1", "看板在下面：等你 2 件，推送吗、装上试吗"));
+		await shown("v1", "visualize", { name: "board", path: "/tmp/kanban.html" });
+		await settle(s.emit);
+		await s.emit("agent_settled", { aborted: false });
+		// One that renders with kanban.mjs (no command) counts the same; one that only lists cards does not.
+		await s.emit("before_agent_start", { messageType: "custom", message: {} });
+		await s.emit("tool_result", told("e2", "又出了一张，看看吗"));
+		await shown("b1", "bash", { command: "node ~/.config/pi/plugins/kanban/core/kanban.mjs --out /tmp/k.html" });
+		await settle(s.emit);
+		await s.emit("agent_settled", { aborted: false });
+		await s.emit("before_agent_start", { messageType: "custom", message: {} });
+		await s.emit("tool_result", told("e3", "这个要不要先停"));
+		await shown("b2", "bash", { command: "node ~/.config/pi/plugins/kanban/core/kanban.mjs card list" });
+		await settle(s.emit);
+		await s.emit("agent_settled", { aborted: false });
+		await s.emit("tool_result", told("e4", "最后一句"));
+		await s.emit("message_end", user("嗯"));
+		await settle(s.emit);
+		assert.deepEqual(unseen(), ["e3"]);
+		// After a reload, the session tells the same: a run that showed the board starts at a user message or a notice.
+		const r = { role: "toolResult", isError: false };
+		s.branch.push({ id: "u1", type: "message", message: { role: "user", content: "2" } },
+			{ id: "t1", type: "message", message: { ...r, toolName: "message_user", toolCallId: "f1", details: { toUser: { text: "看板在下面，试吗" } } } },
+			{ id: "t2", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "w1", name: "visualize", arguments: { name: "board", path: "/tmp/k.html" } }] } },
+			{ id: "n1", type: "custom_message", customType: "pi-agents", content: "" },
+			{ id: "t3", type: "message", message: { ...r, toolName: "message_user", toolCallId: "f2", details: { toUser: { text: "结果回来了，推吗" } } } },
+			{ id: "t4", type: "message", message: { ...r, toolName: "message_user", toolCallId: "f3", details: { toUser: { text: "最后" } } } });
+		await s.emit("session_start", { reason: "reload" });
+		await s.emit("message_end", user("好"));
+		await settle(s.emit);
+		assert.deepEqual(unseen(), ["e3", "f2"]);
+	} finally { s.done(); }
+});
+
 test("lists the messages that ask something and a reply did not pick up as possibly unseen, also across a reload", async () => {
 	const s = setup();
 	try {

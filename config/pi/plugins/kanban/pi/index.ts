@@ -36,6 +36,10 @@ const shares = (a: string, b: string, n: number) => {
 // Whether a message asks the user something, the only kind worth listing as unseen: a full-width ？, a ? ending a word,
 // or 吗 or 要不要 anywhere in it.
 export const asks = (text: string) => /？|\?(?=\s|$)|吗|要不要/.test(text);
+// Whether a tool call shows the board: visualize named board, or kanban.mjs run with options only, which renders it.
+// The messages of a run that does are about the picture, not worth listing as unseen.
+const showsBoard = (tool: string, input: { name?: unknown; command?: unknown } | undefined) => tool === "visualize" ? input?.name === "board"
+	: tool === "bash" && typeof input?.command === "string" && /kanban\.mjs(?:\s+--?[\w-]+(?:[ =](?!-)\S+)?)*\s*(?:$|[;&|)])/.test(input.command);
 const clean = (text: string) => text.replace(/[\u2063\u200b]/g, "").replace(/\s+/g, " ");
 const textOf = (content: unknown) => typeof content === "string" ? content
 	: Array.isArray(content) ? content.map(p => (p as { text?: string }).text ?? "").join("\n") : "";
@@ -109,8 +113,10 @@ export function boardHooks(pi: ExtensionAPI, {
 	const replay = () => { for (const [id, e] of [...pending]) if (!inFlight.has(e)) apply(id, e); };
 	// The session entries already read, so each pi-agents notice moves a card once.
 	const read = new Set<string>();
-	// Messages to the user since the user last spoke: the message_user call's id and its text.
-	let sent: { id: string; text: string }[] = [];
+	// Messages to the user since the user last spoke: the message_user call's id, its text, and the run it came in.
+	let sent: { id: string; text: string; run: number }[] = [];
+	// The run now (counted from the session's start), and whether it showed the board.
+	let run = 0, shown = false;
 	// This run, from its start until it settles.
 	let userTurn = false, told = 0, reminded = false;
 	let touched = new Map<string, string>(), results = new Set<string>();
@@ -146,18 +152,26 @@ export function boardHooks(pi: ExtensionAPI, {
 		done = new Set(kept && Array.isArray(kept.done) ? kept.done : []);
 		read.clear();
 		sent = [];
+		run = 0;
+		const boardRuns = new Set<number>();
 		// What the session already holds: the helpers' names, the messages to the user since they last spoke (still waiting
 		// for a reply), and the notices after the mark not yet handled, which count now.
 		const notices: [Entry, number][] = [];
 		branch.forEach((entry, i) => {
 			read.add(entry.id);
 			const m = entry.type === "message" ? entry.message : undefined;
+			// A run starts with a user message or a notice.
+			if (m?.role === "user" || entry.type === "custom_message") run++;
 			if (m?.role === "user") sent = [];
+			if (m?.role === "assistant" && Array.isArray(m.content)) for (const c of m.content as { type?: string; name?: string; arguments?: { name?: unknown; command?: unknown } }[]) {
+				if (c.type === "toolCall" && showsBoard(c.name ?? "", c.arguments)) boardRuns.add(run);
+			}
 			const details = m?.details as { toUser?: { text?: unknown }; id?: string; name?: string } | undefined;
-			if (m?.role === "toolResult" && m.toolName === "message_user" && !m.isError && typeof details?.toUser?.text === "string") sent.push({ id: m.toolCallId ?? "", text: details.toUser.text });
+			if (m?.role === "toolResult" && m.toolName === "message_user" && !m.isError && typeof details?.toUser?.text === "string") sent.push({ id: m.toolCallId ?? "", text: details.toUser.text, run });
 			if (m?.role === "toolResult" && m.toolName === "agent" && !m.isError && details?.id && details.name) names.set(keyOf(details.id), details.name);
 			if (i > markAt && entry.type === "custom_message" && entry.customType === "pi-agents") notices.push([entry, i]);
 		});
+		sent = sent.filter(m => !boardRuns.has(m.run));
 		// The mark moves up to just before the first notice with a result not handled; the keys before it are dropped.
 		const open = notices.filter(([e]) => handedBack(e).some((_, n) => !done.has(`${e.id}#${n}`)));
 		const upTo = open.length ? open[0]![1] - 1 : branch.length - 1;
@@ -176,6 +190,8 @@ export function boardHooks(pi: ExtensionAPI, {
 		active = await isMain(ctx);
 		if (!active) return;
 		if (event.messageType === "user") userTurn = true;
+		run++;
+		shown = false;
 		scan(ctx);
 		replay();
 	});
@@ -207,7 +223,8 @@ export function boardHooks(pi: ExtensionAPI, {
 		if (!active || event.isError) return;
 		// The notice that started this run is in the session by now; read it before what the assistant does about it.
 		scan(ctx);
-		const input = event.input as { action?: string; name?: string; target?: unknown; deliverAs?: string };
+		const input = event.input as { action?: string; name?: string; target?: unknown; deliverAs?: string; command?: unknown };
+		if (showsBoard(event.toolName, input)) shown = true;
 		if (event.toolName === "agent" && (input.action === "spawn" || (input.action === "send" && input.deliverAs !== "write"))) {
 			const details = event.details as { id?: string; name?: string; queued?: boolean } | undefined;
 			if (!details?.id) return;
@@ -218,7 +235,7 @@ export function boardHooks(pi: ExtensionAPI, {
 		} else if (event.toolName === "message_user") {
 			const text = (event.details as { toUser?: { text?: unknown } } | undefined)?.toUser?.text;
 			if (typeof text !== "string") return;
-			sent.push({ id: event.toolCallId, text });
+			sent.push({ id: event.toolCallId, text, run });
 			told++;
 			// Telling the user is the assistant's answer to the results that came in this run.
 			for (const key of results) apply(key, { kind: "ack", name: names.get(key) ?? "" });
@@ -246,7 +263,8 @@ export function boardHooks(pi: ExtensionAPI, {
 	});
 
 	pi.on("agent_settled", () => {
-		userTurn = false; told = 0; reminded = false;
+		if (shown) sent = sent.filter(m => m.run !== run);
+		userTurn = false; told = 0; reminded = false; shown = false;
 		touched = new Map(); results = new Set();
 	});
 }

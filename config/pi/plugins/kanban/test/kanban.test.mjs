@@ -257,6 +257,9 @@ test('drops the messages listed as unseen for over 24 hours, shows the rest unde
   const script = scriptOf(renderBoard(two, '', at(22)));
   assert.match(script, /UNSEEN='没看到'/);
   assert.ok(script.includes("if(cur==='等你'&&openUnseen().length){"));
+  assert.ok(script.includes("g.textContent=UNSEEN+' · 点 ✓ 表示看过了';"));
+  // The legend of the answer marks comes right after the question cards, before 没看到.
+  assert.ok(script.indexOf("if(asks)list.appendChild(legend);") < script.indexOf("if(cur==='等你'&&openUnseen().length){"));
   assert.match(script, /cur="等你"/);
   // A message asking what a question card asks, or naming it, is not listed; one already listed stops showing.
   assert.equal(addUnseen(KANBAN, 'call_9', '贴不贴 </script><b>？我建议贴', at(21)), KANBAN);
