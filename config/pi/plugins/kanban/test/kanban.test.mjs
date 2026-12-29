@@ -235,7 +235,7 @@ test('moves a helper\'s card by its events: work handed out, a result handed bac
 
 test('lists messages to the user that may have gone unseen, until the user says they saw them', () => {
   const one = addUnseen(KANBAN, 'call_1', '第一句话很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长吗\n第二行', at(21, 30));
-  assert.match(one, /\n\* Unseen\n\*\* 第一句话(很长){18}…\n:PROPERTIES:\n:MSG: {6}call_1\n:SENT: {5}\[2026-12-24 Thu 21:30\]\n:TEXT: {5}第一句话(很长){19}吗\n:END:\n?$/);
+  assert.match(one, /\n\* Unseen\n\*\* 第一句话(很长){17}很…\n:PROPERTIES:\n:MSG: {6}call_1\n:SENT: {5}\[2026-12-24 Thu 21:30\]\n:TEXT: {5}第一句话(很长){19}吗\n:END:\n?$/);
   assert.equal(addUnseen(one, 'call_1', '又一次吗', at(21, 30)), one);
   const two = addUnseen(one, 'call_2', 'NEXT 另一条吗', at(21, 30));
   assert.equal(parseOrg(two).cards.find(c => c.props.MSG === 'call_2').keyword, '');
@@ -474,6 +474,7 @@ test('keeps of an unseen message its first question with the sentence before it;
   const long = unseenOf('前情' + '很长'.repeat(120) + '。现在推送吗？');
   assert.equal(Array.from(long.text).length, 200);
   assert.match(long.text, /^…(很长)+。现在推送吗？$/);
+  assert.equal(Array.from(unseenOf('很'.repeat(200) + '吗？').text).length, 200);
   assert.deepEqual(unseenOf('请看 https://example.com/log?job=ship 的日志。现在推送吗？'), { title: '现在推送吗？', text: '请看 https://example.com/log?job=ship 的日志。现在推送吗？' });
   for (const text of ['还没有。现在所有东西都还在老地方，等你说「切」才动。', '看板在下面。', '是这样，同意先不加。', '好。现在 Domo 那边都改完了。']) assert.equal(addUnseen(KANBAN, 'm', text, at(21)), KANBAN, text);
   const listed = addUnseen(KANBAN, 'call_7', '看板在下面。触发的方案你定了吗？另外 Attach 装好了。', at(21));

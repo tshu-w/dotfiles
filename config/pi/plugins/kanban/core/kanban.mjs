@@ -501,7 +501,8 @@ export const asks = text => /？|\?(?=\s|$)|吗|要不要/.test(text);
 const sentencesOf = text => text.replace(/^(?:\s*:{1,3}[\w-]+(?:\[[^\]\n]*\])?(?:\{[^}\n]*\})?)+/, '').split('\n')
   .map(l => one(l).replace(/^(?:[-*+•·]|\d+[.)])\s+/, '')).filter(Boolean)
   .flatMap(l => l.match(/.*?(?:[。！？]+|[!?](?=\s|$)|\.(?=\s)|$)/gu).map(s => s.trim()).filter(Boolean));
-const cut = (text, n) => { const chars = Array.from(text); return chars.length > n ? chars.slice(0, n).join('') + '…' : text; };
+// A text of at most n characters, … the last when cut.
+const cut = (text, n) => { const chars = Array.from(text); return chars.length > n ? chars.slice(0, n - 1).join('') + '…' : text; };
 /**
  * What the 没看到 list keeps of a message that asks something: `{ title, text }`, its first question sentence (at most
  * 40 characters) and that sentence with the one before it (at most 200); its gist when no one sentence asks.
