@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { addCard, answer, markHandled, archivePath, ask, defaultTab, escapeHtml, listCards, listPending, orgStamp, parseOrg, renderBoard, replyPrompt, rollover, setCard, similar, withdraw } from './board.mjs';
+import { ackCard, addCard, addUnseen, agentEvent, answer, markHandled, markSeen, missingCards, archivePath, ask, defaultTab, escapeHtml, listCards, listPending, orgStamp, parseOrg, renderBoard, replyPrompt, rollover, setCard, similar, withdraw } from './board.mjs';
 
 const RELAY = `#+title: Relay
 #+ARCHIVE: archive/%s_archive::
@@ -191,7 +191,7 @@ test('keeps card notes only in the visual\'s saved state, dropping the ids alrea
   assert.match(script, /b\.onclick=function\(e\)\{e\.stopPropagation\(\);if\(!notes\[key\]\|\|notes\[key\]\.choice!==a\)put\(key,r,k,\{choice:a\},mark\);\};/);
   assert.match(script, /var ANSWERS=\["同意建议","不同意","再讲讲"\];/);
   assert.match(script, /b\.title=a;b\.setAttribute\('aria-label',a\);/);
-  assert.equal(script.match(/save\(/g).length, 4);
+  assert.equal(script.match(/save\(/g).length, 5);
   assert.doesNotMatch(script, /fetch\(|XMLHttpRequest|WebSocket|localStorage/);
 });
 
@@ -260,6 +260,17 @@ test('CLI renders, asks, lists, answers, and keeps cards in relay.org and its ar
     assert.throws(() => run('card', 'move', id), e => /usage/.test(e.stderr));
     assert.equal(run('handled', 'm9'), '1 marked handled\n');
     assert.throws(() => run('handled'), e => /usage/.test(e.stderr));
+    const hid = run('card', 'add', 'Doing', '--title', '帮手的事', '--agent', 'worker-1').trim();
+    assert.equal(run('agent', 'missing', 'aa11bb22:worker-1', 'cc33:other'), 'cc33:other\n');
+    assert.equal(run('agent', 'result', 'aa11bb22', 'worker-1'), `${hid}\n`);
+    assert.equal(run('agent', 'sent', 'zz99', 'nobody'), '\n');
+    assert.match(run('card', 'list'), new RegExp(`${hid}  Later  帮手的事`));
+    assert.equal(run('card', 'ack', hid), `${hid} changed\n`);
+    assert.match(run('ask', '--on', hid, '--recommend', '好', '--unverified', '无'), new RegExp(`^${hid}\n$`));
+    run('unseen', 'add', '--msg', 'call_9', '--text', '你好');
+    assert.equal(run('seen', 'call_9'), '1 marked seen\n');
+    assert.throws(() => run('agent', 'sent'), e => /usage/.test(e.stderr));
+    assert.throws(() => run('unseen', 'add', 'x'), e => /usage/.test(e.stderr));
     assert.match(run('rollover'), /^0 archived to .*\/archive\/relay\.org_archive\n$/);
     assert.equal(readFileSync(join(dir, 'archive/relay.org_archive'), 'utf8'), ARCHIVE);
     assert.throws(() => run('--thread', 'x'), e => /thread/.test(e.stderr));
@@ -382,4 +393,56 @@ test('writes one command at a time, keeps the file\'s mode and link, and archive
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('moves a helper\'s card by its events: work handed out, a result handed back with its timer, and the assistant\'s answer to it', () => {
+  const at = (h, m = 0) => new Date(2026, 11, 24, h, m);
+  const { org, id } = addCard(RELAY, '', 'Doing', { title: '查 Telegram', agent: 'tg-check' }, at(10));
+  assert.match(org, /\*\* 查 Telegram\n:PROPERTIES:\n:CARD: {7}C261224-1\n:AGENT: {6}tg-check\n:END:/);
+  const back = agentEvent(org, 'result', 'b061217c9a', 'tg-check', {}, at(10, 5));
+  const card = c => parseOrg(c).cards.find(x => x.props.CARD === id);
+  assert.deepEqual([card(back).section, card(back).props.RESULT], ['Later', '[2026-12-24 Thu 10:05]']);
+  assert.deepEqual(dataOf(renderBoard(back, '', at(10, 30)))['等我'][0], ['查 Telegram', '', '', '', '', '25 分钟前交回', false]);
+  assert.deepEqual(dataOf(renderBoard(back, '', at(11, 20)))['等我'][0].slice(5), ['1 小时 15 分钟前交回', true]);
+  assert.equal(card(agentEvent(back, 'ack', 'b061217c9a', 'tg-check', {}, at(11))).props.RESULT, undefined);
+  assert.equal(card(ackCard(back, id, at(11))).props.RESULT, undefined);
+  assert.equal(card(setCard(back, id, { status: '在看' }, at(11))).props.RESULT, undefined);
+  const again = agentEvent(back, 'sent', 'b061217c9a', 'tg-check', { queued: true }, at(11));
+  assert.deepEqual([card(again).section, card(again).props.RESULT], ['Queued', undefined]);
+  assert.equal(card(agentEvent(again, 'sent', 'b061217c9a', 'tg-check', {}, at(11))).section, 'Doing');
+  const byId = setCard(again, id, { agent: 'b061217c' }, at(11));
+  assert.equal(card(agentEvent(byId, 'result', 'b061217c9a', '', {}, at(11))).section, 'Later');
+  const byFull = setCard(again, id, { agent: 'b061217c-9a00-4bbb' }, at(11));
+  assert.equal(card(agentEvent(byFull, 'result', 'b061217c', '', {}, at(11))).section, 'Later');
+  assert.equal(card(agentEvent(byFull, 'result', 'b061', '', {}, at(11))).section, 'Queued');
+  assert.equal(agentEvent(RELAY, 'result', 'nobody', 'nobody', {}, at(11)), RELAY);
+  assert.deepEqual(missingCards(org, ['b061217c9a:tg-check', 'ff00:other', 'ab12cd34ef']), ['ff00:other', 'ab12cd34ef']);
+  const two = addCard(addCard(RELAY, '', 'Doing', { title: '甲', agent: 'abcdef12' }, at(10)).org, '', 'Doing', { title: '乙', agent: 'abcdef12-9999' }, at(10)).org;
+  const titleOf = o => parseOrg(o).cards.find(c => c.props.RESULT)?.title;
+  assert.equal(titleOf(agentEvent(two, 'result', 'abcdef12', '', {}, at(11))), '甲');
+  assert.equal(titleOf(agentEvent(two, 'result', 'abcdef12-9999-0000', '', {}, at(11))), '乙');
+  assert.equal(agentEvent(two, 'result', 'abcdef', '', {}, at(11)), two);
+  const asked = ask(back, '', { on: id, recommend: '先停', unverified: '无' }, at(12)).org;
+  assert.match(asked, /\*\* NEXT 查 Telegram\n:PROPERTIES:\n:CARD: {7}C261224-1\n:AGENT: {6}tg-check\n:CREATED: {4}\[2026-12-24 Thu 12:00\]\n:UNVERIFIED: 无\n:RECOMMEND: {2}先停\n:END:/);
+  assert.equal(card(asked).section, 'Ask');
+  assert.equal(parseOrg(asked).cards.filter(c => c.title === '查 Telegram').length, 1);
+  assert.equal(agentEvent(asked, 'result', 'b061217c9a', 'tg-check', {}, at(13)), asked);
+  assert.deepEqual(missingCards(asked, ['b061217c9a:tg-check']), []);
+  assert.throws(() => ask(RELAY, '', { on: 'C9', recommend: 'a', unverified: '无' }, at(12)), /No open card C9/);
+});
+
+test('lists messages to the user that may have gone unseen, until the user says they saw them', () => {
+  const at = new Date(2026, 11, 24, 21, 30);
+  const one = addUnseen(RELAY, 'call_1', '第一句话很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长\n第二行', at);
+  assert.match(one, /\n\* Unseen\n\*\* 第一句话(很长){18}…\n:PROPERTIES:\n:MSG: {8}call_1\n:SENT: {7}\[2026-12-24 Thu 21:30\]\n:END:\n?$/);
+  assert.equal(addUnseen(one, 'call_1', '又一次', at), one);
+  const two = addUnseen(one, 'call_2', '另一条', at);
+  assert.match(renderBoard(two, '', at), /var unseen=\[\["call_1","21:30","第一句话(很长){18}…"\],\["call_2","21:30","另一条"\]\]/);
+  assert.match(renderBoard(two, '', new Date(2026, 11, 25)), /\["call_2","12-24 21:30","另一条"\]/);
+  assert.doesNotMatch(listCards(two), /另一条/);
+  assert.equal(parseOrg(markSeen(two, ['call_1', 'call_2'], at)).cards.filter(c => c.section === 'Unseen').length, 0);
+  assert.equal(replyPrompt([{ card: '另一条', choice: '', text: '', seen: 'call_2' }]), '· 看到了：另一条');
+  assert.throws(() => addUnseen(RELAY, '', 'x', at), /`--msg` and `--text` are required for `unseen add`\./);
+  const todo = addUnseen(RELAY, 'call_3', 'NEXT 先做这个', at);
+  assert.deepEqual(parseOrg(todo).cards.filter(x => x.section === 'Unseen').map(x => [x.keyword, x.title]), [['', '\u2060NEXT 先做这个']]);
 });

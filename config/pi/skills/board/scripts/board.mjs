@@ -164,7 +164,8 @@ export function nextId(text, letter, now) {
  * Adds a NEXT card under Ask and returns `{ org, id, similar }`: the new file, the card's id (P, the date, a number),
  * and the cards with a like title already decided (in relay.org or the archive) or pending, as text lines.
  */
-export function ask(org, archive, { title, recommend, unverified, note = '', tag = [] }, now = new Date()) {
+export function ask(org, archive, { title, recommend, unverified, note = '', tag = [], on }, now = new Date()) {
+  if (on) return askOn(org, archive, on, { title, recommend, unverified }, now);
   const missing = Object.entries({ title, recommend, unverified }).filter(([, v]) => !v?.trim()).map(([k]) => '--' + k);
   if (missing.length) throw new Error(`ask needs --title, --recommend, and --unverified (write 无 when nothing is unverified); missing ${missing.join(', ')}`);
   if (tag.some(t => !/^[\p{L}\p{N}_@#%]+$/u.test(t))) throw new Error('a --tag is letters, digits, _, @, #, or % only');
@@ -179,6 +180,25 @@ export function ask(org, archive, { title, recommend, unverified, note = '', tag
   }));
   touch(lines, now);
   return { org: lines.join('\n'), id, similar: seen };
+}
+
+/**
+ * Turns plain card `id` into the question itself, a NEXT card under Ask, so a matter keeps one card: its id, helper,
+ * tags, and note stay; its result timer, due date, and finish time go.
+ */
+function askOn(org, archive, id, { title, recommend, unverified }, now) {
+  if (!recommend?.trim()) throw new Error('`--recommend` is required for `ask`.');
+  if (!unverified?.trim()) throw new Error('`--unverified` is required for `ask`; use 无 when nothing is unverified.');
+  const card = parseOrg(org).cards.find(c => !c.keyword && PLAIN.includes(c.section) && c.props.CARD === id);
+  if (!card) throw new Error(`No open card ${id} under Doing, Queued, or Later. Use \`card list\` for the open cards.`);
+  const lines = org.split('\n'), own = lines.splice(card.start, card.end - card.start);
+  own[0] = own[0].replace(/^\*\* /, '** NEXT ');
+  if (title?.trim()) own[0] = own[0].replace(/^(\*\* NEXT )(.*?)((?:\s+:(?:[^\s:]+:)+)?)$/, (_, head, _old, tags) => head + one(title) + tags);
+  for (const key of ['RESULT', 'DUE', 'FINISHED']) delProp(own, key);
+  for (const [key, value] of [['CREATED', `[${orgStamp(now)}]`], ['UNVERIFIED', unverified], ['RECOMMEND', recommend]]) setProp(own, key, value);
+  lines.splice(sectionEnd(lines, 'Ask'), 0, ...own);
+  touch(lines, now);
+  return { org: lines.join('\n'), id, similar: [] };
 }
 
 /** Turns NEXT card `id` into DONE: what was decided, CLOSED, and the user's words in the state change's note. */
@@ -218,14 +238,14 @@ const due = d => {
 };
 
 /** Adds a plain card under Doing, Queued, or Later and returns `{ org, id }`. */
-export function addCard(org, archive, section, { title, status = '', note = '', tag = [], due: when = '' }, now = new Date()) {
+export function addCard(org, archive, section, { title, status = '', note = '', tag = [], due: when = '', agent = '' }, now = new Date()) {
   if (!PLAIN.includes(section)) throw new Error(`card add takes one of ${PLAIN.join(', ')}`);
   if (!title?.trim()) throw new Error('card add needs --title');
   // Org would read a leading keyword as the card's TODO state.
   if (KEYWORDS.includes(title.trim().split(/\s/)[0])) throw new Error(`a --title cannot start with ${KEYWORDS.join(', ')}`);
   if (tag.some(t => !/^[\p{L}\p{N}_@#%]+$/u.test(t))) throw new Error('a --tag is letters, digits, _, @, #, or % only');
   const id = nextId(org + archive, 'C', now), lines = org.split('\n');
-  lines.splice(sectionEnd(lines, section), 0, ...cardLines({ title, tags: tag, body: note, props: { CARD: id, STATUS: status, DUE: when && due(when) } }));
+  lines.splice(sectionEnd(lines, section), 0, ...cardLines({ title, tags: tag, body: note, props: { CARD: id, AGENT: agent, STATUS: status, DUE: when && due(when) } }));
   touch(lines, now);
   return { org: lines.join('\n'), id };
 }
@@ -239,16 +259,27 @@ function setProp(own, key, value) {
   if (i >= 0) own[i] = prop(key, value); else own.splice(end, 0, prop(key, value));
 }
 
+// Takes a property out of that drawer, if there.
+function delProp(own, key) {
+  const at = drawerAt(own);
+  if (at < 0) return;
+  const end = own.findIndex((l, j) => j > at && /^\s*:END:\s*$/i.test(l));
+  const i = own.findIndex((l, j) => j > at && j < end && new RegExp(`^\\s*:${key}:`, 'i').test(l));
+  if (i >= 0) own.splice(i, 1);
+}
+
 /**
  * Changes plain card `id`: its status, its note (the body text before any deeper heading), its due date, and its
- * section (`to`, or Done with `done`, which also stamps :FINISHED:).
+ * section (`to`, or Done with `done`, which also stamps :FINISHED:), and its helper. Any change ends a result's wait.
  */
-export function setCard(org, id, { status, note, due: when, to, done = false }, now = new Date()) {
+export function setCard(org, id, { status, note, due: when, to, done = false, agent }, now = new Date()) {
   const card = parseOrg(org).cards.find(c => !c.keyword && c.props.CARD === id);
   if (!card) throw new Error(`no card ${id}; see board.mjs card list`);
   if (to !== undefined && !PLAIN.includes(to)) throw new Error(`--to takes one of ${PLAIN.join(', ')}`);
   const lines = org.split('\n'), own = lines.splice(card.start, card.end - card.start);
+  delProp(own, 'RESULT');
   if (status !== undefined) setProp(own, 'STATUS', status);
+  if (agent !== undefined) setProp(own, 'AGENT', agent);
   if (when !== undefined) setProp(own, 'DUE', due(when));
   if (done) setProp(own, 'FINISHED', `[${orgStamp(now)}]`);
   if (note !== undefined) {
@@ -275,6 +306,83 @@ export function withdraw(org, id, now = new Date()) {
   return lines.join('\n');
 }
 
+// The helper's open card: a plain card under Doing, Queued, or Later, or a question still waiting (NEXT); one naming the
+// helper exactly first, else by a shortened form of its id (the card's or the event's), when that picks one card.
+const helperCard = (cards, id, name) => {
+  const open = cards.filter(c => c.props.AGENT && (c.keyword === 'NEXT' || (!c.keyword && PLAIN.includes(c.section))));
+  const exact = open.find(c => c.props.AGENT === id || (name && c.props.AGENT === name));
+  if (exact) return exact;
+  // A card naming a shortened form of this id: the longest such, as the most specific.
+  const shorter = open.filter(c => c.props.AGENT.length >= 6 && id.startsWith(c.props.AGENT)).sort((a, b) => b.props.AGENT.length - a.props.AGENT.length);
+  if (shorter.length && shorter[0].props.AGENT.length !== shorter[1]?.props.AGENT.length) return shorter[0];
+  const longer = id.length >= 6 ? open.filter(c => c.props.AGENT.startsWith(id)) : [];
+  return longer.length === 1 ? longer[0] : undefined;
+};
+
+/**
+ * What a helper's events do to its card, if it has one: `sent` (work handed to it) moves the card to Doing, or Queued
+ * when the input waits for a slot; `result` (it handed back) moves it to Later and starts the result's timer; `ack`
+ * ends that timer. A question (NEXT) stays as it is.
+ */
+export function agentEvent(org, kind, id, name = '', { queued = false } = {}, now = new Date()) {
+  const card = helperCard(parseOrg(org).cards, id, name);
+  if (!card || card.keyword) return org;
+  const lines = org.split('\n'), own = lines.splice(card.start, card.end - card.start);
+  if (kind === 'ack') delProp(own, 'RESULT');
+  else if (kind === 'result') setProp(own, 'RESULT', `[${orgStamp(now)}]`);
+  else delProp(own, 'RESULT');
+  const to = kind === 'result' ? 'Later' : kind === 'sent' ? (queued ? 'Queued' : 'Doing') : null;
+  lines.splice(to && to !== card.section ? sectionEnd(lines, to) : card.start, 0, ...own);
+  touch(lines, now);
+  return lines.join('\n');
+}
+
+/** The id of the helper's open card, or '' when it has none. */
+export const agentCard = (org, id, name = '') => helperCard(parseOrg(org).cards, id, name)?.props.CARD ?? '';
+
+/** The helpers, given as `<id>` or `<id>:<name>`, that have no open card, as given. */
+export const missingCards = (org, helpers) => {
+  const { cards } = parseOrg(org);
+  return helpers.filter(h => { const [id, name = ''] = h.split(':'); return !helperCard(cards, id, name); });
+};
+
+/** Ends the result's wait on card `id` (`card ack`: nothing more to do about it). */
+export function ackCard(org, id, now = new Date()) {
+  const card = parseOrg(org).cards.find(c => !c.keyword && c.props.CARD === id);
+  if (!card) throw new Error(`no card ${id}; see board.mjs card list`);
+  const lines = org.split('\n'), own = lines.slice(card.start, card.end);
+  delProp(own, 'RESULT');
+  lines.splice(card.start, card.end - card.start, ...own);
+  touch(lines, now);
+  return lines.join('\n');
+}
+
+// Messages to the user that may have gone unseen live under their own section, added when missing.
+function unseenEnd(lines) {
+  if (!lines.some(l => /^\*\s+Unseen\s*$/.test(l))) lines.splice(lines.at(-1) === '' ? lines.length - 1 : lines.length, 0, '* Unseen');
+  return sectionEnd(lines, 'Unseen');
+}
+
+/** Lists a message to the user as possibly unseen: its id (the message_user call), its first line, when it was sent. */
+export function addUnseen(org, msg, text, now = new Date()) {
+  if (!msg?.trim() || !text?.trim()) throw new Error('`--msg` and `--text` are required for `unseen add`.');
+  if (parseOrg(org).cards.some(c => c.section === 'Unseen' && c.props.MSG === msg)) return org;
+  const lines = org.split('\n'), first = Array.from(one(text.split('\n').find(l => l.trim()) ?? text));
+  // A first word Org would read as a TODO state gets a word joiner before it, invisible and not a space.
+  const title = (first.length > 40 ? first.slice(0, 40).join('') + '…' : first.join('')).replace(new RegExp(`^(?=(?:${KEYWORDS.join('|')})(?:\\s|$))`), '\u2060');
+  lines.splice(unseenEnd(lines), 0, ...cardLines({ title, props: { MSG: msg, SENT: `[${orgStamp(now)}]` } }));
+  touch(lines, now);
+  return lines.join('\n');
+}
+
+/** Takes messages the user has now seen off the Unseen list. */
+export function markSeen(org, msgs, now = new Date()) {
+  const lines = org.split('\n');
+  for (const c of parseOrg(org).cards.filter(c => c.section === 'Unseen' && msgs.includes(c.props.MSG)).reverse()) lines.splice(c.start, c.end - c.start);
+  touch(lines, now);
+  return lines.join('\n');
+}
+
 /** Appends handled card-note ids to `#+HANDLED_NOTES:`, keeping the latest 50. */
 export function markHandled(org, ids, now = new Date()) {
   const lines = org.split('\n'), had = (parseOrg(org).keywords.HANDLED_NOTES ?? '').split(/\s+/).filter(Boolean);
@@ -285,7 +393,7 @@ export function markHandled(org, ids, now = new Date()) {
 }
 
 /** The plain cards, one line each: id, section, title, status. */
-export const listCards = org => parseOrg(org).cards.filter(c => !c.keyword)
+export const listCards = org => parseOrg(org).cards.filter(c => !c.keyword && c.section !== 'Unseen')
   .map(c => `${c.props.CARD ?? '(no id)'}  ${c.section}  ${c.title}  ${c.props.STATUS ?? ''}`).join('\n');
 
 /**
@@ -324,6 +432,7 @@ export const archivePath = (file, org) => join(dirname(file), (parseOrg(org).key
  */
 export function replyPrompt(notes) {
   return notes.map(function (n) {
+    if (n.seen) return '· 看到了：' + n.card;
     var mark = { '同意建议': '✓', '不同意': '✗', '再讲讲': '?' }[n.choice] || '·', title = Array.from(n.card);
     var text = n.text.replace(/\s*\n\s*/g, ' ');
     return mark + ' ' + (title.length > 24 ? title.slice(0, 24).join('') + '…' : n.card) + (text ? '：' + text : '');
@@ -335,11 +444,27 @@ export const escapeHtml = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;
 // JSON inside <script>: escaping `<` keeps `</script>` and `<!--` in cells from ending or confusing it.
 const scriptJson = v => JSON.stringify(v).replace(/</g, "\\u003c");
 
+// A plain card: [title, status or decision (and when to check again), '', '', '', result line, late], the result line
+// counting the minutes since the helper handed back.
+function plainRow(c, now = new Date()) {
+  const sub = [c.props.DECISION ?? c.props.STATUS, c.section === 'Later' && c.props.DUE && `${c.props.DUE.slice(6, 11)} 再查`].filter(Boolean).join(' · ');
+  if (!c.props.RESULT) return [c.title, sub];
+  const m = Math.max(0, Math.floor((now - orgDate(c.props.RESULT)) / 60000));
+  return [c.title, sub, '', '', '', `${ago(m)}前交回`, m > RESULT_LATE];
+}
+// When a message went out: its time today, else its day too.
+const sentAt = (ts, now) => !ts ? '' : ts.slice(1, 11) === ymd(now) ? ts.slice(16, 21) : `${ts.slice(6, 11)} ${ts.slice(16, 21)}`;
+
 export function defaultTab(data) {
   return data['等你']?.length ? '等你' : '在做';
 }
 
-export function renderBoard(org, archive = '') {
+// How long ago, in minutes, said as 25 分钟 or 1 小时 5 分钟.
+const ago = m => m < 60 ? `${m} 分钟` : `${Math.floor(m / 60)} 小时${m % 60 ? ` ${m % 60} 分钟` : ''}`;
+// A handed-back result goes red when it has waited this long for the assistant.
+const RESULT_LATE = 30;
+
+export function renderBoard(org, archive = '', now = new Date()) {
   const { keywords, cards } = parseOrg(org);
   const handled = (keywords.HANDLED_NOTES ?? '').split(/\s+/).filter(Boolean), updated = keywords.UPDATED ?? '';
   const data = {}, colors = {};
@@ -348,9 +473,11 @@ export function renderBoard(org, archive = '') {
     // decision]. Bodies (internal notes) stay out.
     data[tab] = cards.filter(shows).map(c => c.keyword === 'NEXT' && c.props.CARD
       ? [c.title, '', c.props.CARD, c.props.RECOMMEND ?? '', c.props.UNVERIFIED ?? '']
-      : [c.title, [c.props.DECISION ?? c.props.STATUS, c.section === 'Later' && c.props.DUE && `${c.props.DUE.slice(6, 11)} 再查`].filter(Boolean).join(' · ')]);
+      : plainRow(c, now));
     colors[tab] = color;
   }
+  // Messages to the user that may have gone unseen: [message id, when sent, first line].
+  const unseen = cards.filter(c => c.section === 'Unseen' && c.props.MSG).map(c => [c.props.MSG, sentAt(c.props.SENT ?? '', now), c.title]);
   // 历史: the archived Done cards by the day they finished, newest first, labelled by the old board's day when kept.
   const days = {}, labels = {};
   for (const c of parseOrg(archive, 0).cards) {
@@ -398,6 +525,12 @@ export function renderBoard(org, archive = '') {
   .bd .legend{margin-top:6px;font-size:10px;opacity:.7;justify-content:flex-end;gap:8px}
   .bd .legend span{display:inline-flex;align-items:center;gap:1px}
   .bd .legend svg{width:10px;height:10px}
+  .bd .live{margin-top:2px;font-size:12px;color:var(--muted-foreground,light-dark(#6b7280,#9ca3af))}
+  .bd .live.late{color:light-dark(#dc2626,#f87171)}
+  .bd .unseen{margin:-4px 0 10px;padding:4px 4px 4px 10px;border-radius:8px;border:1px dashed var(--border,light-dark(#d1d5db,#4b5563));font-size:12px}
+  .bd .unseen>div{display:flex;align-items:center;gap:6px}
+  .bd .unseen .txt{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .bd .unseen button{flex:none;width:30px;height:28px;padding:0;border:none;background:none;display:flex;align-items:center;justify-content:center;color:var(--muted-foreground,light-dark(#9ca3af,#6b7280))}
   .bd .two>*{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:1;overflow:hidden}
 </style>
 <div class="bd" id="board-root">
@@ -405,6 +538,7 @@ export function renderBoard(org, archive = '') {
     <div id="tabs" style="display:flex;gap:6px;flex-wrap:wrap;flex:1;min-width:0"></div>
     <span class="mut" style="font-size:11px;white-space:nowrap">${escapeHtml(shown)}</span>
   </div>
+  <div id="unseen" class="unseen" hidden></div>
   <div id="list"></div>
   <div id="send" style="display:none;justify-content:flex-end;align-items:center;gap:8px;margin-top:2px"><span class="mut" style="font-size:12px"></span><button style="font-size:13px;color:var(--foreground,light-dark(#1f2937,#e5e7eb))"></button></div>
   <div id="legend" class="legend mut" style="display:none"></div>
@@ -419,7 +553,7 @@ export function renderBoard(org, archive = '') {
     var handled=${scriptJson(handled)};
     var batch=Date.now().toString(36)+Math.random().toString(36).slice(2,6),seq=0,notes={};
     var saved=window.openai&&window.openai.widgetState&&window.openai.widgetState.modelContent,done=false;
-    (saved&&saved.board_notes||[]).forEach(function(n){if(handled.indexOf(n.id)<0)notes[n.ref||n.tab+'\\n'+n.card]=n;else done=true;});
+    (saved&&saved.board_notes||[]).forEach(function(n){if(handled.indexOf(n.id)<0)notes[n.seen?'seen\\n'+n.seen:n.ref||n.tab+'\\n'+n.card]=n;else done=true;});
     // A save the host refuses (no persistence, over 16 KiB) is undone and shown as 批注存不住.
     function save(undo){
       var all=Object.keys(notes).map(function(key){return notes[key];});
@@ -457,6 +591,27 @@ export function renderBoard(org, archive = '') {
     function icon(a){return '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="'+PATHS[a]+'"/></svg>';}
     var legend=document.getElementById('legend');
     legend.innerHTML=ANSWERS.map(function(a){return '<span>'+icon(a)+a+'</span>';}).join('');
+    // Messages that may have gone unseen, each with a ✓ that says it was seen; that goes out as a note like the others.
+    var unseen=${scriptJson(unseen)},strip=document.getElementById('unseen');
+    function seen(){
+      var open=unseen.filter(function(u){return !notes['seen\\n'+u[0]];});
+      strip.hidden=!open.length;strip.innerHTML='';
+      if(!open.length)return;
+      var h=document.createElement('div');h.className='mut';h.textContent='可能没看到';strip.appendChild(h);
+      open.forEach(function(u){
+        var row=document.createElement('div'),t=document.createElement('span'),b=document.createElement('button');
+        t.className='txt';t.textContent=u[2];row.appendChild(t);
+        var w=document.createElement('span');w.className='mut';w.textContent=u[1];row.appendChild(w);
+        b.innerHTML=icon('同意建议');b.title='看到了';b.setAttribute('aria-label','看到了');row.appendChild(b);
+        b.onclick=function(e){
+          e.stopPropagation();
+          var key='seen\\n'+u[0];
+          notes[key]={id:batch+'-'+(++seq),tab:'可能没看到',card:u[2],text:'',seen:u[0]};
+          sendMsg.textContent='';seen();bar();save(function(){delete notes[key];seen();bar();});
+        };
+        strip.appendChild(row);
+      });
+    }
     var tabs=document.getElementById('tabs'),list=document.getElementById('list'),cur=${scriptJson(defaultTab(data))};
     function draw(){
       tabs.innerHTML='';
@@ -526,6 +681,7 @@ export function renderBoard(org, archive = '') {
       // 已定 keeps each card to two lines (事, then what was decided) until it is tapped open.
       if(k==='已定'){d.className+=' two';d.dataset.two='1';}
       if(r[1]){var s=document.createElement('div');s.className='sub';s.textContent=r[1];d.appendChild(s);}
+      if(r[5]){var lv=document.createElement('div');lv.className=r[6]?'live late':'live';lv.textContent=r[5];d.appendChild(lv);}
       var line=document.createElement('div');line.className='sub';d.appendChild(line);
       function mark(){
         line.textContent=notes[key]&&notes[key].text?'✎ '+notes[key].text:'';line.hidden=!line.textContent;
@@ -583,7 +739,7 @@ export function renderBoard(org, archive = '') {
       f.appendChild(w);f.appendChild(ok);
       return f;
     }
-    draw();bar();
+    draw();seen();bar();
   })();
   </script>
 </div>
@@ -637,17 +793,24 @@ async function main() {
       out: { type: 'string' },
       title: { type: 'string' }, recommend: { type: 'string' }, unverified: { type: 'string' }, status: { type: 'string' },
       note: { type: 'string' }, tag: { type: 'string', multiple: true }, due: { type: 'string' }, to: { type: 'string' },
-      option: { type: 'string' }, text: { type: 'string' },
+      option: { type: 'string' }, text: { type: 'string' }, agent: { type: 'string' }, on: { type: 'string' },
+      queued: { type: 'boolean' }, msg: { type: 'string' },
     },
   });
-  const shape = { '': 0, ask: 0, answer: 1, withdraw: 1, list: 0, rollover: 0, card: [1, 2], handled: -1 }[command ?? ''];
-  const [verb, id] = args;
-  if (shape === undefined || (command === 'card' ? !({ add: 2, set: 2, done: 2, list: 1 })[verb] || args.length !== { add: 2, set: 2, done: 2, list: 1 }[verb] : shape < 0 ? !args.length : args.length !== shape)
-    || (command === 'ask' && values.option)) {
+  // How many words each command takes after its name, as [least, most].
+  const SHAPES = { '': [0, 0], ask: [0, 0], answer: [1, 1], withdraw: [1, 1], list: [0, 0], rollover: [0, 0], handled: [1, Infinity], seen: [1, Infinity],
+    'card add': [1, 1], 'card set': [1, 1], 'card done': [1, 1], 'card ack': [1, 1], 'card list': [0, 0],
+    'agent sent': [1, 2], 'agent result': [1, 2], 'agent ack': [1, 2], 'agent missing': [1, Infinity], 'unseen add': [0, 0] };
+  const grouped = ['card', 'agent', 'unseen'].includes(command), name = grouped ? `${command} ${args[0] ?? ''}` : command ?? '';
+  const [least, most] = SHAPES[name] ?? [1, 0], count = args.length - (grouped ? 1 : 0);
+  if (count < least || count > most || (command === 'ask' && values.option)) {
     throw new Error('usage: board.mjs [--out <file>]\n'
-      + '  | ask --title … --recommend … --unverified … [--note …] [--tag …] | answer <id> [--option 同意建议|不同意|再讲讲] [--text …] | withdraw <id> | list\n'
-      + '  | card add Doing|Queued|Later --title … [--status …] [--note …] [--tag …] [--due YYYY-MM-DD] | card set <id> [--status …] [--note …] [--due …] [--to Doing|Queued|Later] | card done <id> [--status …] | card list\n'
-      + '  | handled <note id>… | rollover\n'
+      + '  | ask --title … --recommend … --unverified … [--note …] [--tag …] | ask --on <card id> --recommend … --unverified … [--title …]\n'
+      + '  | answer <id> [--option 同意建议|不同意|再讲讲] [--text …] | withdraw <id> | list\n'
+      + '  | card add Doing|Queued|Later --title … [--status …] [--note …] [--tag …] [--due YYYY-MM-DD] [--agent <id or name>]\n'
+      + '  | card set <card id> [--status …] [--note …] [--due …] [--to Doing|Queued|Later] [--agent <id or name>] | card done <card id> [--status …] | card ack <card id> | card list\n'
+      + '  | seen <message id>… | handled <note id>… | rollover\n'
+      + '  | (used by board-hooks) agent sent|result|ack <agent id> [<name>] [--queued] | agent missing <agent id>[:<name>]… | unseen add --msg <message id> --text …\n'
       + 'ask only for what the user can answer now and work cannot go on without; what waits on another result goes under Doing.');
   }
   // The real file, so that a link to it shares its lock and archive.
@@ -699,8 +862,27 @@ async function act(values, command, args) {
       await write(added.org);
       return console.log(added.id);
     }
-    await write(setCard(org, id, { status: values.status, note: values.note, due: values.due, to: values.to, done: verb === 'done' }));
+    if (verb === 'ack') {
+      await write(ackCard(org, id));
+      return console.log(`${id} changed`);
+    }
+    await write(setCard(org, id, { status: values.status, note: values.note, due: values.due, to: values.to, agent: values.agent, done: verb === 'done' }));
     return console.log(verb === 'done' ? `${id} is in Done` : `${id} changed`);
+  }
+  if (command === 'agent') {
+    if (verb === 'missing') return console.log(missingCards(org, args.slice(1)).join('\n'));
+    // Prints the card it found, if any: a helper without one keeps its event until it has one.
+    const next = agentEvent(org, verb, id, args[2] ?? '', { queued: values.queued });
+    if (next !== org) await write(next);
+    return console.log(agentCard(org, id, args[2] ?? ''));
+  }
+  if (command === 'unseen') {
+    await write(addUnseen(org, values.msg, values.text));
+    return;
+  }
+  if (command === 'seen') {
+    await write(markSeen(org, args));
+    return console.log(`${args.length} marked seen`);
   }
   if (command === 'handled') {
     await write(markHandled(org, args));

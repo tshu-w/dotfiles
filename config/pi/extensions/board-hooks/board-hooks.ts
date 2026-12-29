@@ -1,0 +1,230 @@
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { execFile } from "node:child_process";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+// Keeps the board (relay.org, through skills/board/scripts/board.mjs) in step with what the main Agent does, in the
+// main session only: work handed to a helper moves its card, a helper's result moves the card to 等我 with a timer, and
+// messages to the user that a reply did not pick up are listed as possibly unseen. At the end of a run it reminds the
+// main Agent, once, of helpers without a card and of a user turn it never answered.
+// Not named index.ts, so that Pi does not discover it in the extensions folder: it loads only when settings list it.
+
+export interface Options {
+	/** Runs board.mjs with these arguments and resolves with what it printed. */
+	board?: (args: string[]) => Promise<string>;
+	/** The main session's id, or undefined when there is none. */
+	mainId?: () => Promise<string | undefined>;
+	/** Where it keeps, per session, the notices it has handled. */
+	stateDir?: string;
+}
+
+const BOARD = join(homedir(), ".config/pi/skills/board/scripts/board.mjs");
+const run = (command: string, args: string[]) => new Promise<string>((done, fail) =>
+	execFile(command, args, { encoding: "utf8" }, (error, out) => error ? fail(error) : done(out)));
+
+// A reply picks up a message to the user when it names the message's id (as an App annotation does), or shares this
+// many characters in a row with it.
+const SHARED = 10;
+const shares = (a: string, b: string, n: number) => {
+	const short = a.length < b.length ? a : b, long = short === a ? b : a;
+	for (let i = 0; i + n <= short.length; i++) if (long.includes(short.slice(i, i + n))) return true;
+	return false;
+};
+// What the App adds to a message from it, invisible.
+const clean = (text: string) => text.replace(/[\u2063\u200b]/g, "").replace(/\s+/g, " ");
+const textOf = (content: unknown) => typeof content === "string" ? content
+	: Array.isArray(content) ? content.map(p => (p as { text?: string }).text ?? "").join("\n") : "";
+
+type Entry = { id: string; type: string; customType?: string; content?: unknown; details?: unknown; message?: { role?: string; content?: unknown; toolName?: string; toolCallId?: string; isError?: boolean; details?: unknown } };
+type Event = { kind: "sent" | "result" | "ack"; name: string; queued?: boolean };
+
+// The helpers a pi-agents notice is from: each result it carries, or the helper that sent the message (a write is only
+// a note). From its details when present, else from the tag the notice starts with.
+function handedBack(entry: Entry): { id: string; name: string }[] {
+	const details = entry.details as { delivery?: string; results?: { id?: string; name?: string }[]; sender?: { id?: string; name?: string; fullId?: string } } | undefined;
+	if (details?.results?.length) return details.results.filter(r => r.id).map(r => ({ id: r.id!, name: r.name ?? "" }));
+	if (details?.sender?.id) return details.delivery === "write" ? [] : [{ id: details.sender.fullId ?? details.sender.id, name: details.sender.name ?? "" }];
+	const m = /^<agent-result name="([^"]*)" id="([^"]*)"/.exec(textOf(entry.content));
+	return m ? [{ id: m[2]!, name: m[1]! }] : [];
+}
+
+export function boardHooks(pi: ExtensionAPI, {
+	board = args => run(process.execPath, [BOARD, ...args]),
+	mainId = () => run("pd", ["main", "--id"]).then(out => out.trim() || undefined, () => undefined),
+	stateDir = join(homedir(), ".local/state/pi/board-hooks"),
+}: Options = {}) {
+	let active = false;
+	// board.mjs runs one at a time, in the order the events came; a failed run is skipped, as the board is not the work.
+	let queue: Promise<unknown> = Promise.resolve();
+	const later = (args: string[]) => (queue = queue.then(() => board(args)).catch(() => "")) as Promise<string>;
+	// One key per helper: its events carry its full id or its short one. A full id is a key of its own; a short one (a
+	// prefix of at least 6 characters) stands for the one full id it starts, if exactly one.
+	const helpers: string[] = [];
+	const full = (id: string) => id.length >= 20;
+	const keyOf = (id: string) => {
+		if (helpers.includes(id)) return id;
+		const like = full(id) ? [] : helpers.filter(k => full(k) && id.length >= 6 && k.startsWith(id));
+		return like.length === 1 ? like[0]! : (helpers.push(id), id);
+	};
+	const names = new Map<string, string>();
+	// A helper's latest event while it has no card, applied again once it has one; an ack drops a waiting result.
+	const pending = new Map<string, Event>(), inFlight = new Set<Event>();
+	const apply = (id: string, e: Event) => {
+		const key = keyOf(id);
+		if (e.kind === "ack" && pending.get(key)?.kind === "result") pending.delete(key);
+		else if (e.kind !== "ack") pending.set(key, e);
+		inFlight.add(e);
+		return later(["agent", e.kind, id, e.name, ...(e.queued ? ["--queued"] : [])]).then(card => {
+			inFlight.delete(e);
+			if (card.trim() && pending.get(key) === e) pending.delete(key);
+			return card.trim();
+		});
+	};
+	// Events still without a card, tried again; one on its way to board.mjs waits for its answer.
+	const replay = () => { for (const [id, e] of [...pending]) if (!inFlight.has(e)) apply(id, e); };
+	// The session entries already read, so each pi-agents notice moves a card once; the notices handled are kept on disk
+	// too, so a reload does not count them again.
+	const read = new Set<string>();
+	let handled: string[] = [], stateFile = "", saving: Promise<unknown> = Promise.resolve();
+	// Saves are written one after another, each whole (a temporary file renamed over the last).
+	const remember = (...ids: string[]) => {
+		handled = [...handled, ...ids].slice(-500);
+		const snapshot = JSON.stringify(handled), file = stateFile;
+		saving = saving.then(() => mkdir(stateDir, { recursive: true }))
+			.then(() => writeFile(`${file}.tmp`, snapshot)).then(() => rename(`${file}.tmp`, file)).catch(() => {});
+	};
+	// Messages to the user since the user last spoke: the message_user call's id and its text.
+	let sent: { id: string; text: string }[] = [];
+	// This run, from its start until it settles.
+	let userTurn = false, told = 0, reminded = false;
+	let touched = new Map<string, string>(), results = new Set<string>();
+
+	// Reads the notices pi-agents added since last time: some reach the session without a message event.
+	const scan = (ctx: ExtensionContext) => {
+		for (const entry of ctx.sessionManager.getBranch() as Entry[]) {
+			if (read.has(entry.id)) continue;
+			read.add(entry.id);
+			if (entry.type !== "custom_message" || entry.customType !== "pi-agents") continue;
+			take(entry);
+		}
+	};
+	// A notice counts as handled once each of its results found a card; until then a restart reads it again.
+	const take = (entry: Entry) => Promise.all(handedBack(entry).map(({ id, name }) => result(id, name)))
+		.then(cards => { if (cards.every(Boolean)) remember(entry.id); });
+	const result = (id: string, name: string) => {
+		const key = keyOf(id), known = names.get(key) || name;
+		if (known) names.set(key, known);
+		results.add(key);
+		return apply(id, { kind: "result", name: known });
+	};
+	const isMain = async (ctx: ExtensionContext) => (await mainId()) === ctx.sessionManager.getSessionId();
+
+	pi.on("session_start", async (_event, ctx) => {
+		active = await isMain(ctx);
+		stateFile = join(stateDir, `${ctx.sessionManager.getSessionId()}.json`);
+		const kept = await readFile(stateFile, "utf8").then(t => JSON.parse(t) as string[]).catch(() => undefined);
+		handled = Array.isArray(kept) ? kept : [];
+		read.clear();
+		sent = [];
+		// What the session already holds: the helpers' names, the messages to the user since they last spoke (still waiting
+		// for a reply), and the notices not yet handled, which count now. With nothing kept for this session yet, the
+		// notices before the last assistant message are taken as handled.
+		const branch = ctx.sessionManager.getBranch() as Entry[], last = branch.findLastIndex(e => e.type === "message" && e.message?.role === "assistant");
+		const unseenNotices: Entry[] = [], baseline: string[] = [];
+		branch.forEach((entry, i) => {
+			read.add(entry.id);
+			const m = entry.type === "message" ? entry.message : undefined;
+			if (m?.role === "user") sent = [];
+			const details = m?.details as { toUser?: { text?: unknown }; id?: string; name?: string } | undefined;
+			if (m?.role === "toolResult" && m.toolName === "message_user" && !m.isError && typeof details?.toUser?.text === "string") sent.push({ id: m.toolCallId ?? "", text: details.toUser.text });
+			if (m?.role === "toolResult" && m.toolName === "agent" && !m.isError && details?.id && details.name) names.set(keyOf(details.id), details.name);
+			if (entry.type === "custom_message" && entry.customType === "pi-agents" && !handled.includes(entry.id)) {
+				if (kept === undefined && i < last) baseline.push(entry.id); else unseenNotices.push(entry);
+			}
+		});
+		if (baseline.length) remember(...baseline);
+		if (active) for (const entry of unseenNotices) take(entry);
+	});
+
+	pi.on("before_agent_start", async (event, ctx) => {
+		// A new main session is recorded as main only after it starts, and another session can become main later: ask again
+		// at each run's start.
+		active = await isMain(ctx);
+		if (!active) return;
+		if (event.messageType === "user") userTurn = true;
+		scan(ctx);
+		replay();
+	});
+
+	// The user's message as Pi took it: the message it answers is picked up, the others sent since the user last spoke may
+	// have gone unseen.
+	pi.on("message_end", event => {
+		const message = event.message as { role?: string; content?: unknown };
+		if (!active || message.role !== "user") return;
+		userTurn = true;
+		if (!sent.length) return;
+		const text = clean(textOf(message.content));
+		const picked = sent.filter(m => text.includes(m.id) || shares(text, clean(m.text), SHARED));
+		for (const m of sent) if (!(picked.length ? picked : [sent.at(-1)!]).includes(m)) later(["unseen", "add", `--msg=${m.id}`, `--text=${m.text}`]);
+		sent = [];
+	});
+
+	// Before any tool runs, the notice that started this run counts, so a card change the tool makes comes after it.
+	pi.on("tool_call", async (_event, ctx) => {
+		if (!active) return;
+		scan(ctx);
+		replay();
+		await queue;
+	});
+
+	pi.on("tool_result", (event, ctx) => {
+		if (!active || event.isError) return;
+		// The notice that started this run is in the session by now; read it before what the assistant does about it.
+		scan(ctx);
+		const input = event.input as { action?: string; name?: string; target?: unknown; deliverAs?: string };
+		if (event.toolName === "agent" && (input.action === "spawn" || (input.action === "send" && input.deliverAs !== "write"))) {
+			const details = event.details as { id?: string; name?: string; queued?: boolean } | undefined;
+			if (!details?.id) return;
+			const key = keyOf(details.id), name = details.name ?? input.name ?? names.get(key) ?? (typeof input.target === "string" ? input.target : "");
+			names.set(key, name);
+			touched.set(details.id, name);
+			apply(details.id, { kind: "sent", name, queued: details.queued });
+		} else if (event.toolName === "message_user") {
+			const text = (event.details as { toUser?: { text?: unknown } } | undefined)?.toUser?.text;
+			if (typeof text !== "string") return;
+			sent.push({ id: event.toolCallId, text });
+			told++;
+			// Telling the user is the assistant's answer to the results that came in this run.
+			for (const key of results) apply(key, { kind: "ack", name: names.get(key) ?? "" });
+			results.clear();
+		}
+	});
+
+	pi.on("agent_before_settle", async (event, ctx) => {
+		if (!active) return;
+		scan(ctx);
+		replay();
+		await queue;
+		if (reminded) return;
+		const lines: string[] = [];
+		if (touched.size) {
+			const missing = (await later(["agent", "missing", ...[...touched].map(([id, name]) => `${id}:${name}`)]))
+				.split("\n").filter(Boolean).map(h => { const [id, name] = h.split(":"); return name ? `${name} (${id})` : id; });
+			if (missing.length) lines.push(`These Agents have no card on the board: ${missing.join(", ")}. Add one with \`board.mjs card add Doing --title <title> --agent <agent id>\`, or attach one to an existing card with \`board.mjs card set <card id> --agent <agent id>\`.`);
+		}
+		if (userTurn && !told) lines.push("The user sent a message this turn that has no reply yet. Reply with message_user before ending the turn.");
+		if (!lines.length) return;
+		reminded = true;
+		return { entries: [...event.entries, { type: "custom_message", customType: "board-hooks", content: lines.join("\n"), display: false }], continue: true };
+	});
+
+	pi.on("agent_settled", () => {
+		userTurn = false; told = 0; reminded = false;
+		touched = new Map(); results = new Set();
+	});
+}
+
+export default function (pi: ExtensionAPI) {
+	boardHooks(pi);
+}
