@@ -41,6 +41,10 @@ CLOSED: [2026-12-29 Tue 09:00]
 :PROPERTIES:
 :CARD:       P261229-2
 :END:
+*** 子项
+:PROPERTIES:
+:X:          y
+:END:
 * Doing
 ** 在跑
 :PROPERTIES:
@@ -52,7 +56,8 @@ CLOSED: [2026-12-29 Tue 09:00]
 第一行
 第二行
 * Queued
-** 排着
+** 排着 :pd:keep:
+DEADLINE: <2027-01-10 Sun>
 :PROPERTIES:
 :CARD:       C261229-2
 :END:
@@ -140,8 +145,8 @@ test('maps the old sections to states, the old properties to the new, and each c
   assert.match(projects, /\*\* TODO Personal Site\n:PROPERTIES:\n:ID: {7}[0-9A-F-]{36}\n:END:\n$/);
   assert.match(org, /^#\+title: Kanban\n#\+TODO: HOLD\(h!\) TODO\(t!\) WAIT\(w!\) NEXT\(n!\) \| DONE\(d!\) CXLD\(c!\)\n#\+STARTUP: logdrawer\n#\+ARCHIVE: archive\/%s_archive::\n#\+UPDATED: 2026-12-29 19:49\n#\+HANDLED_NOTES: n1 n2\n\n/);
   assert.deepEqual(parseOrg(org).cards.map(c => [c.section.replace(/^\[\[id:[^\]]+\]\[(.*)\]\]$/, '$1'), c.keyword, c.title]), [
-    ['pi-domo', 'NEXT', '推不推'], ['pi-domo', 'DONE', 'Domo 今天做完'], ['Personal Site', 'HOLD', '先放着'],
-    ['Others', 'WAIT', '在跑'], ['Others', 'WAIT', '派了在等'], ['Others', 'WAIT', '交回了'], ['Others', 'TODO', '排着'], ['Others', 'TODO', '到日子再看'], ['Unseen', '', '一句话'],
+    ['pi-domo', 'NEXT', '推不推'], ['pi-domo', 'TODO', '排着'], ['pi-domo', 'DONE', 'Domo 今天做完'], ['Personal Site', 'HOLD', '先放着'],
+    ['Others', 'WAIT', '在跑'], ['Others', 'WAIT', '派了在等'], ['Others', 'WAIT', '交回了'], ['Others', 'TODO', '到日子再看'], ['Unseen', '', '一句话'],
   ]);
   const c = byId(org);
   assert.deepEqual(c['C261229-9'].props, { ID: 'C261229-9', AGENT: 'abc', ASK: '推不推', RECOMMEND: '推', UNVERIFIED: '没跑' });
@@ -150,6 +155,8 @@ test('maps the old sections to states, the old properties to the new, and each c
   assert.deepEqual(c['C261229-1'].props, { ID: 'C261229-1', PROGRESS: '跑着', AGENT: 'd1', FOO: 'bar' });
   assert.equal(c['C261229-1'].body, '第一行\n第二行');
   assert.equal(c['C261229-3'].scheduled, '2026-12-31 Thu');
+  assert.match(org, /^\*\* TODO 排着 :keep:\nDEADLINE: <2027-01-10 Sun>\n:PROPERTIES:\n:ID: {7}C261229-2\n/m);
+  assert.equal(c['C261229-2'].section, '[[id:' + uuid + '][pi-domo]]');
   assert.equal(c['C261229-4'].props.RETURNED, '[2026-12-29 Tue 19:00]');
   assert.equal(c['C261229-6'].closed, '2026-12-29 Tue 18:00');
   assert.match(org, /\* Unseen\n\*\* 一句话\n:PROPERTIES:\n:MSG:        toolu_1\n:SENT:       \[2026-12-29 Tue 16:49\]\n:END:\n$/);
@@ -159,6 +166,7 @@ test('maps the old sections to states, the old properties to the new, and each c
     { to: 'DONE', from: 'NEXT', ts: '2026-12-29 Tue 13:42', note: ['问：定了吗', '建议：定', '没验证：无', '定了：同意建议：定；快', '原话「快」'] },
     { to: 'NEXT', from: '', ts: '2026-12-29 Tue 11:00', note: [] },
   ]);
+  assert.match(archive, /\n\* CXLD 不要了\n(.*\n)+?\*\* 子项\n:PROPERTIES:\n:X: {10}y\n:END:\n/);
   assert.deepEqual([a['P261229-1'].props.ARCHIVE_OLPATH, a['P261229-1'].props.ARCHIVE_TODO, a['P261229-2'].keyword], ['Ask', 'DONE', 'CXLD']);
   assert.deepEqual([a['C261228-1'].keyword, a['C261228-1'].closed, a['C261228-1'].props.ARCHIVE_OLPATH], ['DONE', '2026-12-28 Mon 18:00', 'Others']);
   const old = parseOrg(archive, 0).cards[0];
@@ -181,7 +189,7 @@ test('the picture keeps the old questions out of 历史 and shows today\'s in �
 test('a map names a project or state the rules would not, and only cards that exist', () => {
   const { org } = migrate({ relay: RELAY, archive: '', projects: PROJECTS, file: '/x/kanban.org', map: { 'C261229-2': { state: 'HOLD', scheduled: '2027-01-05' } } }, NOW);
   assert.deepEqual([byId(org)['C261229-2'].keyword, byId(org)['C261229-2'].scheduled], ['HOLD', '2027-01-05 Tue']);
-  assert.throws(() => migrate({ relay: RELAY, archive: '', projects: PROJECTS, file: '/x/kanban.org', map: { 'C261229-2': { project: '没有' } } }, NOW), /No project named 没有 in projects\.org/);
+  assert.throws(() => migrate({ relay: RELAY, archive: '', projects: PROJECTS, file: '/x/kanban.org', map: { 'C261229-2': { project: '没有' } } }, NOW), /No project named 没有 in `projects\.org`/);
 });
 
 const SCRIPT = fileURLToPath(new URL('../core/migrate.mjs', import.meta.url));
@@ -198,7 +206,7 @@ test('applies in place: backs up, writes the kanban, carries the state over, the
     writeFileSync(join(org, 'projects.org'), PROJECTS);
     writeFileSync(join(state, 's1.json'), '{"mark":"m","done":["a#0"]}');
     writeFileSync(join(dir, 'map.json'), '{"C9": {}}');
-    assert.match(run('--org', org, '--map', join(dir, 'map.json')).stderr, /map\.json names cards not in relay\.org: C9/);
+    assert.match(run('--org', org, '--map', join(dir, 'map.json')).stderr, /`map\.json` names cards not in `relay\.org`: C9/);
     const rehearsal = run('--org', org, '--out', join(dir, 'out'));
     assert.equal(rehearsal.status, 0);
     assert.match(rehearsal.stdout, /relay\.org 12 headings -> kanban\.org 9 \+ archive 3; old archive 2 -> 2\nprojects\.org: :ID: added to pi-domo\n$/);
@@ -230,7 +238,7 @@ test('writes nothing over a kanban already there', () => {
     writeFileSync(join(dir, 'projects.org'), PROJECTS);
     writeFileSync(join(dir, 'kanban.org'), 'mine');
     const r = run('--org', dir, '--apply', '--backup', join(dir, 'b'), '--state-from', join(dir, 's'), '--state-to', join(dir, 't'));
-    assert.match(r.stderr, /kanban\.org exists already; nothing written\./);
+    assert.match(r.stderr, /kanban\.org already exists; nothing was written\./);
     assert.equal(readFileSync(join(dir, 'kanban.org'), 'utf8'), 'mine');
     assert.ok(existsSync(join(dir, 'relay.org')) && !existsSync(join(dir, 'b')) && !existsSync(join(dir, 'archive/kanban.org_archive')));
   } finally {

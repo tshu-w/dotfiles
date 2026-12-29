@@ -189,7 +189,7 @@ function changeState(own, from, to, ts, note = []) {
 function sections(lines) {
   const out = [];
   lines.forEach((l, i) => {
-    const h = /^\*\s+(.*?)\s*$/.exec(l);
+    const h = /^\*\s+(.*?)(?:\s+:(?:[^\s:]+:)+)?\s*$/.exec(l);
     if (!h) return;
     if (out.length) out.at(-1).end = i;
     out.push({ title: h[1], ...projectOf(h[1]), start: i, end: lines.length });
@@ -251,7 +251,7 @@ function projectFor(lines, project, projects) {
   if (!project || project === 'Others') return { name: 'Others', title: 'Others' };
   if (sections(lines).some(s => s.name === project)) return { name: project, title: project };
   const found = projectIn(projects ?? '', project);
-  if (!found) throw new Error(`No project named ${project} in projects.org. Use \`--project Others\` or a project heading's exact text.`);
+  if (!found) throw new Error(`No project named ${project} in \`projects.org\`. Use \`--project Others\` or a project heading's exact text.`);
   return { name: project, title: `[[id:${found.id}][${project}]]`, projects: found.projects === projects ? undefined : found.projects };
 }
 
@@ -284,7 +284,7 @@ const day = d => {
 const titleCheck = title => {
   if (!title?.trim()) throw new Error('`--title` is required for `card add`.');
   // Org would read a leading keyword as the card's state.
-  if (KEYWORDS.includes(title.trim().split(/\s/)[0])) throw new Error(`\`--title\` cannot start with ${KEYWORDS.map(k => `\`${k}\``).join(', ')}.`);
+  if (KEYWORDS.includes(title.trim().split(/\s/)[0])) throw new Error(`\`--title\` cannot start with ${KEYWORDS.slice(0, -1).map(k => `\`${k}\``).join(', ')}, or \`${KEYWORDS.at(-1)}\`.`);
 };
 const QUEUES = ['WAIT', 'TODO', 'HOLD'];
 const cardsOf = org => parseOrg(org).cards.filter(c => c.section !== 'Unseen');
@@ -314,6 +314,7 @@ export function setCard(org, id, { progress, note, scheduled, state, agent, proj
   const card = byId(org, id);
   if (!card || ['DONE', 'CXLD'].includes(card.keyword)) throw new Error(`No open card: ${id}. Use \`card list\` for the open cards.`);
   if (state !== undefined && !QUEUES.includes(state)) throw new Error('`--state` takes `WAIT`, `TODO`, or `HOLD`.');
+  if (card.keyword === 'NEXT' && (state !== undefined || done || cancel)) throw new Error(`${id} has a pending question. Use \`answer\` or \`withdraw\` first.`);
   const lines = org.split('\n'), own = lines.splice(card.start, card.end - card.start), ts = orgStamp(now);
   delProp(own, 'RETURNED');
   if (progress !== undefined) setProp(own, 'PROGRESS', progress);
@@ -349,7 +350,7 @@ const before = card => logOf(card).find(e => e.to === 'NEXT')?.from || 'TODO';
  */
 export function ask(org, archive, { on, title, project, ask: question, recommend, unverified, note = '', agent = '' }, now = new Date(), projects = '') {
   const missing = [...(on ? [] : [['--title', title]]), ['--ask', question], ['--recommend', recommend], ['--unverified', unverified]].filter(([, v]) => !v?.trim()).map(([k]) => `\`${k}\``);
-  if (missing.length) throw new Error(`${missing.length > 1 ? `${missing.slice(0, -1).join(', ')} and ${missing.at(-1)} are` : `${missing[0]} is`} required for \`ask\`.${missing.includes('`--unverified`') ? ' Use 无 when nothing is unverified.' : ''}`);
+  if (missing.length) throw new Error(`${missing.length > 1 ? `${missing.slice(0, -1).join(', ')}${missing.length > 2 ? ',' : ''} and ${missing.at(-1)} are` : `${missing[0]} is`} required for \`ask\`.${missing.includes('`--unverified`') ? ' Use `无` when nothing is unverified.' : ''}`);
   const seen = [...parseOrg(org).cards, ...parseOrg(archive, 0).cards].flatMap(c => [
     ...(c.keyword === 'NEXT' && similar(c.props.ASK ?? '', question) ? [`等你 ${c.props.ID ?? ''} | ${c.props.ASK}`] : []),
     ...logOf(c).filter(e => e.from === 'NEXT' && e.note.some(n => n.startsWith('问：') && similar(n.slice(2), question)))
@@ -377,7 +378,7 @@ export function answer(org, id, { option, text = '', ver, to }, now = new Date()
   const card = byId(org, id);
   if (card?.keyword !== 'NEXT') throw new Error(`No pending question on ${id}. Use \`list\` for the pending questions.`);
   if (!option && !text.trim()) throw new Error('`--option` or `--text` is required for `answer`.');
-  if (option && !ANSWERS.includes(option)) throw new Error(`\`--option\` takes ${ANSWERS.map(a => `\`${a}\``).join(', ')}.`);
+  if (option && !ANSWERS.includes(option)) throw new Error(`\`--option\` takes ${ANSWERS.slice(0, -1).map(a => `\`${a}\``).join(', ')}, or \`${ANSWERS.at(-1)}\`.`);
   if (ver && ver !== versionOf(card)) throw new Error(`The question on ${id} changed after the picture went out. Send the board again.`);
   if (to !== undefined && ![...QUEUES, 'DONE'].includes(to)) throw new Error('`--to` takes `WAIT`, `TODO`, `HOLD`, or `DONE`.');
   const p = card.props, decided = [option === '同意建议' ? `同意建议：${p.RECOMMEND}` : option, one(text)].filter(Boolean).join('；');
@@ -425,11 +426,12 @@ export function fillIds(org, archive, now = new Date()) {
   return lines.join('\n');
 }
 
-// The helper's open card: an open card or a question naming the helper in :AGENT: exactly first, else by a shortened
+// The helper's open card: an open card or a question naming the helper in :AGENT: exactly first (its id before its
+// name), else by a shortened
 // form of its id (the card's or the event's), when that picks one card.
 const helperCard = (cards, id, name) => {
   const open = cards.filter(c => c.props.AGENT && c.section !== 'Unseen' && [...OPEN, 'NEXT'].includes(c.keyword));
-  const exact = open.find(c => c.props.AGENT === id || (name && c.props.AGENT === name));
+  const exact = open.find(c => c.props.AGENT === id) ?? (name ? open.find(c => c.props.AGENT === name) : undefined);
   if (exact) return exact;
   // A card naming a shortened form of this id: the longest such, as the most specific.
   const shorter = open.filter(c => c.props.AGENT.length >= 6 && id.startsWith(c.props.AGENT)).sort((a, b) => b.props.AGENT.length - a.props.AGENT.length);
@@ -478,12 +480,12 @@ export function ackCard(org, id, now = new Date()) {
 }
 
 /**
- * A message's gist for the 没看到 list: its first sentence (up to 。！？!? or the line's end), past any directive it
+ * A message's gist for the 没看到 list: its first sentence (up to 。！？!?, a period before a space, or the line's end), past any directive it
  * starts with (`:codex-annotation{…}`), at most 40 characters.
  */
 export function gist(text) {
   const line = one(text.replace(/^(?:\s*:{1,3}[\w-]+(?:\[[^\]\n]*\])?(?:\{[^}\n]*\})?)+/, '').split('\n').find(l => l.trim()) ?? '');
-  const first = Array.from(/^.*?(?:[。！？!?]|$)/u.exec(line)[0]);
+  const first = Array.from(/^.*?(?:[。！？!?]|\.(?=\s)|$)/u.exec(line)[0]);
   return first.length > 40 ? first.slice(0, 40).join('') + '…' : first.join('');
 }
 
@@ -583,7 +585,7 @@ export const TABS = [
 
 /**
  * A card as the picture shows it: a question, [what to decide, '', id, recommendation, not verified, '', false,
- * project, version]; any other card, [title, progress (and its day), '', '', '', result line, late, project], the
+ * project, version]; any other card, [title, progress (and its day), '', '', '', result line, late, project, '', id], the
  * result line counting the minutes since the helper handed back. Bodies (internal notes) stay out.
  */
 // A section's name as the picture shows it: Others as 其他.
@@ -594,9 +596,9 @@ function rowOf(c, now) {
   if (c.keyword === 'NEXT' && c.props.ID) return [c.props.ASK || c.title, '', c.props.ID, c.props.RECOMMEND ?? '', c.props.UNVERIFIED ?? '', '', false, project, versionOf(c)];
   const when = c.scheduled && (ahead(c, today) ? `${c.scheduled.slice(5, 10)} 再看` : `${c.scheduled.slice(5, 10)} 到日子了`);
   const sub = [c.props.PROGRESS, c.keyword !== 'DONE' && when].filter(Boolean).join(' · ');
-  if (!c.props.RETURNED) return [c.title, sub, '', '', '', '', false, project];
+  if (!c.props.RETURNED) return [c.title, sub, '', '', '', '', false, project, '', c.props.ID ?? ''];
   const m = Math.max(0, Math.floor((now - orgDate(c.props.RETURNED)) / 60000));
-  return [c.title, sub, '', '', '', `${ago(m)}前交回`, m > RESULT_LATE, project];
+  return [c.title, sub, '', '', '', `${ago(m)}前交回`, m > RESULT_LATE, project, '', c.props.ID ?? ''];
 }
 // When a message went out: its time today, else its day too.
 const sentAt = (ts, now) => !ts ? '' : ts.slice(1, 11) === ymd(now) ? ts.slice(16, 21) : `${ts.slice(6, 11)} ${ts.slice(16, 21)}`;
@@ -702,7 +704,7 @@ export function renderBoard(org, archive = '', now = new Date()) {
     var handled=${scriptJson(handled)};
     var batch=Date.now().toString(36)+Math.random().toString(36).slice(2,6),seq=0,notes={};
     var saved=window.openai&&window.openai.widgetState&&window.openai.widgetState.modelContent,done=false;
-    (saved&&saved.board_notes||[]).forEach(function(n){if(handled.indexOf(n.id)<0)notes[n.seen?'seen\\n'+n.seen:n.ref||n.tab+'\\n'+n.card]=n;else done=true;});
+    (saved&&saved.board_notes||[]).forEach(function(n){if(handled.indexOf(n.id)<0)notes[n.seen?'seen\\n'+n.seen:n.ref||n.tab+'\\n'+(n.cardId||n.card)]=n;else done=true;});
     // A save the host refuses (no persistence, over 16 KiB) is undone and shown as 批注存不住.
     function save(undo){
       var all=Object.keys(notes).map(function(key){return notes[key];});
@@ -819,13 +821,14 @@ export function renderBoard(org, archive = '', now = new Date()) {
     // when both are empty. A refused save restores the note before.
     function put(key,r,k,patch,mark){
       var prev=notes[key],n={id:batch+'-'+(++seq),tab:k,card:r[0],text:prev?prev.text:''};
-      if(r[2]){n.ref=r[2];n.ver=r[8];n.choice=prev&&prev.choice||'';}
+      if(r[2]){n.ref=r[2];n.ver=r[8];n.choice=prev&&prev.ver===r[8]&&prev.choice||'';}
+      else if(r[9])n.cardId=r[9];
       for(var f in patch)n[f]=patch[f];
       if(n.text||n.choice)notes[key]=n;else delete notes[key];
       sendMsg.textContent='';mark();bar();save(function(){if(prev)notes[key]=prev;else delete notes[key];mark();bar();});
     }
     function card(r,k){
-      var key=r[2]||k+'\\n'+r[0];
+      var key=r[2]||k+'\\n'+(r[9]||r[0]);
       // Folded until tapped open, which shows it whole.
       var d=document.createElement('div');d.className='card fold';d.style.borderLeftColor=colors[k];
       var t=document.createElement('div');t.className='tt';t.style.fontWeight='600';t.textContent=r[0];
@@ -944,7 +947,7 @@ export async function lock(file, prefix = 'kanban') {
       // No pid yet is a run between its two steps, unless that has lasted 30 seconds.
       const old = Date.now() - ((await stat(dir).catch(() => null))?.mtimeMs ?? Date.now()) > 30000;
       if (pid ? !alive(pid) : old) { await rm(dir, { recursive: true, force: true }); continue; }
-      if (tries >= 200) throw new Error(`${file} is in use by another kanban.mjs (pid ${pid || '?'}); try again`);
+      if (tries >= 200) throw new Error(`${file} is in use by another \`kanban.mjs\`. Try again.`);
       await new Promise(done => setTimeout(done, 50));
     }
   }
@@ -977,13 +980,19 @@ async function main() {
       + '  | answer <card id> [--option 同意建议|不同意|再讲讲] [--text …] [--ver …] [--to WAIT|TODO|HOLD|DONE] | withdraw <card id> | list\n'
       + '  | seen <message id>… | handled <note id>… | rollover\n'
       + '  | (used by the kanban extension) agent sent|result|ack <agent id> [<name>] [--queued] | agent missing <agent id>[:<name>]… | unseen add --msg <message id> --text …\n'
-      + 'ask only for what the user can answer now and work cannot go on without; what waits on another result stays WAIT or TODO.');
+      + 'Use `ask` only for what the user can answer now and work cannot go on without; what waits on another result stays `WAIT` or `TODO`.');
   }
   // The real file, so that a link to it shares its lock and archive.
   values.file = await realpath(values.file);
   const release = await lock(values.file);
   try {
-    await act(values, command, args);
+    for (let tries = 0; ; tries++) {
+      try {
+        return await act(values, command, args);
+      } catch (e) {
+        if (e.code !== 'CHANGED' || tries >= 2) throw e;
+      }
+    }
   } finally {
     await release();
   }
@@ -1002,11 +1011,18 @@ async function act(values, command, args) {
   if (fresh) await save(archiveFile, archive);
   // Cards the user added in Emacs get their ids; messages unseen for a day go.
   const org = dropStale(fillIds(rolled.org, archive));
-  if (org !== read) await save(values.file, org);
+  // Each write goes over only the text this run read, so a save from Emacs in between is not lost: the run starts over.
+  let base = read;
+  const put = async text => {
+    if (await readFile(values.file, 'utf8') !== base) throw Object.assign(new Error(`${values.file} changed while this ran`), { code: 'CHANGED' });
+    await save(values.file, text);
+    base = text;
+  };
+  if (org !== read) await put(org);
   if (count && command !== 'rollover') console.error(`${count} archived`);
   const write = async ({ org: text, projects }) => {
-    if (projects !== undefined) { await save(values.projects, projects); console.error(`projects.org: added an :ID: to ${values.project}`); }
-    await save(values.file, text);
+    if (projects !== undefined) { await save(values.projects, projects); console.error(`added an \`:ID:\` to ${values.project} in \`projects.org\``); }
+    await put(text);
   };
   const projects = () => readFile(values.projects, 'utf8').catch(e => { if (e.code === 'ENOENT') return ''; throw e; });
   if (command === 'list') return console.log(listPending(org));
@@ -1014,7 +1030,7 @@ async function act(values, command, args) {
     const added = ask(org, archive, values, new Date(), values.on ? '' : await projects());
     await write(added);
     console.log(added.id);
-    if (added.similar.length) console.log(`Like questions, decided or pending; do not ask again what is decided:\n${added.similar.map(l => '  ' + l).join('\n')}`);
+    if (added.similar.length) console.log(`Similar questions, decided or pending; do not ask again what is decided:\n${added.similar.map(l => '  ' + l).join('\n')}`);
     return;
   }
   if (command === 'answer') {

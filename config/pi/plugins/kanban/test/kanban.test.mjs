@@ -139,7 +139,7 @@ test('adds a card in its project in state order, with its creation in the LOGBOO
   assert.match(addCard(KANBAN, '', 'TODO', { title: '杂事' }, NOW).org, /\* Others\n\*\* TODO 定期看\n(.*\n){4}\*\* TODO 杂事\n/);
   assert.throws(() => addCard(KANBAN, '', 'NEXT', { title: 'a' }, NOW), /`card add` takes `WAIT`, `TODO`, or `HOLD`\./);
   assert.throws(() => addCard(KANBAN, '', 'TODO', { title: 'DONE a' }, NOW), /`--title` cannot start with/);
-  assert.throws(() => addCard(KANBAN, '', 'TODO', { title: 'a', project: '没有' }, NOW, PROJECTS), /No project named 没有 in projects\.org/);
+  assert.throws(() => addCard(KANBAN, '', 'TODO', { title: 'a', project: '没有' }, NOW, PROJECTS), /No project named 没有 in `projects\.org`/);
   assert.throws(() => addCard(KANBAN, '', 'TODO', { title: 'a', scheduled: '2026-02-30' }, NOW), /`--scheduled` takes a date/);
 });
 
@@ -158,6 +158,11 @@ test('changes a card: progress, state with a LOGBOOK line and its new place, day
   assert.deepEqual(order(elsewhere).slice(0, 4), ['NEXT:BotFather', 'WAIT:桥补 显示', 'TODO:只有事', 'TODO:定期看']);
   assert.throws(() => setCard(KANBAN, 'C9', {}, NOW), /No open card: C9\. Use `card list` for the open cards\./);
   assert.throws(() => setCard(KANBAN, 'C261224-2', { state: 'NEXT' }, NOW), /`--state` takes/);
+  for (const change of [{ state: 'WAIT' }, { done: true }, { cancel: true }]) assert.throws(() => setCard(KANBAN, 'C261224-1', change, NOW), /C261224-1 has a pending question\. Use `answer` or `withdraw` first\./);
+  assert.equal(card(setCard(KANBAN, 'C261224-1', { progress: '等着' }, NOW).org, 'C261224-1').keyword, 'NEXT');
+  const tagged = KANBAN.replace('* [[id:AAAA-1111][pi-domo]]\n', '* [[id:AAAA-1111][pi-domo]] :work:\n');
+  const kept = setCard(tagged, 'C261224-3', { state: 'WAIT' }, NOW).org;
+  assert.deepEqual([card(kept, 'C261224-3').section, kept.match(/^\* /gm).length], ['[[id:AAAA-1111][pi-domo]]', 3]);
 });
 
 test('asks on a card (it turns NEXT) or on a new one, then takes the answer into the LOGBOOK and returns the card', () => {
@@ -178,7 +183,7 @@ test('asks on a card (it turns NEXT) or on a new one, then takes the answer into
   assert.throws(() => answer(KANBAN, 'C261224-1', { option: '同意建议', ver: 'deadbeef' }, NOW), /The question on C261224-1 changed after the picture went out\. Send the board again\./);
   assert.throws(() => answer(KANBAN, 'C261224-2', { option: '不同意' }, NOW), /No pending question on C261224-2/);
   assert.throws(() => answer(KANBAN, 'C261224-1', {}, NOW), /`--option` or `--text` is required for `answer`\./);
-  assert.throws(() => ask(KANBAN, '', { on: 'C261224-2', ask: 'x' }, NOW), /`--recommend` and `--unverified` are required for `ask`\. Use 无/);
+  assert.throws(() => ask(KANBAN, '', { on: 'C261224-2', ask: 'x' }, NOW), /`--recommend` and `--unverified` are required for `ask`\. Use `无`/);
   const back = withdraw(KANBAN, 'C261224-1', NOW);
   assert.deepEqual([card(back, 'C261224-1').keyword, logOf(card(back, 'C261224-1'))[0].note], ['WAIT', ['撤回：贴不贴 </script><b>']]);
   assert.equal(listPending(KANBAN), 'C261224-1  贴不贴 </script><b>  建议：贴');
@@ -210,6 +215,8 @@ test('moves a helper\'s card by its events: work handed out, a result handed bac
   assert.equal(titleOf(agentEvent(two, 'result', 'abcdef12', '', {}, at(11))), '甲');
   assert.equal(titleOf(agentEvent(two, 'result', 'abcdef12-9999-0000', '', {}, at(11))), '乙');
   assert.equal(agentEvent(two, 'result', 'abcdef', '', {}, at(11)), two);
+  const named = addCard(addCard(KANBAN, '', 'WAIT', { title: '名字', agent: 'review' }, at(10)).org, '', 'WAIT', { title: '全号', agent: 'ffff0000-1111' }, at(10)).org;
+  assert.equal(titleOf(agentEvent(named, 'result', 'ffff0000-1111', 'review', {}, at(11))), '全号');
 });
 
 test('lists messages to the user that may have gone unseen, until the user says they saw them', () => {
@@ -258,11 +265,11 @@ test('renders the tabs from the states, days, and results, with each card\'s pro
   assert.deepEqual(Object.keys(data), ['等你', '在做', '等我', '排队', '到日子', '以后再说', '今天做完', '已定', '历史']);
   assert.deepEqual(data['等你'], [['做不做', '', 'C261224-3', '做', '无', '', false, 'pi-domo', versionOf(card(asked, 'C261224-3'))]]);
   assert.deepEqual(data['在做'].map(r => r[0]), ['桥补 显示', 'BotFather']);
-  assert.deepEqual(data['等我'], [['跑 pd', '', '', '', '', '45 分钟前交回', true, 'pi-domo']]);
+  assert.deepEqual(data['等我'], [['跑 pd', '', '', '', '', '45 分钟前交回', true, 'pi-domo', '', 'C261224-7']]);
   assert.deepEqual(data['排队'], []);
-  assert.deepEqual(data['到日子'], [['定期看', '12-31 再看', '', '', '', '', false, '其他']]);
+  assert.deepEqual(data['到日子'], [['定期看', '12-31 再看', '', '', '', '', false, '其他', '', 'C261224-6']]);
   assert.deepEqual(data['以后再说'].map(r => r[0]), ['以后']);
-  assert.deepEqual(data['今天做完'], [['收尾', '好了', '', '', '', '', false, 'pi-domo']]);
+  assert.deepEqual(data['今天做完'], [['收尾', '好了', '', '', '', '', false, 'pi-domo', '', 'C261224-5']]);
   assert.deepEqual(data['已定'], [['BotFather', '不同意；先别', '', '', '', '', false, 'pi-domo']]);
   assert.deepEqual(data['历史'], [['2026-12-23', [['迁移', '删了']]], ['2026-12-22', [['旧事', '']]]]);
   assert.deepEqual(dataOf(renderBoard(KANBAN, '', new Date(2027, 0, 2)))['排队'].map(r => r.slice(0, 2)), [['只有事', ''], ['定期看', '12-31 到日子了']]);
@@ -276,7 +283,8 @@ test('keeps card notes in the visual\'s saved state, a pick carrying the questio
   const script = scriptOf(renderBoard(KANBAN));
   assert.doesNotThrow(() => new Function(script));
   assert.match(script, /var handled=\["m1-1","m1-2"\];/);
-  assert.match(script, /if\(r\[2\]\)\{n\.ref=r\[2\];n\.ver=r\[8\];n\.choice=prev&&prev\.choice\|\|'';\}/);
+  assert.ok(script.includes("if(r[2]){n.ref=r[2];n.ver=r[8];n.choice=prev&&prev.ver===r[8]&&prev.choice||'';}\n      else if(r[9])n.cardId=r[9];"));
+  assert.ok(script.includes("var key=r[2]||k+'\\n'+(r[9]||r[0]);"));
   assert.match(script, /setWidgetState\(\{modelContent:all\.length\?\{board_notes:all\}:null\}\)/);
   assert.equal(script.match(/sendFollowUpMessage\(/g).length, 1);
   assert.ok(script.includes("g.textContent=r[7]+' · '+data[cur].filter"));

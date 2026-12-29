@@ -915,7 +915,7 @@ async function act(values, command, args) {
 if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
   // After the move to the kanban plugin, relay.org is gone: say so rather than start a new one.
   main().catch(e => {
-    console.error(e.code === 'ENOENT' && existsSync(join(dirname(FILE), 'kanban.org')) ? 'relay.org has moved to kanban.org; the kanban plugin takes over once the session restarts.' : e.message);
+    console.error(e.code === 'ENOENT' && existsSync(join(dirname(FILE), 'kanban.org')) ? '`relay.org` has moved to `kanban.org`; the kanban plugin takes over once the session restarts.' : e.message);
     process.exit(1);
   });
 }

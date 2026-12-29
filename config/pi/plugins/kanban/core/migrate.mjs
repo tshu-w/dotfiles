@@ -23,11 +23,12 @@ const prop = (k, v) => `${`:${k}:`.padEnd(10)} ${v}`;
 // The project a card goes under by default: pi-domo for the cards tagged pd or about Domo itself, else Others.
 const projectOf = c => c.tags.includes('pd') || /^(pi-)?domo/i.test(c.title) ? 'pi-domo' : 'Others';
 
-// A card's lines other than its heading, planning, and drawers, as they were.
+// A card's lines other than its heading, planning, and drawers, as they were; its child headings whole.
 function rest(lines, c) {
   const out = [];
-  let drawer = false;
+  let drawer = false, child = false;
   lines.slice(c.start + 1, c.end).forEach((l, j) => {
+    if (child || /^\*+\s/.test(l)) { child = true; out.push(l); return; }
     if (drawer) { if (/^\s*:END:\s*$/i.test(l)) drawer = false; return; }
     if (/^\s*:(PROPERTIES|LOGBOOK):\s*$/i.test(l)) { drawer = true; return; }
     if (j === 0 && c.planning) return;
@@ -59,16 +60,20 @@ function card(lines, c, from, map = {}) {
   if (map.state) keyword = map.state;
   if (map.scheduled) scheduled = orgStamp(orgDate(map.scheduled), false);
   const closed = keyword === 'DONE' || keyword === 'CXLD' ? c.closed || inner(p.FINISHED) : '';
+  // DEADLINE, which the old board never wrote, stays as the user set it.
+  const deadline = c.planning ? /DEADLINE:\s*(<[^>]+>)/.exec(lines[c.start + 1])?.[1] ?? '' : '';
+  // The project tags (pd, roam) gave the card its project; others stay.
+  const tags = c.tags.filter(t => !['pd', 'roam'].includes(t));
   const props = [['ID', p.CARD], ['PROGRESS', p.STATUS], ['AGENT', p.AGENT], ['RETURNED', p.RESULT],
     ...(keyword === 'NEXT' ? [['ASK', c.title], ['RECOMMEND', p.RECOMMEND], ['UNVERIFIED', p.UNVERIFIED]] : []),
     ...Object.entries(p).filter(([k]) => !DROP.has(k) && !['ID', 'AGENT'].includes(k) && !k.startsWith('ARCHIVE_')),
     ...Object.entries(p).filter(([k]) => k.startsWith('ARCHIVE_') && k !== 'ARCHIVE_TODO'),
     ...(p.ARCHIVE_OLPATH ? [['ARCHIVE_TODO', keyword]] : [])].filter(([, v]) => v);
   const log = asked ? questionLog(c) : c.log;
-  const planning = [closed && `CLOSED: [${closed}]`, scheduled && `SCHEDULED: <${scheduled}>`].filter(Boolean).join(' ');
+  const planning = [closed && `CLOSED: [${closed}]`, deadline && `DEADLINE: ${deadline}`, scheduled && `SCHEDULED: <${scheduled}>`].filter(Boolean).join(' ');
   return {
     keyword, project: map.project ?? projectOf(c), scheduled,
-    lines: [`${'*'.repeat(c.level)} ${keyword} ${c.title}`, ...(planning ? [planning] : []), ':PROPERTIES:', ...props.map(([k, v]) => prop(k, v)), ':END:',
+    lines: [`${'*'.repeat(c.level)} ${keyword} ${c.title}${tags.length ? ` :${tags.join(':')}:` : ''}`, ...(planning ? [planning] : []), ':PROPERTIES:', ...props.map(([k, v]) => prop(k, v)), ':END:',
       ...(log.length ? [':LOGBOOK:', ...log, ':END:'] : []), ...rest(lines, c)],
   };
 }
@@ -87,7 +92,7 @@ export function migrate({ relay, archive, projects, map = {}, file }, now = new 
     const away = c.section === 'Ask' && (k.keyword === 'DONE' || k.keyword === 'CXLD');
     rows.push([c.props.CARD ?? '', c.section + (c.keyword ? ' ' + c.keyword : ''), k.keyword + (k.scheduled ? ' ' + k.scheduled.slice(5, 10) : ''), k.project, away ? 'archive' : 'kanban', c.title]);
     if (away) {
-      const own = [k.lines[0].slice(1), ...k.lines.slice(1)], at = own.indexOf(':END:');
+      const own = k.lines.map(l => /^\*+\s/.test(l) ? l.slice(1) : l), at = own.indexOf(':END:');
       own.splice(at, 0, ...[['ARCHIVE_TIME', orgStamp(now)], ['ARCHIVE_FILE', '~/Documents/Org/relay.org'], ['ARCHIVE_OLPATH', 'Ask'], ['ARCHIVE_CATEGORY', 'relay'], ['ARCHIVE_TODO', k.keyword]].map(([a, b]) => prop(a, b)));
       filed.push(own.join('\n') + '\n');
       continue;
@@ -101,7 +106,7 @@ export function migrate({ relay, archive, projects, map = {}, file }, now = new 
     let title = name;
     if (name !== 'Others') {
       const found = projectIn(projects, name);
-      if (!found) throw new Error(`No project named ${name} in projects.org; give that card another project in map.json.`);
+      if (!found) throw new Error(`No project named ${name} in \`projects.org\`. Give that card another project in \`map.json\`.`);
       ({ projects } = found);
       title = `[[id:${found.id}][${name}]]`;
     }
@@ -135,7 +140,7 @@ async function main() {
   try {
     const [relay, archive, projects] = await Promise.all([relayFile, relayArchive, projectsFile].map(f => readFile(f, 'utf8')));
     const unknown = Object.keys(map).filter(id => !new RegExp(`^:CARD:\\s+${id}\\s*$`, 'm').test(relay));
-    if (unknown.length) throw new Error(`map.json names cards not in relay.org: ${unknown.join(', ')}`);
+    if (unknown.length) throw new Error(`\`map.json\` names cards not in \`relay.org\`: ${unknown.join(', ')}`);
     const kanbanFile = root ? join(root, 'kanban.org') : join(values.org, 'kanban.org');
     const result = migrate({ relay, archive, projects, map, file: kanbanFile }, now);
     for (const r of result.rows) console.log(r.join(' | '));
@@ -144,9 +149,9 @@ async function main() {
     if (projects !== result.projects) console.log('projects.org: :ID: added to ' + result.rows.map(r => r[3]).filter((p, i, all) => p && p !== 'Others' && all.indexOf(p) === i).join(', '));
     if (!root) return;
     const archiveFile = join(root, 'archive/kanban.org_archive');
-    for (const f of [kanbanFile, archiveFile]) if (existsSync(f)) throw new Error(`${f} exists already; nothing written.`);
+    for (const f of [kanbanFile, archiveFile]) if (existsSync(f)) throw new Error(`${f} already exists; nothing was written.`);
     if (values.apply) {
-      if (existsSync(values.backup) || existsSync(values['state-to'])) throw new Error(`${existsSync(values.backup) ? values.backup : values['state-to']} exists already; nothing written.`);
+      if (existsSync(values.backup) || existsSync(values['state-to'])) throw new Error(`${existsSync(values.backup) ? values.backup : values['state-to']} already exists; nothing was written.`);
       await mkdir(values.backup, { recursive: true });
       await copyFile(projectsFile, join(values.backup, 'projects.org'));
       await cp(values['state-from'], join(values.backup, 'state'), { recursive: true });
