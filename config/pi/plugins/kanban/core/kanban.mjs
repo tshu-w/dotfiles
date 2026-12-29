@@ -23,7 +23,6 @@ const RANK = { NEXT: 0, WAIT: 1, TODO: 2, '': 2, HOLD: 3, DONE: 4, CXLD: 4 };
 const PLANNING = /^\s*(CLOSED|SCHEDULED|DEADLINE):/;
 // Latest archive days embedded in the picture, keeping it well under visualize's 5 MB.
 const HISTORY_DAYS = 30;
-const HISTORY_COLOR = 'light-dark(#7c3aed,#a78bfa)';
 // Every question has the same three answers.
 export const ANSWERS = ['同意建议', '不同意', '再讲讲'];
 
@@ -802,16 +801,14 @@ export function renderBoard(org, archive = '', now = new Date(), { preview = fal
         list.appendChild(row);
       });
     }
-    var hold=${scriptJson(hold)},history=${scriptJson(history)},holdOpen=false;
-    colors['历史']=${scriptJson(HISTORY_COLOR)};
+    var hold=${scriptJson(hold)},history=${scriptJson(history)},holdOpen=false,openDays={};
     var tabs=document.getElementById('tabs'),list=document.getElementById('list'),cur=${scriptJson(defaultTab(data, unseen.length))};
     function draw(){
-      // The four tabs always, each with its count: questions, cards with a helper, queued (less 以后再说), done today;
-      // then 历史, while there is any.
+      // The four tabs always, each with its count: questions, cards with a helper, queued (less 以后再说), done today.
       tabs.innerHTML='';
-      Object.keys(data).concat(history.length?['历史']:[]).forEach(function(k){
+      Object.keys(data).forEach(function(k){
         var b=document.createElement('button');
-        b.textContent=k==='历史'?k:k+' '+data[k].length;
+        b.textContent=k+' '+data[k].length;
         b.style.color=colors[k];
         if(k===cur){b.className='on';b.style.background=colors[k];b.style.borderColor=colors[k];}
         b.onclick=function(){cur=k;draw();};
@@ -819,8 +816,8 @@ export function renderBoard(org, archive = '', now = new Date(), { preview = fal
       });
       list.innerHTML='';
       // A small faint legend of the marks at the bottom right, under 发送, while decision cards show.
-      legend.style.display=cur!=='历史'&&data[cur].some(function(r){return r[2];})?'flex':'none';
-      if(cur!=='历史')data[cur].forEach(function(r){list.appendChild(card(r,cur));});
+      legend.style.display=data[cur].some(function(r){return r[2];})?'flex':'none';
+      if(cur!=='做完')data[cur].forEach(function(r){list.appendChild(card(r,cur));});
       // Under 等你, the messages that may have gone unseen.
       if(cur==='等你'&&openUnseen().length){
         var g=document.createElement('div');g.className='grp mut';g.textContent=UNSEEN;list.appendChild(g);seenRows();
@@ -833,15 +830,18 @@ export function renderBoard(org, archive = '', now = new Date(), { preview = fal
         hold.forEach(function(r){det.appendChild(card(r,'以后再说'));});
         list.appendChild(det);
       }
-      // 历史: one collapsed line per day, then one per item that opens to its progress and decision; days past the first
-      // 7 wait behind 更多.
-      if(cur!=='历史')return;
-      var dets=history.map(function(d,i){
-        var det=document.createElement('details');det.hidden=i>=7;
-        var s=document.createElement('summary');s.textContent=d[0]+' ';
+      // 做完: one folded line per day, today first (its cards whole), then the days before, each item opening to its
+      // progress and decision; days past the first 7 wait behind 更多.
+      if(cur!=='做完')return;
+      var days=(data['做完'].length?[['今天',data['做完']]]:[]).concat(history);
+      var dets=days.map(function(d,i){
+        var det=document.createElement('details');det.hidden=i>=7;det.open=!!openDays[d[0]];
+        det.ontoggle=function(){openDays[d[0]]=det.open;};
+        var s=document.createElement('summary');s.textContent=d[0].replace(/^\d{4}-/,'')+' ';
         var n=document.createElement('span');n.className='mut';n.textContent=d[1].length+' 件';
         s.appendChild(n);det.appendChild(s);
-        d[1].forEach(function(r){
+        if(d[0]==='今天')d[1].forEach(function(r){det.appendChild(card(r,'做完'));});
+        else d[1].forEach(function(r){
           var more=r[1]||r[2];
           var it=document.createElement(more?'details':'div');it.className='it';it.style.borderLeftColor=colors['做完'];
           var t=document.createElement(more?'summary':'div');t.textContent=r[0];it.appendChild(t);
