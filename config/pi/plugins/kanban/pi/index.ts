@@ -35,7 +35,7 @@ const shares = (a: string, b: string, n: number) => {
 // What the App adds to a message from it, invisible.
 // kanban.mjs's options that take no value, and node's options that take one as the next word.
 const FLAGS = new Set(["--preview", "--queued"]);
-const NODE_VALUED = new Set(["-r", "--require", "--import", "--env-file", "--loader"]);
+const NODE_VALUED = new Set(["-r", "--require", "--import", "--env-file", "--env-file-if-exists", "--loader"]);
 // Whether a tool call shows the board: visualize named board, or kanban.mjs run with options only (no command), which
 // renders it. The messages of a run that does are about the picture, not worth listing as unseen.
 export function showsBoard(tool: string, input: { name?: unknown; command?: unknown } | undefined) {
@@ -60,13 +60,33 @@ export function showsBoard(tool: string, input: { name?: unknown; command?: unkn
 }
 // A shell line's commands, each its words: separators are ; & | and a line break, though not inside quotes; a backslash
 // escapes the next character as the shell has it (in double quotes only before " \ $ ` or a line break), and before a
-// line break joins the two lines.
+// line break joins the two lines. A heredoc's body (after << and up to its tag's line) is text, not commands.
 function commandsOf(line: string) {
 	const commands: string[][] = [[]];
 	let word = "", quote = "", has = false;
 	const end = () => { if (has) commands.at(-1)!.push(word); word = ""; has = false; };
+	const heredocs: { tag: string; tabs: boolean }[] = [];
 	for (let i = 0; i < line.length; i++) {
 		const ch = line[i]!;
+		if (!quote && line.startsWith("<<", i) && line[i + 2] !== "<") {
+			end();
+			const m = /^<<(-?)[ \t]*(['"]?)([A-Za-z_][\w.-]*)\2/.exec(line.slice(i));
+			if (m) { heredocs.push({ tag: m[3]!, tabs: m[1] === "-" }); i += m[0].length - 1; continue; }
+		}
+		if (!quote && ch === "\n" && heredocs.length) {
+			// Past each body: the lines up to the one that is its tag (less leading tabs with <<-).
+			for (const { tag, tabs } of heredocs.splice(0)) {
+				while (i < line.length) {
+					const next = line.indexOf("\n", i + 1), body = line.slice(i + 1, next < 0 ? line.length : next);
+					i = next < 0 ? line.length : next;
+					if ((tabs ? body.replace(/^\t+/, "") : body) === tag) break;
+				}
+			}
+			end();
+			if (commands.at(-1)!.length) commands.push([]);
+			i--;
+			continue;
+		}
 		if (ch === "\\" && quote !== "'" && (quote !== "\"" || "\"\\$`\n".includes(line[i + 1] ?? ""))) {
 			if (line[++i] !== "\n") { word += line[i] ?? ""; has = true; }
 			continue;

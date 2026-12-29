@@ -148,6 +148,11 @@ test("showsBoard: visualize named board, or kanban.mjs with options only", () =>
 	assert.ok(showsBoard("bash", { command: "node kanban.\\\nmjs --out /tmp/k.html" }));
 	assert.ok(!showsBoard("bash", { command: "echo node ./kanban.mjs" }));
 	for (const command of ["cd /tmp\nnode ./kanban.mjs", "NODE_NO_WARNINGS=1 node ./kanban.mjs", "node --env-file .env ./kanban.mjs --out /tmp/k.html"]) assert.ok(showsBoard("bash", { command }), command);
+	// A heredoc's body is text; the line after its tag is a command again.
+	assert.ok(!showsBoard("bash", { command: "cat > /tmp/s.sh <<'EOF'\nnode ./kanban.mjs\nEOF\nchmod +x /tmp/s.sh" }));
+	assert.ok(showsBoard("bash", { command: "cat > /tmp/s.sh <<-EOF\n\tnode ./kanban.mjs card list\n\tEOF\nnode ./kanban.mjs --out /tmp/k.html" }));
+	assert.ok(showsBoard("bash", { command: "echo $((1<<2))\nnode ./kanban.mjs" }));
+	assert.ok(showsBoard("bash", { command: "node --env-file-if-exists .env ./kanban.mjs" }));
 	// A render on any line of a script counts.
 	assert.ok(showsBoard("bash", { command: "node ./kanban.mjs --out /tmp/k.html\nnode ./kanban.mjs list" }));
 	assert.ok(showsBoard("bash", { command: "~/.config/pi/plugins/kanban/core/kanban.mjs --out /tmp/k.html" }));
