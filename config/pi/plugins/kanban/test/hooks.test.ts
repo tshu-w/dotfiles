@@ -153,6 +153,8 @@ test("showsBoard: visualize named board, or kanban.mjs with options only", () =>
 	assert.ok(showsBoard("bash", { command: "cat > /tmp/s.sh <<-EOF\n\tnode ./kanban.mjs card list\n\tEOF\nnode ./kanban.mjs --out /tmp/k.html" }));
 	assert.ok(showsBoard("bash", { command: "echo $((1<<2))\nnode ./kanban.mjs" }));
 	assert.ok(showsBoard("bash", { command: "node --env-file-if-exists .env ./kanban.mjs" }));
+	assert.ok(showsBoard("bash", { command: "cat <<< \"hello\"\nnode ./kanban.mjs" }));
+	assert.ok(showsBoard("bash", { command: "bits=10\nsize=$((1 << bits))\nnode ./kanban.mjs" }));
 	// A render on any line of a script counts.
 	assert.ok(showsBoard("bash", { command: "node ./kanban.mjs --out /tmp/k.html\nnode ./kanban.mjs list" }));
 	assert.ok(showsBoard("bash", { command: "~/.config/pi/plugins/kanban/core/kanban.mjs --out /tmp/k.html" }));

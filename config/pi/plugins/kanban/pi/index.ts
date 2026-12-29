@@ -66,9 +66,15 @@ function commandsOf(line: string) {
 	let word = "", quote = "", has = false;
 	const end = () => { if (has) commands.at(-1)!.push(word); word = ""; has = false; };
 	const heredocs: { tag: string; tabs: boolean }[] = [];
+	// How deep in $(( … )), where << shifts.
+	let arith = 0;
 	for (let i = 0; i < line.length; i++) {
 		const ch = line[i]!;
-		if (!quote && line.startsWith("<<", i) && line[i + 2] !== "<") {
+		if (!quote && line.startsWith("$((", i)) arith++;
+		if (!quote && arith && line.startsWith("))", i)) arith--;
+		// <<< is a here-string, whole.
+		if (!quote && line.startsWith("<<<", i)) { end(); i += 2; continue; }
+		if (!quote && !arith && line.startsWith("<<", i)) {
 			end();
 			const m = /^<<(-?)[ \t]*(['"]?)([A-Za-z_][\w.-]*)\2/.exec(line.slice(i));
 			if (m) { heredocs.push({ tag: m[3]!, tabs: m[1] === "-" }); i += m[0].length - 1; continue; }
