@@ -629,7 +629,9 @@ export function renderBoard(org, archive = '', now = new Date()) {
   const unseen = cards.filter(c => c.section === 'Unseen' && c.props.MSG).map(c => [c.props.MSG, sentAt(c.props.SENT ?? '', now), gist(c.title)]);
   // 历史: the archived DONE cards by the day they closed, newest first, labelled by the old board's day when kept.
   const days = {}, labels = {};
-  for (const c of parseOrg(archive, 0).cards) {
+  // A card archived more than once counts by its latest copy.
+  const last = new Map(parseOrg(archive, 0).cards.filter(c => c.level === 1).map(c => [c.props.ID ?? c, c]));
+  for (const c of last.values()) {
     // The old board's question cards, each answered on its own, stay out.
     if (c.keyword !== 'DONE' || !c.closed || c.props.ARCHIVE_OLPATH === 'Ask') continue;
     const day = c.closed.slice(0, 10);
@@ -707,7 +709,7 @@ export function renderBoard(org, archive = '', now = new Date()) {
     var saved=window.openai&&window.openai.widgetState&&window.openai.widgetState.modelContent,done=false;
     // A note on a question counts only for the version it was written on, and only while the question is pending.
     var vers={};Object.keys(data).forEach(function(k){if(k!=='历史')data[k].forEach(function(r){if(r[2])vers[r[2]]=r[8];});});
-    (saved&&saved.board_notes||[]).forEach(function(n){if(n.ref&&vers[n.ref]!==n.ver)done=true;else if(handled.indexOf(n.id)<0)notes[n.seen?'seen\\n'+n.seen:n.ref||n.tab+'\\n'+(n.cardId||n.card)]=n;else done=true;});
+    (saved&&saved.board_notes||[]).forEach(function(n){if(n.ref&&(!(n.ref in vers)||vers[n.ref]!==n.ver))done=true;else if(handled.indexOf(n.id)<0)notes[n.seen?'seen\\n'+n.seen:n.ref||n.tab+'\\n'+(n.cardId||n.card)]=n;else done=true;});
     // A save the host refuses (no persistence, over 16 KiB) is undone and shown as 批注存不住.
     function save(undo){
       var all=Object.keys(notes).map(function(key){return notes[key];});
@@ -1008,16 +1010,17 @@ async function act(values, command, args) {
   const kept = await readFile(archiveFile, 'utf8').catch(e => { if (e.code === 'ENOENT') return ''; throw e; });
   // Every command archives first what closed before today, so no one has to remember to; nothing to do writes nothing.
   // The archive is written first: a failure leaves the cards in kanban.org rather than nowhere.
-  // A card already in the archive as it is now (an earlier run that stopped between the two writes) is not added again;
-  // one changed since gets a newer copy.
+  // Cards the user added in Emacs get their ids first, so every archived card has one. A card whose latest archived copy
+  // is as it is now (an earlier run that stopped between the two writes) is not added again; one changed since gets a
+  // newer copy.
   const same = text => text.replace(/^:ARCHIVE_TIME:.*\n/m, '').replace(/\n+$/, '');
-  const keptLines = kept.split('\n'), rolled = rollover(read), count = rolled.entries.length;
-  const have = new Set(parseOrg(kept, 0).cards.filter(c => c.level === 1).map(c => same(keptLines.slice(c.start, c.end).join('\n'))));
-  const fresh = rolled.entries.filter(e => !have.has(same(e.text))).map(e => e.text).join('\n');
+  const keptLines = kept.split('\n'), rolled = rollover(fillIds(read, kept)), count = rolled.entries.length, latest = new Map();
+  for (const c of parseOrg(kept, 0).cards) if (c.level === 1 && c.props.ID) latest.set(c.props.ID, same(keptLines.slice(c.start, c.end).join('\n')));
+  const fresh = rolled.entries.filter(e => latest.get(e.id) !== same(e.text)).map(e => e.text).join('\n');
   const archive = fresh ? (kept ? kept.replace(/\n*$/, '\n\n') : `#    -*- mode: org -*-\n\n\nArchived entries from file ${values.file}\n\n\n`) + fresh : kept;
   if (fresh) await save(archiveFile, archive);
-  // Cards the user added in Emacs get their ids; messages unseen for a day go.
-  const org = dropStale(fillIds(rolled.org, archive));
+  // Messages unseen for a day go.
+  const org = dropStale(rolled.org);
   // Each write goes over only the text this run read, so a save from Emacs in between is not lost: the run starts over.
   let base = read;
   const unchanged = (file, text) => async () => {

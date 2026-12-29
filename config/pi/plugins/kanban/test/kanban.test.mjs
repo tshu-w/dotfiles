@@ -291,7 +291,7 @@ test('keeps card notes in the visual\'s saved state, a pick carrying the questio
   assert.ok(script.includes("g.textContent=r[7]+' · '+data[cur].filter"));
   assert.ok(script.includes("if(!data[k].length&&k!=='等你'&&k!=='在做'&&k!==cur)return;"));
   assert.match(script, /d\.className='card fold'/);
-  assert.ok(script.includes("if(n.ref&&vers[n.ref]!==n.ver)done=true;"));
+  assert.ok(script.includes("if(n.ref&&(!(n.ref in vers)||vers[n.ref]!==n.ver))done=true;"));
   assert.doesNotMatch(script, /fetch\(|XMLHttpRequest|WebSocket|localStorage/);
   assert.equal(replyPrompt([{ card: '推不推 </script>', choice: '同意建议', text: '' }, { card: '标签', choice: '', text: '先放着\n再说' }]), '✓ 推不推 </script>\n· 标签：先放着 再说');
   const html = renderBoard(KANBAN);
@@ -382,6 +382,12 @@ test('writes one command at a time, keeps the file\'s mode and link, and archive
     writeFileSync(file, KANBAN.replace('128f5559', '128f5559').replace(':PROGRESS: 好了\n', ':PROGRESS: 好了，又补一句\n'));
     execFileSync(process.execPath, [SCRIPT, '--file', file, 'list'], { encoding: 'utf8', stdio: 'pipe' });
     assert.deepEqual(parseOrg(readFileSync(join(dir, 'archive/kanban.org_archive'), 'utf8'), 0).cards.filter(c => c.props.ID === 'C261224-5').map(c => c.props.PROGRESS), ['好了', '好了，又补一句']);
+    writeFileSync(file, KANBAN.replace('* Others\n', '* Others\n** DONE 手写的\nCLOSED: [2026-12-24 Thu 10:00]\n'));
+    execFileSync(process.execPath, [SCRIPT, '--file', file, 'list'], { encoding: 'utf8', stdio: 'pipe' });
+    const archived = readFileSync(join(dir, 'archive/kanban.org_archive'), 'utf8');
+    assert.deepEqual(parseOrg(archived, 0).cards.filter(c => c.props.ID === 'C261224-5').map(c => c.props.PROGRESS), ['好了', '好了，又补一句', '好了']);
+    assert.match(parseOrg(archived, 0).cards.find(c => c.title === '手写的').props.ID, /^C\d{6}-\d+$/);
+    assert.deepEqual(dataOf(renderBoard('', archived, NOW))['历史'][0][1].map(r => r.join('|')).sort(), ['手写的|', '收尾|好了']);
     assert.ok(!existsSync(join(dir, 'kanban.org.tmp')));
   } finally {
     rmSync(dir, { recursive: true, force: true });
