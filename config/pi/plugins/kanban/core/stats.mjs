@@ -4,7 +4,7 @@
 // median and the longest few: `stats.mjs [--file <kanban.org>]`.
 import { readFile, realpath } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
-import { FILE, archivePath, lock, logOf, orgDate, parseOrg } from './kanban.mjs';
+import { FILE, archivePath, archivedCards, lock, logOf, orgDate, parseOrg } from './kanban.mjs';
 
 const { values } = parseArgs({ options: { file: { type: 'string', default: FILE } } });
 // The real file and its archive, read together under kanban.mjs's lock so that an archiving run is not caught halfway.
@@ -16,10 +16,7 @@ try {
 } finally {
   await release();
 }
-// One per card, kanban.org's copy first, then the archive's latest: a card can be in both after a run that died between
-// its two writes, and archived more than once when changed since.
-const seen = new Set();
-const cards = [...parseOrg(org).cards, ...parseOrg(archive, 0).cards.reverse()].filter(c => c.props.ID && !seen.has(c.props.ID) && seen.add(c.props.ID));
+const cards = [...parseOrg(org).cards, ...archivedCards(archive, org)].filter(c => c.props.ID);
 const asked = [], decided = [];
 for (const c of cards) {
   // The LOGBOOK is newest first: each turn to NEXT, and the decision that ended it, if any.

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  ackCard, addCard, addUnseen, agentEvent, answer, archivePath, ask, defaultTab, dropStale, escapeHtml, fillIds, gist, listCards, listPending, logOf,
+  ackCard, addCard, addUnseen, archivedCards, agentEvent, answer, archivePath, ask, defaultTab, dropStale, escapeHtml, fillIds, gist, listCards, listPending, logOf,
   markHandled, markSeen, missingCards, orgStamp, parseOrg, projectIn, renderBoard, replyPrompt, rollover, setCard, similar, versionOf, withdraw,
 } from '../core/kanban.mjs';
 
@@ -298,6 +298,15 @@ test('keeps card notes in the visual\'s saved state, a pick carrying the questio
   assert.equal(html.match(/<\/script>/g).length, 1);
   assert.match(html, /\\u003c\/script>\\u003cb>/);
   assert.equal(escapeHtml(`<a href="x">&'`), '&lt;a href=&quot;x&quot;&gt;&amp;&#39;');
+});
+
+test('reads the archive by each card\'s latest copy, less the cards kanban.org has again', () => {
+  const v1 = answer(KANBAN, 'C261224-1', { option: '不同意', text: '旧决定', to: 'DONE' }, at(10));
+  const v2 = answer(KANBAN, 'C261224-1', { option: '不同意', text: '新决定', to: 'DONE' }, at(11));
+  const archive = rollover(v1, new Date(2026, 11, 25)).archived + '\n' + rollover(v2, new Date(2026, 11, 25)).archived;
+  assert.deepEqual(archivedCards(archive).filter(c => c.props.ID === 'C261224-1').map(c => logOf(c)[0].note.at(-1)), ['原话「新决定」']);
+  assert.deepEqual(archivedCards(archive, KANBAN).map(c => c.props.ID), []);
+  assert.deepEqual(dataOf(renderBoard('', archive, at(12)))['已定'].map(r => r[1]), ['不同意；新决定']);
 });
 
 test('handled note ids keep the latest 50', () => {

@@ -351,7 +351,7 @@ const before = card => logOf(card).find(e => e.to === 'NEXT')?.from || 'TODO';
 export function ask(org, archive, { on, title, project, ask: question, recommend, unverified, note = '', agent = '' }, now = new Date(), projects = '') {
   const missing = [...(on ? [] : [['--title', title]]), ['--ask', question], ['--recommend', recommend], ['--unverified', unverified]].filter(([, v]) => !v?.trim()).map(([k]) => `\`${k}\``);
   if (missing.length) throw new Error(`${missing.length > 1 ? `${missing.slice(0, -1).join(', ')}${missing.length > 2 ? ',' : ''} and ${missing.at(-1)} are` : `${missing[0]} is`} required for \`ask\`.${missing.includes('`--unverified`') ? ' Use `无` when nothing is unverified.' : ''}`);
-  const seen = [...parseOrg(org).cards, ...parseOrg(archive, 0).cards].flatMap(c => [
+  const seen = [...parseOrg(org).cards, ...archivedCards(archive, org)].flatMap(c => [
     ...(c.keyword === 'NEXT' && similar(c.props.ASK ?? '', question) ? [`等你 ${c.props.ID ?? ''} | ${c.props.ASK}`] : []),
     ...logOf(c).filter(e => e.from === 'NEXT' && e.note.some(n => n.startsWith('问：') && similar(n.slice(2), question)))
       .map(e => `${e.ts.slice(0, 10)} 已定 | ${e.note.find(n => n.startsWith('问：')).slice(2)} | ${(e.note.find(n => n.startsWith('定了：')) ?? '').slice(3)}`),
@@ -549,6 +549,15 @@ export function rollover(org, now = new Date()) {
   return { org: lines.join('\n'), archived: out.map(e => e.text).join('\n'), entries: out };
 }
 
+/**
+ * The cards of kanban.org's archive, each by its latest copy, less those kanban.org (`org`) has again: a card archived
+ * more than once keeps its newest, and one in both (a run stopped between its two writes) counts where it is open.
+ */
+export function archivedCards(archive, org = '') {
+  const open = new Set(parseOrg(org).cards.map(c => c.props.ID).filter(Boolean));
+  return [...new Map(parseOrg(archive, 0).cards.filter(c => c.level === 1).map(c => [c.props.ID ?? c, c])).values()].filter(c => !open.has(c.props.ID));
+}
+
 /** Where kanban.org archives to: its `#+ARCHIVE:` location, else Org's default beside it. */
 export const archivePath = (file, org) => join(dirname(file), (parseOrg(org).keywords.ARCHIVE ?? '%s_archive::').split('::')[0].replace('%s', basename(file)));
 
@@ -622,16 +631,14 @@ export function renderBoard(org, archive = '', now = new Date()) {
     colors[tab] = color;
   }
   // 已定: the questions answered today, each with what was decided; the archive holds today's only from a migration.
-  data['已定'] = [...open, ...parseOrg(archive, 0).cards].flatMap(c => logOf(c).filter(e => e.from === 'NEXT' && e.ts.slice(0, 10) === today && e.note.some(n => n.startsWith('定了：')))
+  data['已定'] = [...open, ...archivedCards(archive, org)].flatMap(c => logOf(c).filter(e => e.from === 'NEXT' && e.ts.slice(0, 10) === today && e.note.some(n => n.startsWith('定了：')))
     .map(e => [c.title, e.note.find(n => n.startsWith('定了：')).slice(3), '', '', '', '', false, c.level === 2 ? label(c.section) : '']));
   colors['已定'] = GRAY;
   // Messages to the user that may have gone unseen: [message id, when sent, first line].
   const unseen = cards.filter(c => c.section === 'Unseen' && c.props.MSG).map(c => [c.props.MSG, sentAt(c.props.SENT ?? '', now), gist(c.title)]);
   // 历史: the archived DONE cards by the day they closed, newest first, labelled by the old board's day when kept.
   const days = {}, labels = {};
-  // A card archived more than once counts by its latest copy.
-  const last = new Map(parseOrg(archive, 0).cards.filter(c => c.level === 1).map(c => [c.props.ID ?? c, c]));
-  for (const c of last.values()) {
+  for (const c of archivedCards(archive)) {
     // The old board's question cards, each answered on its own, stay out.
     if (c.keyword !== 'DONE' || !c.closed || c.props.ARCHIVE_OLPATH === 'Ask') continue;
     const day = c.closed.slice(0, 10);
@@ -1008,19 +1015,6 @@ async function act(values, command, args) {
   const [verb, id] = args;
   const read = await readFile(values.file, 'utf8'), archiveFile = archivePath(values.file, read);
   const kept = await readFile(archiveFile, 'utf8').catch(e => { if (e.code === 'ENOENT') return ''; throw e; });
-  // Every command archives first what closed before today, so no one has to remember to; nothing to do writes nothing.
-  // The archive is written first: a failure leaves the cards in kanban.org rather than nowhere.
-  // Cards the user added in Emacs get their ids first, so every archived card has one. A card whose latest archived copy
-  // is as it is now (an earlier run that stopped between the two writes) is not added again; one changed since gets a
-  // newer copy.
-  const same = text => text.replace(/^:ARCHIVE_TIME:.*\n/m, '').replace(/\n+$/, '');
-  const keptLines = kept.split('\n'), rolled = rollover(fillIds(read, kept)), count = rolled.entries.length, latest = new Map();
-  for (const c of parseOrg(kept, 0).cards) if (c.level === 1 && c.props.ID) latest.set(c.props.ID, same(keptLines.slice(c.start, c.end).join('\n')));
-  const fresh = rolled.entries.filter(e => latest.get(e.id) !== same(e.text)).map(e => e.text).join('\n');
-  const archive = fresh ? (kept ? kept.replace(/\n*$/, '\n\n') : `#    -*- mode: org -*-\n\n\nArchived entries from file ${values.file}\n\n\n`) + fresh : kept;
-  if (fresh) await save(archiveFile, archive);
-  // Messages unseen for a day go.
-  const org = dropStale(rolled.org);
   // Each write goes over only the text this run read, so a save from Emacs in between is not lost: the run starts over.
   let base = read;
   const unchanged = (file, text) => async () => {
@@ -1030,7 +1024,23 @@ async function act(values, command, args) {
     await save(values.file, text, unchanged(values.file, base));
     base = text;
   };
-  if (org !== read) await put(org);
+  // Cards the user added in Emacs get their ids first, written before anything else, so every archived card has one
+  // and a run that starts over gives them the same.
+  const withIds = fillIds(read, kept);
+  if (withIds !== read) await put(withIds);
+  // Every command archives first what closed before today, so no one has to remember to; nothing to do writes nothing.
+  // The archive is written first: a failure leaves the cards in kanban.org rather than nowhere. A card whose latest
+  // archived copy is as it is now (an earlier run that stopped between the two writes) is not added again; one changed
+  // since gets a newer copy.
+  const same = text => text.replace(/^:ARCHIVE_TIME:.*\n/m, '').replace(/\n+$/, '');
+  const keptLines = kept.split('\n'), rolled = rollover(withIds), count = rolled.entries.length, latest = new Map();
+  for (const c of parseOrg(kept, 0).cards) if (c.level === 1 && c.props.ID) latest.set(c.props.ID, same(keptLines.slice(c.start, c.end).join('\n')));
+  const fresh = rolled.entries.filter(e => latest.get(e.id) !== same(e.text)).map(e => e.text).join('\n');
+  const archive = fresh ? (kept ? kept.replace(/\n*$/, '\n\n') : `#    -*- mode: org -*-\n\n\nArchived entries from file ${values.file}\n\n\n`) + fresh : kept;
+  if (fresh) await save(archiveFile, archive);
+  // Messages unseen for a day go.
+  const org = dropStale(rolled.org);
+  if (org !== base) await put(org);
   if (count && command !== 'rollover') console.error(`${count} archived`);
   const write = async ({ org: text, projects }) => {
     if (projects !== undefined) { await save(values.projects, projects, unchanged(values.projects, projectsRead)); console.error(`added an \`:ID:\` to ${values.project} in \`projects.org\``); }
