@@ -33,17 +33,20 @@ const shares = (a: string, b: string, n: number) => {
 	return false;
 };
 // What the App adds to a message from it, invisible.
-// kanban.mjs's options that take no value.
+// kanban.mjs's options that take no value, and node's options that take one as the next word.
 const FLAGS = new Set(["--preview", "--queued"]);
+const NODE_VALUED = new Set(["-r", "--require", "--import", "--env-file", "--loader"]);
 // Whether a tool call shows the board: visualize named board, or kanban.mjs run with options only (no command), which
 // renders it. The messages of a run that does are about the picture, not worth listing as unseen.
 export function showsBoard(tool: string, input: { name?: unknown; command?: unknown } | undefined) {
 	if (tool === "visualize") return input?.name === "board";
 	if (tool !== "bash" || typeof input?.command !== "string") return false;
 	return commandsOf(input.command).some(words => {
-		// kanban.mjs as the script run: the command itself, or node's first word past its own options.
+		// kanban.mjs as the script run: the command itself (past any NAME=value before it), or node's first word past its
+		// own options and their values.
 		let at = 0;
-		if (/(^|\/)node$/.test(words[0] ?? "")) do at++; while (words[at]?.startsWith("-"));
+		while (/^\w+=/.test(words[at] ?? "")) at++;
+		if (/(^|\/)node$/.test(words[at] ?? "")) do at += NODE_VALUED.has(words[at]!) ? 2 : 1; while (words[at]?.startsWith("-"));
 		if (!/kanban\.mjs$/.test(words[at] ?? "")) return false;
 		for (let i = at + 1; i < words.length; i++) {
 			const w = words[i]!;
@@ -55,9 +58,9 @@ export function showsBoard(tool: string, input: { name?: unknown; command?: unkn
 		return true;
 	});
 }
-// A shell line's commands, each its words, quotes kept together and separators (; & |) inside them not splitting; a
-// backslash escapes the next character, as the shell has it (in double quotes only before " \ $ ` or a line break),
-// and before a line break joins the two lines.
+// A shell line's commands, each its words: separators are ; & | and a line break, though not inside quotes; a backslash
+// escapes the next character as the shell has it (in double quotes only before " \ $ ` or a line break), and before a
+// line break joins the two lines.
 function commandsOf(line: string) {
 	const commands: string[][] = [[]];
 	let word = "", quote = "", has = false;
@@ -70,8 +73,8 @@ function commandsOf(line: string) {
 		}
 		if (quote) { if (ch === quote) quote = ""; else word += ch; continue; }
 		if (ch === "'" || ch === "\"") { quote = ch; has = true; }
+		else if (";&|\n".includes(ch)) { end(); if (commands.at(-1)!.length) commands.push([]); }
 		else if (/\s/.test(ch)) end();
-		else if (";&|".includes(ch)) { end(); if (commands.at(-1)!.length) commands.push([]); }
 		else { word += ch; has = true; }
 	}
 	end();

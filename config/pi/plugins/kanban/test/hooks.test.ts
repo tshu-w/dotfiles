@@ -147,6 +147,9 @@ test("showsBoard: visualize named board, or kanban.mjs with options only", () =>
 	assert.ok(showsBoard("bash", { command: "node --no-warnings ./kanban.mjs" }));
 	assert.ok(showsBoard("bash", { command: "node kanban.\\\nmjs --out /tmp/k.html" }));
 	assert.ok(!showsBoard("bash", { command: "echo node ./kanban.mjs" }));
+	for (const command of ["cd /tmp\nnode ./kanban.mjs", "NODE_NO_WARNINGS=1 node ./kanban.mjs", "node --env-file .env ./kanban.mjs --out /tmp/k.html"]) assert.ok(showsBoard("bash", { command }), command);
+	// A render on any line of a script counts.
+	assert.ok(showsBoard("bash", { command: "node ./kanban.mjs --out /tmp/k.html\nnode ./kanban.mjs list" }));
 	assert.ok(showsBoard("bash", { command: "~/.config/pi/plugins/kanban/core/kanban.mjs --out /tmp/k.html" }));
 	assert.ok(showsBoard("bash", { command: "echo 'x;y' && node kanban.mjs --out \"/tmp/a b.html\"" }));
 });
