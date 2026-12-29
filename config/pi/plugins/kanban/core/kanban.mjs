@@ -480,12 +480,13 @@ export function ackCard(org, id, now = new Date()) {
 }
 
 /**
- * A message's gist for the 没看到 list: its first sentence (up to 。！？!?, a period before a space, or the line's end), past any directive it
- * starts with (`:codex-annotation{…}`), at most 40 characters.
+ * A message's gist for the 没看到 list: its first sentence (up to 。！？!?, a period before a space, or the line's end), past any
+ * directive (`:codex-annotation{…}`) and list marker it starts with, at most 40 characters.
  */
 export function gist(text) {
   const line = one(text.replace(/^(?:\s*:{1,3}[\w-]+(?:\[[^\]\n]*\])?(?:\{[^}\n]*\})?)+/, '').split('\n').find(l => l.trim()) ?? '');
-  const first = Array.from(/^.*?(?:[。！？!?]|\.(?=\s)|$)/u.exec(line)[0]);
+  // A list marker it starts with (`- `, `· `, `1. `) is not a sentence.
+  const first = Array.from(/^.*?(?:[。！？!?]|\.(?=\s)|$)/u.exec(line.replace(/^(?:[-*+•·]|\d+[.)])\s+/, ''))[0]);
   return first.length > 40 ? first.slice(0, 40).join('') + '…' : first.join('');
 }
 
@@ -704,7 +705,9 @@ export function renderBoard(org, archive = '', now = new Date()) {
     var handled=${scriptJson(handled)};
     var batch=Date.now().toString(36)+Math.random().toString(36).slice(2,6),seq=0,notes={};
     var saved=window.openai&&window.openai.widgetState&&window.openai.widgetState.modelContent,done=false;
-    (saved&&saved.board_notes||[]).forEach(function(n){if(handled.indexOf(n.id)<0)notes[n.seen?'seen\\n'+n.seen:n.ref||n.tab+'\\n'+(n.cardId||n.card)]=n;else done=true;});
+    // A note on a question counts only for the version it was written on, and only while the question is pending.
+    var vers={};Object.keys(data).forEach(function(k){if(k!=='历史')data[k].forEach(function(r){if(r[2])vers[r[2]]=r[8];});});
+    (saved&&saved.board_notes||[]).forEach(function(n){if(n.ref&&vers[n.ref]!==n.ver)done=true;else if(handled.indexOf(n.id)<0)notes[n.seen?'seen\\n'+n.seen:n.ref||n.tab+'\\n'+(n.cardId||n.card)]=n;else done=true;});
     // A save the host refuses (no persistence, over 16 KiB) is undone and shown as 批注存不住.
     function save(undo){
       var all=Object.keys(notes).map(function(key){return notes[key];});
@@ -914,14 +917,15 @@ export function renderBoard(org, archive = '', now = new Date()) {
 }
 
 // Writes a file (through a link, the file it points to) whole or not at all: to a new private sibling first, given the file's mode (a new one gets 0644, as
-// the other Org files) once written, then renamed over it; the sibling goes if anything fails.
-export async function save(file, text) {
+// the other Org files) once written, then renamed over it (`before` run just before that); the sibling goes if anything fails.
+export async function save(file, text, before) {
   file = await realpath(file).catch(e => { if (e.code === 'ENOENT') return file; throw e; });
   const mode = ((await stat(file).catch(() => null))?.mode ?? 0o644) & 0o777, temp = `${file}.${process.pid}.tmp`;
   await mkdir(dirname(file), { recursive: true });
   try {
     await writeFile(temp, text, { mode: 0o600, flag: 'wx' });
     await chmod(temp, mode);
+    if (before) await before();
     await rename(temp, file);
   } catch (e) {
     await rm(temp, { force: true });
@@ -1004,27 +1008,33 @@ async function act(values, command, args) {
   const kept = await readFile(archiveFile, 'utf8').catch(e => { if (e.code === 'ENOENT') return ''; throw e; });
   // Every command archives first what closed before today, so no one has to remember to; nothing to do writes nothing.
   // The archive is written first: a failure leaves the cards in kanban.org rather than nowhere.
-  // A card already in the archive (an earlier run that died between the two writes) is not added again.
-  const rolled = rollover(read), count = rolled.entries.length, have = new Set(parseOrg(kept, 0).cards.map(c => c.props.ID).filter(Boolean));
-  const fresh = rolled.entries.filter(e => !e.id || !have.has(e.id)).map(e => e.text).join('\n');
+  // A card already in the archive as it is now (an earlier run that stopped between the two writes) is not added again;
+  // one changed since gets a newer copy.
+  const same = text => text.replace(/^:ARCHIVE_TIME:.*\n/m, '').replace(/\n+$/, '');
+  const keptLines = kept.split('\n'), rolled = rollover(read), count = rolled.entries.length;
+  const have = new Set(parseOrg(kept, 0).cards.filter(c => c.level === 1).map(c => same(keptLines.slice(c.start, c.end).join('\n'))));
+  const fresh = rolled.entries.filter(e => !have.has(same(e.text))).map(e => e.text).join('\n');
   const archive = fresh ? (kept ? kept.replace(/\n*$/, '\n\n') : `#    -*- mode: org -*-\n\n\nArchived entries from file ${values.file}\n\n\n`) + fresh : kept;
   if (fresh) await save(archiveFile, archive);
   // Cards the user added in Emacs get their ids; messages unseen for a day go.
   const org = dropStale(fillIds(rolled.org, archive));
   // Each write goes over only the text this run read, so a save from Emacs in between is not lost: the run starts over.
   let base = read;
+  const unchanged = (file, text) => async () => {
+    if (await readFile(file, 'utf8').catch(() => '') !== text) throw Object.assign(new Error(`${file} changed while this ran`), { code: 'CHANGED' });
+  };
   const put = async text => {
-    if (await readFile(values.file, 'utf8') !== base) throw Object.assign(new Error(`${values.file} changed while this ran`), { code: 'CHANGED' });
-    await save(values.file, text);
+    await save(values.file, text, unchanged(values.file, base));
     base = text;
   };
   if (org !== read) await put(org);
   if (count && command !== 'rollover') console.error(`${count} archived`);
   const write = async ({ org: text, projects }) => {
-    if (projects !== undefined) { await save(values.projects, projects); console.error(`added an \`:ID:\` to ${values.project} in \`projects.org\``); }
+    if (projects !== undefined) { await save(values.projects, projects, unchanged(values.projects, projectsRead)); console.error(`added an \`:ID:\` to ${values.project} in \`projects.org\``); }
     await put(text);
   };
-  const projects = () => readFile(values.projects, 'utf8').catch(e => { if (e.code === 'ENOENT') return ''; throw e; });
+  let projectsRead = '';
+  const projects = async () => (projectsRead = await readFile(values.projects, 'utf8').catch(e => { if (e.code === 'ENOENT') return ''; throw e; }));
   if (command === 'list') return console.log(listPending(org));
   if (command === 'ask') {
     const added = ask(org, archive, values, new Date(), values.on ? '' : await projects());

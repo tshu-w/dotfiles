@@ -231,7 +231,7 @@ test('lists messages to the user that may have gone unseen, until the user says 
   assert.equal(replyPrompt([{ card: '另一条', choice: '', text: '', seen: 'call_2' }]), '· 看到了：另一条');
   const quoted = addUnseen(KANBAN, 'call_3', ':codex-annotation{index="1"} 好。现在 Domo 那边\n下一行', at(21, 30));
   assert.equal(parseOrg(quoted).cards.find(c => c.props.MSG === 'call_3').title, '好。');
-  assert.deepEqual([gist('  \n::note[x]{a=1}\n\n第一行没有句号\n第二行'), gist('推吗？还是等'), gist('好问题，我说不准。已另派')], ['第一行没有句号', '推吗？', '好问题，我说不准。']);
+  assert.deepEqual([gist('  \n::note[x]{a=1}\n\n第一行没有句号\n第二行'), gist('推吗？还是等'), gist('好问题，我说不准。已另派'), gist('1. 要不要等测试跑完？再说'), gist('· 你好'), gist('Done. Push now?')], ['第一行没有句号', '推吗？', '好问题，我说不准。', '要不要等测试跑完？', '你好', 'Done.']);
   const old = KANBAN.replace('* Unseen\n', '* Unseen\n** :codex-annotation{index="1"} 好。现在 Domo 那…\n:PROPERTIES:\n:MSG:      call_0\n:SENT:     [2026-12-24 Thu 08:00]\n:END:\n');
   assert.match(renderBoard(old, '', at(9)), /var unseen=\[\["call_0","08:00","好。"\]\]/);
 });
@@ -291,6 +291,7 @@ test('keeps card notes in the visual\'s saved state, a pick carrying the questio
   assert.ok(script.includes("g.textContent=r[7]+' · '+data[cur].filter"));
   assert.ok(script.includes("if(!data[k].length&&k!=='等你'&&k!=='在做'&&k!==cur)return;"));
   assert.match(script, /d\.className='card fold'/);
+  assert.ok(script.includes("if(n.ref&&vers[n.ref]!==n.ver)done=true;"));
   assert.doesNotMatch(script, /fetch\(|XMLHttpRequest|WebSocket|localStorage/);
   assert.equal(replyPrompt([{ card: '推不推 </script>', choice: '同意建议', text: '' }, { card: '标签', choice: '', text: '先放着\n再说' }]), '✓ 推不推 </script>\n· 标签：先放着 再说');
   const html = renderBoard(KANBAN);
@@ -378,6 +379,9 @@ test('writes one command at a time, keeps the file\'s mode and link, and archive
     writeFileSync(file, KANBAN);
     execFileSync(process.execPath, [SCRIPT, '--file', file, 'list'], { encoding: 'utf8', stdio: 'pipe' });
     assert.equal(parseOrg(readFileSync(join(dir, 'archive/kanban.org_archive'), 'utf8'), 0).cards.filter(c => c.props.ID === 'C261224-5').length, 1);
+    writeFileSync(file, KANBAN.replace('128f5559', '128f5559').replace(':PROGRESS: 好了\n', ':PROGRESS: 好了，又补一句\n'));
+    execFileSync(process.execPath, [SCRIPT, '--file', file, 'list'], { encoding: 'utf8', stdio: 'pipe' });
+    assert.deepEqual(parseOrg(readFileSync(join(dir, 'archive/kanban.org_archive'), 'utf8'), 0).cards.filter(c => c.props.ID === 'C261224-5').map(c => c.props.PROGRESS), ['好了', '好了，又补一句']);
     assert.ok(!existsSync(join(dir, 'kanban.org.tmp')));
   } finally {
     rmSync(dir, { recursive: true, force: true });

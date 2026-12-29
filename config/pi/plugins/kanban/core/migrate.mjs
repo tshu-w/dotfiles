@@ -56,13 +56,14 @@ function card(lines, c, from, map = {}) {
   // on that day, without one HOLD.
   let keyword = asked ? c.keyword : from === 'Done' ? 'DONE' : p.AGENT || p.RESULT ? 'WAIT'
     : { Doing: 'WAIT', Queued: 'TODO' }[from] ?? (p.DUE ? 'TODO' : 'HOLD');
-  let scheduled = from === 'Later' && p.DUE ? orgStamp(orgDate(p.DUE), false) : '';
+  // A date the user set stays; else Later's DUE becomes the day.
+  let scheduled = c.scheduled || (from === 'Later' && p.DUE ? orgStamp(orgDate(p.DUE), false) : '');
   if (map.state) keyword = map.state;
   if (map.scheduled) scheduled = orgStamp(orgDate(map.scheduled), false);
   const closed = keyword === 'DONE' || keyword === 'CXLD' ? c.closed || inner(p.FINISHED) : '';
   // DEADLINE, which the old board never wrote, stays as the user set it.
   const deadline = c.planning ? /DEADLINE:\s*(<[^>]+>)/.exec(lines[c.start + 1])?.[1] ?? '' : '';
-  // The project tags (pd, roam) gave the card its project; others stay.
+  // The old board's project tags (pd, roam) go, as agreed for the kanban; others stay.
   const tags = c.tags.filter(t => !['pd', 'roam'].includes(t));
   const props = [['ID', p.CARD], ['PROGRESS', p.STATUS], ['AGENT', p.AGENT], ['RETURNED', p.RESULT],
     ...(keyword === 'NEXT' ? [['ASK', c.title], ['RECOMMEND', p.RECOMMEND], ['UNVERIFIED', p.UNVERIFIED]] : []),

@@ -157,7 +157,7 @@ test("lists the messages that ask something and a reply did not pick up as possi
 		await s.emit("message_end", user("看板的历史页签可以按天折叠挺好"));
 		await settle(s.emit);
 		assert.deepEqual(unseen(), ["a1", "a3"]);
-		assert.equal(s.cards().find(c => c.props.MSG === "a1")!.title, "- Telegram 旧服务留到月底再清，可以吗");
+		assert.equal(s.cards().find(c => c.props.MSG === "a1")!.title, "Telegram 旧服务留到月底再清，可以吗");
 		await three("b");
 		await s.emit("message_end", user("关于 b1 那条：好的"));
 		await settle(s.emit);

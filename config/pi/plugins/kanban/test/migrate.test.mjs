@@ -79,6 +79,7 @@ DEADLINE: <2027-01-10 Sun>
 :RESULT:     [2026-12-29 Tue 19:00]
 :END:
 ** 先放着
+SCHEDULED: <2027-02-01 Mon +1w>
 :PROPERTIES:
 :CARD:       C261229-5
 :END:
@@ -155,6 +156,7 @@ test('maps the old sections to states, the old properties to the new, and each c
   assert.deepEqual(c['C261229-1'].props, { ID: 'C261229-1', PROGRESS: '跑着', AGENT: 'd1', FOO: 'bar' });
   assert.equal(c['C261229-1'].body, '第一行\n第二行');
   assert.equal(c['C261229-3'].scheduled, '2026-12-31 Thu');
+  assert.equal(c['C261229-5'].scheduled, '2027-02-01 Mon +1w');
   assert.match(org, /^\*\* TODO 排着 :keep:\nDEADLINE: <2027-01-10 Sun>\n:PROPERTIES:\n:ID: {7}C261229-2\n/m);
   assert.equal(c['C261229-2'].section, '[[id:' + uuid + '][pi-domo]]');
   assert.equal(c['C261229-4'].props.RETURNED, '[2026-12-29 Tue 19:00]');
