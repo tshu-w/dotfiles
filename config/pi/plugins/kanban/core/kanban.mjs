@@ -638,7 +638,7 @@ export function renderBoard(org, archive = '', now = new Date()) {
   const unseen = cards.filter(c => c.section === 'Unseen' && c.props.MSG).map(c => [c.props.MSG, sentAt(c.props.SENT ?? '', now), gist(c.title)]);
   // 历史: the archived DONE cards by the day they closed, newest first, labelled by the old board's day when kept.
   const days = {}, labels = {};
-  for (const c of archivedCards(archive)) {
+  for (const c of archivedCards(archive, org)) {
     // The old board's question cards, each answered on its own, stay out.
     if (c.keyword !== 'DONE' || !c.closed || c.props.ARCHIVE_OLPATH === 'Ask') continue;
     const day = c.closed.slice(0, 10);

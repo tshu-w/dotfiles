@@ -307,6 +307,9 @@ test('reads the archive by each card\'s latest copy, less the cards kanban.org h
   assert.deepEqual(archivedCards(archive).filter(c => c.props.ID === 'C261224-1').map(c => logOf(c)[0].note.at(-1)), ['原话「新决定」']);
   assert.deepEqual(archivedCards(archive, KANBAN).map(c => c.props.ID), []);
   assert.deepEqual(dataOf(renderBoard('', archive, at(12)))['已定'].map(r => r[1]), ['不同意；新决定']);
+  const done = rollover(setCard(KANBAN, 'C261224-2', { done: true }, at(9)).org, new Date(2026, 11, 25)).archived;
+  assert.equal(dataOf(renderBoard('', done, at(12)))['历史'][0][1].length, 2);
+  assert.equal(dataOf(renderBoard(KANBAN, done, at(12)))['历史'], undefined);
 });
 
 test('handled note ids keep the latest 50', () => {
@@ -407,7 +410,10 @@ test('counts the questions asked per day and how long each took to decide', () =
   const dir = mkdtempSync(join(tmpdir(), 'kanban-'));
   try {
     const asked = ask(KANBAN, '', { on: 'C261224-2', ask: '另一件', recommend: 'b', unverified: '无' }, at(19)).org;
-    writeFileSync(join(dir, 'kanban.org'), answer(answer(asked, 'C261224-1', { option: '同意建议' }, NOW), 'C261224-2', { option: '不同意' }, NOW));
+    const both = answer(answer(asked, 'C261224-1', { option: '同意建议' }, NOW), 'C261224-2', { option: '不同意' }, NOW);
+    // A card copied in Emacs, id and LOGBOOK too, counts once.
+    const copy = both.split('\n').slice(card(both, 'C261224-1').start, card(both, 'C261224-1').end).join('\n');
+    writeFileSync(join(dir, 'kanban.org'), both.replace('* Others\n', '* Others\n' + copy + '\n'));
     const out = execFileSync(process.execPath, [fileURLToPath(new URL('../core/stats.mjs', import.meta.url)), '--file', join(dir, 'kanban.org')], { encoding: 'utf8' });
     assert.equal(out, ['day         asked  decided  median', '2026-12-24      2        2   5h50m', 'median 5h50m over 2; longest:', '  10h35m  C261224-1  BotFather', '   1h05m  C261224-2  桥补 显示', ''].join('\n'));
   } finally {

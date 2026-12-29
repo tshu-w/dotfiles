@@ -16,7 +16,9 @@ try {
 } finally {
   await release();
 }
-const cards = [...parseOrg(org).cards, ...archivedCards(archive, org)].filter(c => c.props.ID);
+// One per card, kanban.org's copy first (a card copied in Emacs counts once), then the archive's latest.
+const seen = new Set();
+const cards = [...parseOrg(org).cards, ...archivedCards(archive, org)].filter(c => c.props.ID && !seen.has(c.props.ID) && seen.add(c.props.ID));
 const asked = [], decided = [];
 for (const c of cards) {
   // The LOGBOOK is newest first: each turn to NEXT, and the decision that ended it, if any.
