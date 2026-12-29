@@ -162,7 +162,9 @@ export function splitPromptText(text: string): string[] {
 
 type Call = { id: string; name: string; arguments: JsonObject };
 export type PreparedHistory = readonly ({ role: "user"; text: string } | { role: "assistant"; text: string } | { role: "image"; text: string; images: { mimeType: string; data: Buffer }[] } | { role: "call"; calls: Call[]; text?: string } | { role: "result"; call: Call; text: string; isError: boolean; full?: string })[];
-export type ImportLosses = { toolResultsTruncated: number; toolImagesOmitted: number; userImagesOmitted: number };
+export type ImportLosses = { toolResultsTruncated: number; toolResultsMissing: number; toolImagesOmitted: number; userImagesOmitted: number };
+// Pi's own result for a tool call left without one (pi-ai `transformMessages`).
+export const NO_RESULT = "No result provided";
 // agy's own marker where it keeps an output's head and tail (agy 1.6.4): `count` bytes left out of `total`.
 export const formatOmission = (count: number, total: number): string => `<truncated ${count} of ${total} bytes from the middle of the output>`;
 
@@ -183,7 +185,7 @@ export function boundedToolResultText(text: string, isError: boolean, reserve = 
 }
 
 export function prepareHistory(messages: readonly Message[]): { steps: PreparedHistory; losses: ImportLosses } | undefined {
-  const steps: PreparedHistory[number][] = [], losses: ImportLosses = { toolResultsTruncated: 0, toolImagesOmitted: 0, userImagesOmitted: 0 }, pairedIds = new Set<string>();
+  const steps: PreparedHistory[number][] = [], losses: ImportLosses = { toolResultsTruncated: 0, toolResultsMissing: 0, toolImagesOmitted: 0, userImagesOmitted: 0 }, pairedIds = new Set<string>();
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i]!;
     if (m.role === "user") {
@@ -206,34 +208,41 @@ export function prepareHistory(messages: readonly Message[]): { steps: PreparedH
       } else return;
     } else if (m.role === "assistant") {
       if (m.deferred !== undefined || m.errorMessage !== undefined) return;
-      const visible = m.content.filter((b) => b.type !== "thinking");
-      if (!visible.length) { if (m.stopReason === "stop") continue; return; }
-      const first = visible[0]!;
-      if (visible.length === 1 && first.type === "text") {
-        if (m.stopReason !== "stop") return;
-        if (first.text !== "") steps.push({ role: "assistant", text: first.text });
+      const visible = m.content.filter((b) => b.type !== "thinking"), blocks = visible.filter((b) => b.type === "toolCall");
+      if (!visible.every((b) => b.type === "text" || b.type === "toolCall")) return;
+      // Text blocks are joined in order, a call between two of them ending a paragraph.
+      let text: string | undefined, afterCall = false;
+      for (const b of visible) {
+        if (b.type === "toolCall") { afterCall = text !== undefined; continue; }
+        text = text === undefined ? b.text : text + (afterCall && text && b.text ? "\n\n" : "") + b.text; if (b.text) afterCall = false;
+      }
+      if (!blocks.length) {
+        // An answer cut off at its length limit is what the model said.
+        if (m.stopReason !== "stop" && m.stopReason !== "length") return;
+        if (text) steps.push({ role: "assistant", text });
       } else {
-        const leading = first.type === "text" ? first.text : undefined, blocks = first.type === "text" ? visible.slice(1) : visible;
-        if (m.stopReason !== "toolUse" || !blocks.length || !blocks.every((b) => b.type === "toolCall")) return;
+        if (m.stopReason !== "toolUse") return;
         const pending = new Map<string, Call>();
+        // A call's namespace (OpenAI Responses') is not kept, as Pi's other providers do.
         for (const b of blocks) {
-          if (typeof b.id !== "string" || !b.id || pairedIds.has(b.id) || typeof b.name !== "string" || !b.name || b.argumentsError !== undefined || b.namespace !== undefined) return;
+          if (typeof b.id !== "string" || !b.id || pairedIds.has(b.id) || typeof b.name !== "string" || !b.name || b.argumentsError !== undefined) return;
           let args: JsonObject;
           try { if (!losslessJson(b.arguments)) return; args = structuredClone(b.arguments); JSON.stringify(args); } catch { return; }
           pending.set(b.id, { id: randomUUID(), name: b.name, arguments: args }); pairedIds.add(b.id);
         }
         const calls = [...pending.values()], completed = new Map<Call, { text: string; isError: boolean }>();
-        steps.push({ role: "call", calls, text: leading });
-        for (let rem = pending.size; rem > 0; rem--) {
-          const res = messages[++i];
-          if (res?.role !== "toolResult") return;
+        steps.push({ role: "call", calls, text });
+        // The results that follow; a call left without one gets Pi's own, as an error.
+        while (pending.size && messages[i + 1]?.role === "toolResult") {
+          const res = messages[++i] as Extract<Message, { role: "toolResult" }>;
           const call = pending.get(res.toolCallId);
-          if (!call || res.toolName !== call.name || typeof res.isError !== "boolean" || !res.content.length || !res.content.every((b) => b.type === "text" || b.type === "image")) return;
+          if (!call || res.toolName !== call.name || typeof res.isError !== "boolean" || !res.content.every((b) => b.type === "text" || b.type === "image")) return;
           let images = 0;
           const text = res.content.map((b) => b.type === "text" ? b.text : (images++, IMAGE_OMITTED)).join("\n");
           losses.toolImagesOmitted += images; completed.set(call, { text, isError: res.isError }); pending.delete(res.toolCallId);
         }
-        for (const c of calls) steps.push({ role: "result", call: c, ...completed.get(c)! });
+        losses.toolResultsMissing += pending.size;
+        for (const c of calls) steps.push({ role: "result", call: c, ...(completed.get(c) ?? { text: NO_RESULT, isError: true }) });
       }
     } else return;
   }

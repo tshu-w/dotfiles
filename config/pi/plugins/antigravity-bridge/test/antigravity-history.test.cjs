@@ -172,7 +172,7 @@ test("imports Pi Roam's mention of an image: its text blocks joined in order, th
   ]);
   const prepared = prepareHistory([mention, assistant([text("seen")]), user("next")]);
   assert.ok(prepared);
-  assert.deepEqual(prepared.losses, { toolResultsTruncated: 0, toolImagesOmitted: 0, userImagesOmitted: 0 });
+  assert.deepEqual(prepared.losses, { toolResultsTruncated: 0, toolResultsMissing: 0, toolImagesOmitted: 0, userImagesOmitted: 0 });
   const fixture = target(t);
   assert.equal(writeHistory(fixture.path, fixture.sessionId, prepared.steps, fixture.imageDirectory, fixture.identity), true);
   const [first] = rows(fixture.path);
@@ -326,7 +326,8 @@ test("keeps a parallel tool batch grouped with results normalized to call order"
   assert.equal(at(written[2].metadata, 4, 1).toString(), ids[1]);
   assert.equal(at(written[1].step_payload, 140, 2, 1).toString(), "COMPLETED_中文");
   assert.equal(at(written[2].step_payload, 140, 2, 1).toString(), "SECOND_RESULT_中文");
-  for (const results of [[first[1]], [first[1], first[1]], [first[1], user("gap"), second[1]]]) {
+  assert.deepEqual(prepareSteps([group, first[1]]).slice(1).map(step => [step.text, step.isError]), [["COMPLETED_中文", false], ["No result provided", true]]);
+  for (const results of [[first[1], first[1]], [first[1], user("gap"), second[1]]]) {
     assert.equal(prepareSteps([group, ...results]), undefined);
   }
 });
@@ -352,12 +353,38 @@ test("imports retired tool names while validating call names and IDs", (t) => {
   }
 });
 
+test("imports what Pi keeps of a turn: a cut-off answer, split text, namespaced calls, calls without results, empty results", (t) => {
+  const call = (id, extra = {}) => ({ type: "toolCall", id, name: "echo", arguments: { text: id }, ...extra });
+  const result = (id, content = [text("done " + id)]) => ({ role: "toolResult", toolCallId: id, toolName: "echo", isError: false, content, timestamp: 0 });
+  const input = [
+    user("start"), assistant([text("cut off")], "length"),
+    user("again"), assistant([text("one "), text("answer")]),
+    assistant([text("before"), call("a"), text("after")], "toolUse"), result("a"),
+    assistant([call("b", { namespace: "other" }), call("c")], "toolUse"), result("c", []),
+    assistant([call("d")], "toolUse"), user("next"),
+  ];
+  const before = structuredClone(input), prepared = prepareHistory(input);
+  assert.deepEqual(input, before);
+  assert.deepEqual(prepared.losses, { toolResultsTruncated: 0, toolResultsMissing: 2, toolImagesOmitted: 0, userImagesOmitted: 0 });
+  assert.deepEqual(prepared.steps.map((s) => s.role === "result" ? [s.role, s.text, s.isError] : [s.role, s.text]), [
+    ["user", "start"], ["assistant", "cut off"], ["user", "again"], ["assistant", "one answer"],
+    ["call", "before\n\nafter"], ["result", "done a", false],
+    ["call", undefined], ["result", "No result provided", true], ["result", "", false],
+    ["call", undefined], ["result", "No result provided", true], ["user", "next"],
+  ]);
+  assert.deepEqual(prepared.steps[6].calls.map((c) => c.name), ["echo", "echo"]);
+  assert.equal(prepareSteps([assistant([text("do not"), call("e"), text(""), text("retry")], "toolUse"), result("e")])[0].text, "do not\n\nretry");
+  const fixture = target(t);
+  assert.equal(writeHistory(fixture.path, fixture.sessionId, prepared.steps, undefined, fixture.identity), true);
+  const written = rows(fixture.path);
+  assert.equal(at(written[7].error_details, 2).toString(), "No result provided");
+  assert.equal(at(written[8].step_payload, 140, 2, 1).toString(), "");
+});
+
 test("rejects the entire history for unsupported visible layouts, states, arguments or pairings", () => {
   let deepArguments = { text: "leaf" };
   for (let i = 0; i < 6000; i++) deepArguments = { nested: deepArguments };
   const invalid = [
-    [assistant([pair()[0].content[0], text("after")], "toolUse"), pair()[1]],
-    [pair()[0]],
     [pair()[0], { ...pair()[1], isError: undefined }],
     [...pair(), ...pair()],
     [assistant([text("partial")], "pending")],
@@ -366,7 +393,6 @@ test("rejects the entire history for unsupported visible layouts, states, argume
     [assistant([{ ...pair()[0].content[0], arguments: { count: -0 } }], "toolUse"), pair()[1]],
     [assistant([{ ...pair()[0].content[0], arguments: deepArguments }], "toolUse"), pair()[1]],
     [assistant([{ ...pair()[0].content[0], argumentsError: "invalid JSON" }], "toolUse"), pair()[1]],
-    [assistant([{ ...pair()[0].content[0], namespace: "other" }], "toolUse"), pair()[1]],
     pair(""),
   ];
   invalid.forEach((messages, i) => assert.equal(prepareSteps([user("valid prefix"), ...messages]), undefined, `case ${i}`));
@@ -483,7 +509,7 @@ test("splits historical users losslessly while preserving full assistant text", 
     const prepared = prepareHistory(input);
     assert.equal(prepared.steps.map(step => step.text).join(""), body);
     assert.ok(prepared.steps.every(step => step.role === "user" && Buffer.byteLength(step.text) <= 185000 && step.text.isWellFormed()));
-    assert.deepEqual(prepared.losses, { toolResultsTruncated: 0, toolImagesOmitted: 0, userImagesOmitted: 0 });
+    assert.deepEqual(prepared.losses, { toolResultsTruncated: 0, toolResultsMissing: 0, toolImagesOmitted: 0, userImagesOmitted: 0 });
     const fixture = target(t);
     assert.equal(writeHistory(fixture.path, fixture.sessionId, prepared.steps, undefined, fixture.identity), true);
     assert.equal(rows(fixture.path).map(row => at(row.step_payload, 19, 2).toString()).join(""), body);
@@ -510,7 +536,7 @@ test("preserves more than 500 KB across complete turns and parallel tool batches
   const original = structuredClone(input), prepared = prepareHistory(input);
   assert.ok(prepared.steps.reduce((sum, step) => sum + Buffer.byteLength(step.text ?? ""), 0) > 500000);
   assert.deepEqual(prepared.steps.map(step => step.role), Array.from({ length: 3 }, () => ["user", "assistant", "call", "result", "result", "assistant"]).flat());
-  assert.deepEqual(prepared.losses, { toolResultsTruncated: 0, toolImagesOmitted: 0, userImagesOmitted: 0 });
+  assert.deepEqual(prepared.losses, { toolResultsTruncated: 0, toolResultsMissing: 0, toolImagesOmitted: 0, userImagesOmitted: 0 });
   const fixture = target(t);
   assert.equal(writeHistory(fixture.path, fixture.sessionId, prepared.steps, undefined, fixture.identity), true);
   const written = rows(fixture.path);
@@ -572,11 +598,12 @@ test("omits validated empty assistant text but preserves whitespace and empty ca
   assert.equal(prepared[1].text, " \n");
   assert.equal(prepared[2].text, "");
   assert.deepEqual(input, before);
-  for (const invalid of [assistant([text("")], "toolUse"), assistant([text("")], "length"),
+  for (const invalid of [assistant([text("")], "toolUse"),
     { ...assistant([text("")]), errorMessage: "metadata" },
-    { ...assistant([text("")]), deferred: { id: "token" } }, assistant([text(""), text("")])]) {
+    { ...assistant([text("")]), deferred: { id: "token" } }]) {
     assert.equal(prepareSteps([user("task"), invalid]), undefined);
   }
+  for (const empty of [assistant([text("")], "length"), assistant([text(""), text("")])]) assert.deepEqual(prepareSteps([user("task"), empty]), [{ role: "user", text: "task" }]);
   assert.equal(prepareSteps([assistant([text("")])]), undefined);
 });
 
@@ -592,7 +619,7 @@ test("reports exact loss fields without counting literal markers or invisible as
   const before = structuredClone(input);
   const prepared = prepareHistory(input);
   assert.deepEqual(Object.keys(prepared).sort(), ["losses", "steps"]);
-  assert.deepEqual(prepared.losses, { toolResultsTruncated: 0, toolImagesOmitted: 0, userImagesOmitted: 0 });
+  assert.deepEqual(prepared.losses, { toolResultsTruncated: 0, toolResultsMissing: 0, toolImagesOmitted: 0, userImagesOmitted: 0 });
   assert.equal(prepared.steps[0].text, literal);
   assert.equal(prepared.steps.at(-1).text, literal);
   assert.deepEqual(input, before);
@@ -607,7 +634,7 @@ test("counts only truncated result messages separately from source image blocks"
   const input = [user("x".repeat(185001)), user([text("y".repeat(185000)), png]), ...first, ...second];
   const before = structuredClone(input);
   const prepared = prepareHistory(input);
-  assert.deepEqual(prepared.losses, { toolResultsTruncated: 2, toolImagesOmitted: 2, userImagesOmitted: 0 });
+  assert.deepEqual(prepared.losses, { toolResultsTruncated: 2, toolResultsMissing: 0, toolImagesOmitted: 2, userImagesOmitted: 0 });
   assert.deepEqual(prepared.steps.map(step => step.role), ["user", "user", "image", "call", "result", "call", "result"]);
   assert.ok(Buffer.byteLength(prepared.steps[4].text) <= 49152);
   assert.ok(Buffer.byteLength(prepared.steps[6].text) <= 49115);

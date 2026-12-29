@@ -8,7 +8,7 @@ import {
   type AssistantMessage, type AssistantMessageEventStream, type Model, type SimpleStreamOptions, type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { AGENT_DEFINITION, createAcpConnection, mcpServerName, requireWorkingDirectory } from "./transport.ts";
-import { HISTORY_IMPORT_POLICY, MAX_PROMPT_TEXT_BYTES, PROMPT_TOO_LONG, boundedToolResultText, prepareHistory, splitPromptText, writeHistory, type ImportLosses } from "./history.ts";
+import { HISTORY_IMPORT_POLICY, MAX_PROMPT_TEXT_BYTES, NO_RESULT, PROMPT_TOO_LONG, boundedToolResultText, prepareHistory, splitPromptText, writeHistory, type ImportLosses } from "./history.ts";
 import { createNativeUsageReader, type NativeContextIntegrity, type NativeUsageSnapshot } from "./usage.ts";
 import { bindAbort, digest, finishStream, outputFor, projectSystemPrompt } from "./system-prompt.ts";
 
@@ -49,7 +49,10 @@ function estimateAdmission(systemPrompt: string, tools: any[], messages: any[], 
     if (blocks.every((b: any) => b.type === "text")) for (const chunk of splitPromptText(blocks.map((b: any) => b.text).join(""))) total += textTokens(chunk);
     else total += blockTokens(blocks, serverName);
   };
+  // A call without a result imports with Pi's own (`prepareHistory`).
+  const answered = new Set(messages.filter((m) => m.role === "toolResult").map((m) => m.toolCallId));
   for (const m of messages) {
+    if (m.role === "assistant") for (const b of m.content) if (b.type === "toolCall" && !answered.has(b.id)) total += textTokens(`Encountered error in tool execution: ${NO_RESULT}`);
     if (m.role === "user") addUser(m.content);
     else if (m.role === "toolResult") total += textTokens((m.isError ? "Encountered error in tool execution: " : "") + boundedToolResultText(m.content.map((b: any) => b.type === "text" ? b.text : "[Pi omitted an image]").join("\n"), m.isError));
     else total += blockTokens(m.content, serverName);

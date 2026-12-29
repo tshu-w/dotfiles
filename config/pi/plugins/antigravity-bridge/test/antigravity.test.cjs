@@ -362,10 +362,8 @@ test("a session pointing to saved results that cannot be imported again goes on 
     const ask = () => h.bridge.streamSimple(model, ai.normalizeContext({ systemPrompt: "Use Pi tools only.", tools: [tool, read], messages }), h.settings);
     let stream = ask();
     await until(() => h.connections[1]?.prompts.length > 0);
-    h.connections[1].chunk("partial"); h.connections[1].finish({ stopReason: "max_tokens" });
-    const cut = await stream.result();
-    assert.equal(cut.stopReason, "length");
-    messages.push(cut);
+    // A reply the history import refuses (one still deferred), the session's history otherwise unchanged.
+    messages.push({ ...await finishTurn({ stream, connection: h.connections[1] }), deferred: { id: "later" } });
     h.bridge.settle();
     assert.equal(saved.pointers, true);
     if (restore) { h.bridge.reset(); h.bridge.restore(saved); }
@@ -456,6 +454,20 @@ test("a new turn on a live session says the working directory is gone", async (t
   assert.equal(answer.errorMessage, `Working directory does not exist: ${dir}\nCannot start Antigravity.`);
 });
 
+test("admission counts Pi's own result for a call imported without one", async (t) => {
+  const call = { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "echo", arguments: { value: "x" } }], stopReason: "toolUse", timestamp: 0 };
+  const answered = [user("go"), call, toolResult("c1", "No result provided", { isError: true }), user("next")], orphaned = [user("go"), call, user("next")];
+  const passes = async (messages, contextWindow) => {
+    const h = importFixture(t, { independent: true });
+    const { answer } = await finishAdmission(h, { ...model, contextWindow }, ai.normalizeContext({ systemPrompt: "s", tools: [tool], messages }));
+    return answer.stopReason === "stop";
+  };
+  let low = 1, high = 100000;
+  while (low < high) { const mid = Math.floor((low + high) / 2); if (await passes(answered, mid)) high = mid; else low = mid + 1; }
+  assert.equal(await passes(orphaned, low - 1), false);
+  assert.equal(await passes(orphaned, low), true);
+});
+
 test("imports the whole prefix once after writer stop and sends only the new user suffix", async (t) => {
   const stopped = deferred(), notices = [];
   let saved;
@@ -482,7 +494,7 @@ test("imports the whole prefix once after writer stop and sends only the new use
   stopped.resolve();
   await until(() => h.connections[1]?.prompts.length);
   const initial = h.connections[0], resumed = h.connections[1];
-  assert.deepEqual(notices, [{ toolResultsTruncated: 1, toolImagesOmitted: 1, userImagesOmitted: 0 }]);
+  assert.deepEqual(notices, [{ toolResultsTruncated: 1, toolResultsMissing: 0, toolImagesOmitted: 1, userImagesOmitted: 0 }]);
   assert.deepEqual(initial.calls.map(x => x.method), ["session/new", "session/close"]);
   assert.deepEqual(initial.tools, []);
   assert.deepEqual(initial.calls[0].params.mcpServers, []);
@@ -3325,14 +3337,14 @@ exports.createAntigravityBridge = options => {
     return { id, provider, notices };
   };
   const a = registerSession(true), b = registerSession(true), headless = registerSession(false);
-  const zero = { toolResultsTruncated: 0, toolImagesOmitted: 0, userImagesOmitted: 0 };
-  const plural = { toolResultsTruncated: 2, toolImagesOmitted: 3, userImagesOmitted: 1 };
+  const zero = { toolResultsTruncated: 0, toolResultsMissing: 0, toolImagesOmitted: 0, userImagesOmitted: 0 };
+  const plural = { toolResultsTruncated: 2, toolResultsMissing: 2, toolImagesOmitted: 3, userImagesOmitted: 1 };
   assert.equal(b.provider.streamSimple(model, {}, { sessionId: a.id, losses: plural }), a.id);
-  assert.deepEqual(a.notices, [["Antigravity imported this history with 2 tool results shortened, 4 images omitted.", "warning"]]);
+  assert.deepEqual(a.notices, [["Antigravity imported this history with 2 tool results shortened, 2 tool results missing, 4 images omitted.", "warning"]]);
   assert.deepEqual(b.notices, []);
-  const singular = { toolResultsTruncated: 1, toolImagesOmitted: 0, userImagesOmitted: 1 };
+  const singular = { toolResultsTruncated: 1, toolResultsMissing: 1, toolImagesOmitted: 0, userImagesOmitted: 1 };
   assert.equal(a.provider.streamSimple(model, {}, { sessionId: b.id, losses: singular }), b.id);
-  assert.deepEqual(b.notices, [["Antigravity imported this history with 1 tool result shortened, 1 image omitted.", "warning"]]);
+  assert.deepEqual(b.notices, [["Antigravity imported this history with 1 tool result shortened, 1 tool result missing, 1 image omitted.", "warning"]]);
   a.provider.streamSimple(model, {}, { sessionId: a.id, losses: zero });
   a.provider.streamSimple(model, {}, { sessionId: headless.id, losses: singular });
   assert.equal(a.notices.length, 1);
