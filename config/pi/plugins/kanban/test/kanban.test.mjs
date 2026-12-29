@@ -227,6 +227,10 @@ test('moves a helper\'s card by its events: work handed out, a result handed bac
     assert.deepEqual(missingCards(shared, ['698b9b69-e1d0-4e76:pi-domo']), [], agent);
     assert.equal(titleOf(agentEvent(shared, 'result', '698b9b69-e1d0-4e76', 'pi-domo', {}, at(11))), '核对队列', agent);
   }
+  // A question naming the helper more closely does not keep its result from the card it works on.
+  const asked = ask(KANBAN, '', { on: 'C261224-2', ask: '有空吗', recommend: '有', unverified: '无' }, at(9)).org.replace(':ID:       C261224-2', ':ID:       C261224-2\n:AGENT:    698b9b');
+  const deeper = addCard(asked, '', 'WAIT', { title: '核对队列', agent: '698b9b69-e1d0' }, at(10)).org;
+  assert.equal(titleOf(agentEvent(deeper, 'result', '698b9b69', '', {}, at(11))), '核对队列');
 });
 
 test('lists messages to the user that may have gone unseen, until the user says they saw them', () => {
