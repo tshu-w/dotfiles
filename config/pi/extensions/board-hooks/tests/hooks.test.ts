@@ -23,9 +23,10 @@ const RELAY = `#+title: Relay
 
 type Handler = (event: any, ctx: any) => unknown;
 // A Pi stand-in that keeps the handlers, a session branch, a relay.org of its own, and the board run on it.
-function setup({ main = async () => "main-1" as string | undefined, branch = [] as any[] } = {}) {
-	const dir = mkdtempSync(join(tmpdir(), "board-hooks-")), file = join(dir, "relay.org");
-	writeFileSync(file, RELAY);
+function setup({ main = async () => "main-1" as string | undefined, branch = [] as any[], at = "" } = {}) {
+	// A second setup on the same folder stands for the same session after a reload.
+	const dir = at || mkdtempSync(join(tmpdir(), "board-hooks-")), file = join(dir, "relay.org");
+	if (!at) writeFileSync(file, RELAY);
 	const handlers = new Map<string, Handler[]>();
 	const pi = { on: (name: string, fn: Handler) => handlers.set(name, [...handlers.get(name) ?? [], fn]) };
 	const board = (args: string[]) => new Promise<string>((done, fail) =>
@@ -41,7 +42,7 @@ function setup({ main = async () => "main-1" as string | undefined, branch = [] 
 	// A pi-agents notice as it lands in the session.
 	const notice = (content: string, details: object) => branch.push({ id: `e${++n}`, type: "custom_message", customType: "pi-agents", content, details, display: true });
 	const cards = () => parseOrg(readFileSync(file, "utf8")).cards as { section: string; title: string; keyword: string; props: Record<string, string> }[];
-	return { file, emit, board, cards, notice, branch, done: () => rmSync(dir, { recursive: true, force: true }) };
+	return { dir, file, emit, board, cards, notice, branch, done: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
 const spawned = (id: string, name: string, queued = false) => ({ toolName: "agent", toolCallId: `t-${id}`, isError: false, input: { action: "spawn", name, message: "去做" }, details: { id, name, queued } });
@@ -271,5 +272,68 @@ test("keeps a result that found no card across a restart, and lets a later ack s
 		s.notice('<agent-message name="side" id="cccc3333">\n好了\n</agent-message>', { delivery: "followUp", sender: { id: "cccc3333", name: "side", fullId: "cccc3333-dddd-eeee-ffff-000000000000" } });
 		await settle(s.emit);
 		assert.equal(s.cards().find(c => c.title === "另一个")!.section, "Later");
+	} finally { s.done(); }
+});
+
+test("records each result as handled once it reaches a card, so a reload after the ack lights nothing again", async () => {
+	const s = setup();
+	try {
+		await s.emit("session_start", { reason: "startup" });
+		s.branch.push({ id: "a0", type: "message", message: { role: "assistant", content: [] } });
+		s.notice(...result("aaaa1111", "tg-check"));
+		await settle(s.emit);
+		const id = (await s.board(["card", "add", "Doing", "--title", "查 Telegram", "--agent", "tg-check"])).trim();
+		await s.emit("tool_call", { toolName: "bash", toolCallId: "b1", input: {} });
+		await s.board(["card", "ack", id]);
+		await settle(s.emit);
+		await s.emit("agent_settled", { aborted: false });
+		assert.equal(s.cards()[0]!.props.RESULT, undefined);
+		const again = setup({ at: s.dir, branch: s.branch });
+		await again.emit("session_start", { reason: "reload" });
+		await settle(again.emit);
+		assert.equal(again.cards()[0]!.props.RESULT, undefined);
+		const state = JSON.parse(readFileSync(join(s.dir, "state", "main-1.json"), "utf8"));
+		assert.deepEqual(state, { mark: s.branch.at(-1).id, done: [] });
+	} finally { s.done(); }
+});
+
+test("moves the mark past handled notices, reads an unreadable state file as none, and takes the annotated message as picked up", async () => {
+	const s = setup();
+	try {
+		await s.emit("session_start", { reason: "startup" });
+		writeFileSync(join(s.dir, "state", "main-1.json"), "{not json");
+		await s.board(["card", "add", "Doing", "--title", "查 Telegram", "--agent", "tg-check"]);
+		s.notice(...result("aaaa1111", "tg-check"));
+		s.branch.push({ id: "a0", type: "message", message: { role: "assistant", content: [] } });
+		await s.emit("session_start", { reason: "reload" });
+		await settle(s.emit);
+		assert.equal(s.cards()[0]!.section, "Doing");
+		s.notice(...result("aaaa1111", "tg-check"));
+		await settle(s.emit);
+		assert.equal(s.cards()[0]!.section, "Later");
+		await s.emit("session_start", { reason: "reload" });
+		assert.deepEqual(JSON.parse(readFileSync(join(s.dir, "state", "main-1.json"), "utf8")), { mark: s.branch.at(-1).id, done: [] });
+		await s.emit("tool_result", told("toolu_01aa", "第一条：Telegram 迁移做完了"));
+		await s.emit("tool_result", told("toolu_01bb", "第二条：看板改好了"));
+		await s.emit("message_end", user('<response-annotations>[{"id":"x","text":"做完了","annotation":"好","source":{"messageId":"toolu_01aa","turnId":"t","startOffset":0,"endOffset":3}}]</response-annotations>'));
+		await settle(s.emit);
+		assert.deepEqual(s.cards().filter(c => c.section === "Unseen").map(c => c.props.MSG), ["toolu_01bb"]);
+	} finally { s.done(); }
+});
+
+test("on another branch of the session, takes the notices before its last assistant message as handled", async () => {
+	const s = setup();
+	try {
+		await s.emit("session_start", { reason: "startup" });
+		await s.board(["card", "add", "Doing", "--title", "查 Telegram", "--agent", "tg-check"]);
+		s.branch.push({ id: "x1", type: "message", message: { role: "user", content: "别的分支" } });
+		await s.emit("session_start", { reason: "reload" });
+		// The kept mark (x1) is not on the branch now in view.
+		s.branch.length = 0;
+		s.notice(...result("aaaa1111", "tg-check"));
+		s.branch.push({ id: "a1", type: "message", message: { role: "assistant", content: [] } });
+		await s.emit("session_start", { reason: "reload" });
+		await settle(s.emit);
+		assert.equal(s.cards()[0]!.section, "Doing");
 	} finally { s.done(); }
 });

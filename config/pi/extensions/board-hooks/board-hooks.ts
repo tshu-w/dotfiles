@@ -37,7 +37,8 @@ const textOf = (content: unknown) => typeof content === "string" ? content
 	: Array.isArray(content) ? content.map(p => (p as { text?: string }).text ?? "").join("\n") : "";
 
 type Entry = { id: string; type: string; customType?: string; content?: unknown; details?: unknown; message?: { role?: string; content?: unknown; toolName?: string; toolCallId?: string; isError?: boolean; details?: unknown } };
-type Event = { kind: "sent" | "result" | "ack"; name: string; queued?: boolean };
+// A result carries the keys of the notice results it stands for (`<entry id>#<n>`), handled once it reaches a card.
+type Event = { kind: "sent" | "result" | "ack"; name: string; queued?: boolean; notes?: string[] };
 
 // The helpers a pi-agents notice is from: each result it carries, or the helper that sent the message (a write is only
 // a note). From its details when present, else from the tag the notice starts with.
@@ -68,32 +69,42 @@ export function boardHooks(pi: ExtensionAPI, {
 		return like.length === 1 ? like[0]! : (helpers.push(id), id);
 	};
 	const names = new Map<string, string>();
-	// A helper's latest event while it has no card, applied again once it has one; an ack drops a waiting result.
+	// The notice results handled, kept on disk per session so a reload does not count them again: a mark, the entry up to
+	// which every notice is handled, and the keys handled after it.
+	let mark: string | undefined, done = new Set<string>(), stateFile = "", saving: Promise<unknown> = Promise.resolve();
+	// Saves are written one after another, each whole (a temporary file renamed over the last).
+	const persist = () => {
+		const snapshot = JSON.stringify({ mark, done: [...done] }), file = stateFile;
+		saving = saving.then(() => mkdir(stateDir, { recursive: true }))
+			.then(() => writeFile(`${file}.tmp`, snapshot)).then(() => rename(`${file}.tmp`, file)).catch(() => {});
+	};
+	const settle = (notes: string[] = []) => {
+		if (!notes.length) return;
+		for (const n of notes) done.add(n);
+		persist();
+	};
+	// A helper's latest event while it has no card, applied again once it has one. A result is handled when it reaches a
+	// card, when an ack drops it, or when newer work for the helper takes its place.
 	const pending = new Map<string, Event>(), inFlight = new Set<Event>();
 	const apply = (id: string, e: Event) => {
-		const key = keyOf(id);
-		if (e.kind === "ack" && pending.get(key)?.kind === "result") pending.delete(key);
-		else if (e.kind !== "ack") pending.set(key, e);
+		const key = keyOf(id), waiting = pending.get(key);
+		if (e.kind === "ack") {
+			if (waiting?.kind === "result") { pending.delete(key); settle(waiting.notes); }
+		} else {
+			if (waiting && waiting !== e) settle(waiting.notes);
+			pending.set(key, e);
+		}
 		inFlight.add(e);
 		return later(["agent", e.kind, id, e.name, ...(e.queued ? ["--queued"] : [])]).then(card => {
 			inFlight.delete(e);
-			if (card.trim() && pending.get(key) === e) pending.delete(key);
+			if (card.trim() && pending.get(key) === e) { pending.delete(key); settle(e.notes); }
 			return card.trim();
 		});
 	};
 	// Events still without a card, tried again; one on its way to board.mjs waits for its answer.
 	const replay = () => { for (const [id, e] of [...pending]) if (!inFlight.has(e)) apply(id, e); };
-	// The session entries already read, so each pi-agents notice moves a card once; the notices handled are kept on disk
-	// too, so a reload does not count them again.
+	// The session entries already read, so each pi-agents notice moves a card once.
 	const read = new Set<string>();
-	let handled: string[] = [], stateFile = "", saving: Promise<unknown> = Promise.resolve();
-	// Saves are written one after another, each whole (a temporary file renamed over the last).
-	const remember = (...ids: string[]) => {
-		handled = [...handled, ...ids].slice(-500);
-		const snapshot = JSON.stringify(handled), file = stateFile;
-		saving = saving.then(() => mkdir(stateDir, { recursive: true }))
-			.then(() => writeFile(`${file}.tmp`, snapshot)).then(() => rename(`${file}.tmp`, file)).catch(() => {});
-	};
 	// Messages to the user since the user last spoke: the message_user call's id and its text.
 	let sent: { id: string; text: string }[] = [];
 	// This run, from its start until it settles.
@@ -105,33 +116,35 @@ export function boardHooks(pi: ExtensionAPI, {
 		for (const entry of ctx.sessionManager.getBranch() as Entry[]) {
 			if (read.has(entry.id)) continue;
 			read.add(entry.id);
-			if (entry.type !== "custom_message" || entry.customType !== "pi-agents") continue;
-			take(entry);
+			if (entry.type === "custom_message" && entry.customType === "pi-agents") take(entry);
 		}
 	};
-	// A notice counts as handled once each of its results found a card; until then a restart reads it again.
-	const take = (entry: Entry) => Promise.all(handedBack(entry).map(({ id, name }) => result(id, name)))
-		.then(cards => { if (cards.every(Boolean)) remember(entry.id); });
-	const result = (id: string, name: string) => {
+	// Each result of a notice not yet handled.
+	const take = (entry: Entry) => handedBack(entry).forEach(({ id, name }, n) => {
+		const note = `${entry.id}#${n}`;
+		if (done.has(note)) return;
 		const key = keyOf(id), known = names.get(key) || name;
 		if (known) names.set(key, known);
 		results.add(key);
-		return apply(id, { kind: "result", name: known });
-	};
+		apply(id, { kind: "result", name: known, notes: [note] });
+	});
 	const isMain = async (ctx: ExtensionContext) => (await mainId()) === ctx.sessionManager.getSessionId();
 
 	pi.on("session_start", async (_event, ctx) => {
 		active = await isMain(ctx);
 		stateFile = join(stateDir, `${ctx.sessionManager.getSessionId()}.json`);
-		const kept = await readFile(stateFile, "utf8").then(t => JSON.parse(t) as string[]).catch(() => undefined);
-		handled = Array.isArray(kept) ? kept : [];
+		const kept = await readFile(stateFile, "utf8").then(t => JSON.parse(t) as { mark?: string; done?: string[] }).catch(() => undefined);
+		const branch = ctx.sessionManager.getBranch() as Entry[];
+		// With nothing kept for this session yet, or a mark not on this branch (another branch of the tree), the notices before
+		// the last assistant message are taken as handled.
+		const keptAt = kept && Array.isArray(kept.done) ? branch.findIndex(e => e.id === kept.mark) : -1;
+		const markAt = keptAt >= 0 ? keptAt : branch.findLastIndex(e => e.type === "message" && e.message?.role === "assistant");
+		done = new Set(kept && Array.isArray(kept.done) ? kept.done : []);
 		read.clear();
 		sent = [];
 		// What the session already holds: the helpers' names, the messages to the user since they last spoke (still waiting
-		// for a reply), and the notices not yet handled, which count now. With nothing kept for this session yet, the
-		// notices before the last assistant message are taken as handled.
-		const branch = ctx.sessionManager.getBranch() as Entry[], last = branch.findLastIndex(e => e.type === "message" && e.message?.role === "assistant");
-		const unseenNotices: Entry[] = [], baseline: string[] = [];
+		// for a reply), and the notices after the mark not yet handled, which count now.
+		const notices: [Entry, number][] = [];
 		branch.forEach((entry, i) => {
 			read.add(entry.id);
 			const m = entry.type === "message" ? entry.message : undefined;
@@ -139,12 +152,18 @@ export function boardHooks(pi: ExtensionAPI, {
 			const details = m?.details as { toUser?: { text?: unknown }; id?: string; name?: string } | undefined;
 			if (m?.role === "toolResult" && m.toolName === "message_user" && !m.isError && typeof details?.toUser?.text === "string") sent.push({ id: m.toolCallId ?? "", text: details.toUser.text });
 			if (m?.role === "toolResult" && m.toolName === "agent" && !m.isError && details?.id && details.name) names.set(keyOf(details.id), details.name);
-			if (entry.type === "custom_message" && entry.customType === "pi-agents" && !handled.includes(entry.id)) {
-				if (kept === undefined && i < last) baseline.push(entry.id); else unseenNotices.push(entry);
-			}
+			if (i > markAt && entry.type === "custom_message" && entry.customType === "pi-agents") notices.push([entry, i]);
 		});
-		if (baseline.length) remember(...baseline);
-		if (active) for (const entry of unseenNotices) take(entry);
+		// The mark moves up to just before the first notice with a result not handled; the keys before it are dropped.
+		const open = notices.filter(([e]) => handedBack(e).some((_, n) => !done.has(`${e.id}#${n}`)));
+		const upTo = open.length ? open[0]![1] - 1 : branch.length - 1;
+		mark = branch[upTo]?.id;
+		const after = new Set(branch.slice(upTo + 1).map(e => e.id));
+		done = new Set([...done].filter(n => after.has(n.slice(0, n.lastIndexOf("#")))));
+		persist();
+		if (active) for (const [entry] of open) take(entry);
+		await queue;
+		await saving;
 	});
 
 	pi.on("before_agent_start", async (event, ctx) => {
@@ -165,7 +184,9 @@ export function boardHooks(pi: ExtensionAPI, {
 		userTurn = true;
 		if (!sent.length) return;
 		const text = clean(textOf(message.content));
-		const picked = sent.filter(m => text.includes(m.id) || shares(text, clean(m.text), SHARED));
+		// An App annotation names the message it quotes in source.messageId; an older one only quotes its text.
+		const quoted = new Set([...text.matchAll(/"messageId"\s*:\s*"([^"]+)"/g)].map(m => m[1]!));
+		const picked = sent.filter(m => quoted.has(m.id) || text.includes(m.id) || shares(text, clean(m.text), SHARED));
 		for (const m of sent) if (!(picked.length ? picked : [sent.at(-1)!]).includes(m)) later(["unseen", "add", `--msg=${m.id}`, `--text=${m.text}`]);
 		sent = [];
 	});
@@ -206,6 +227,7 @@ export function boardHooks(pi: ExtensionAPI, {
 		scan(ctx);
 		replay();
 		await queue;
+		await saving;
 		if (reminded) return;
 		const lines: string[] = [];
 		if (touched.size) {
