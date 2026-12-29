@@ -363,6 +363,16 @@ function unseenEnd(lines) {
   return sectionEnd(lines, 'Unseen');
 }
 
+/**
+ * A message's gist for the 没看到 list: its first sentence (up to 。！？!? or the line's end), past any directive it
+ * starts with (`:codex-annotation{…}`), at most 40 characters.
+ */
+export function gist(text) {
+  const line = one(text.replace(/^(?:\s*:{1,3}[\w-]+(?:\[[^\]\n]*\])?(?:\{[^}\n]*\})?)+/, '').split('\n').find(l => l.trim()) ?? '');
+  const first = Array.from(/^.*?(?:[。！？!?]|$)/u.exec(line)[0]);
+  return first.length > 40 ? first.slice(0, 40).join('') + '…' : first.join('');
+}
+
 /** Lists a message to the user as possibly unseen: its id (the message_user call), its first line, when it was sent. */
 export function addUnseen(org, msg, text, now = new Date()) {
   if (!msg?.trim() || !text?.trim()) throw new Error('`--msg` and `--text` are required for `unseen add`.');
@@ -477,7 +487,7 @@ export function renderBoard(org, archive = '', now = new Date()) {
     colors[tab] = color;
   }
   // Messages to the user that may have gone unseen: [message id, when sent, first line].
-  const unseen = cards.filter(c => c.section === 'Unseen' && c.props.MSG).map(c => [c.props.MSG, sentAt(c.props.SENT ?? '', now), c.title]);
+  const unseen = cards.filter(c => c.section === 'Unseen' && c.props.MSG).map(c => [c.props.MSG, sentAt(c.props.SENT ?? '', now), gist(c.title)]);
   // 历史: the archived Done cards by the day they finished, newest first, labelled by the old board's day when kept.
   const days = {}, labels = {};
   for (const c of parseOrg(archive, 0).cards) {
@@ -527,8 +537,7 @@ export function renderBoard(org, archive = '', now = new Date()) {
   .bd .legend svg{width:10px;height:10px}
   .bd .live{margin-top:2px;font-size:12px;color:var(--muted-foreground,light-dark(#6b7280,#9ca3af))}
   .bd .live.late{color:light-dark(#dc2626,#f87171)}
-  .bd .unseen{margin:-4px 0 10px;padding:4px 4px 4px 10px;border-radius:8px;border:1px dashed var(--border,light-dark(#d1d5db,#4b5563));font-size:12px}
-  .bd .unseen>div{display:flex;align-items:center;gap:6px}
+  .bd .unseen{display:flex;align-items:center;gap:6px;margin-bottom:4px;padding:2px 0 2px 10px;font-size:13px}
   .bd .unseen .txt{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .bd .unseen button{flex:none;width:30px;height:28px;padding:0;border:none;background:none;display:flex;align-items:center;justify-content:center;color:var(--muted-foreground,light-dark(#9ca3af,#6b7280))}
   /* A folded card: its title in two lines at most, its status and recommendation in one; what is not verified shows whole. */
@@ -540,7 +549,6 @@ export function renderBoard(org, archive = '', now = new Date()) {
     <div id="tabs" style="display:flex;gap:6px;flex-wrap:wrap;flex:1;min-width:0"></div>
     <span class="mut" style="font-size:11px;white-space:nowrap">${escapeHtml(shown)}</span>
   </div>
-  <div id="unseen" class="unseen" hidden></div>
   <div id="list"></div>
   <div id="send" style="display:none;justify-content:flex-end;align-items:center;gap:8px;margin-top:2px"><span class="mut" style="font-size:12px"></span><button style="font-size:13px;color:var(--foreground,light-dark(#1f2937,#e5e7eb))"></button></div>
   <div id="legend" class="legend mut" style="display:none"></div>
@@ -593,25 +601,24 @@ export function renderBoard(org, archive = '', now = new Date()) {
     function icon(a){return '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="'+PATHS[a]+'"/></svg>';}
     var legend=document.getElementById('legend');
     legend.innerHTML=ANSWERS.map(function(a){return '<span>'+icon(a)+a+'</span>';}).join('');
-    // Messages that may have gone unseen, each with a ✓ that says it was seen; that goes out as a note like the others.
-    var unseen=${scriptJson(unseen)},strip=document.getElementById('unseen');
-    function seen(){
-      var open=unseen.filter(function(u){return !notes['seen\\n'+u[0]];});
-      strip.hidden=!open.length;strip.innerHTML='';
-      if(!open.length)return;
-      var h=document.createElement('div');h.className='mut';h.textContent='可能没看到';strip.appendChild(h);
-      open.forEach(function(u){
+    // Messages that may have gone unseen, under their own tab (none while there are none), each with a ✓ that says it was
+    // seen; that goes out as a note like the others.
+    var unseen=${scriptJson(unseen)},UNSEEN='没看到',UNSEEN_COLOR='light-dark(#6b7280,#9ca3af)';
+    function openUnseen(){return unseen.filter(function(u){return !notes['seen\\n'+u[0]];});}
+    function seenRows(){
+      openUnseen().forEach(function(u){
         var row=document.createElement('div'),t=document.createElement('span'),b=document.createElement('button');
+        row.className='unseen';
         t.className='txt';t.textContent=u[2];row.appendChild(t);
         var w=document.createElement('span');w.className='mut';w.textContent=u[1];row.appendChild(w);
         b.innerHTML=icon('同意建议');b.title='看到了';b.setAttribute('aria-label','看到了');row.appendChild(b);
         b.onclick=function(e){
           e.stopPropagation();
           var key='seen\\n'+u[0];
-          notes[key]={id:batch+'-'+(++seq),tab:'可能没看到',card:u[2],text:'',seen:u[0]};
-          sendMsg.textContent='';seen();bar();save(function(){delete notes[key];seen();bar();});
+          notes[key]={id:batch+'-'+(++seq),tab:UNSEEN,card:u[2],text:'',seen:u[0]};
+          sendMsg.textContent='';draw();bar();save(function(){delete notes[key];draw();bar();});
         };
-        strip.appendChild(row);
+        list.appendChild(row);
       });
     }
     var tabs=document.getElementById('tabs'),list=document.getElementById('list'),cur=${scriptJson(defaultTab(data))};
@@ -625,7 +632,15 @@ export function renderBoard(org, archive = '', now = new Date()) {
         b.onclick=function(){cur=k;draw();};
         tabs.appendChild(b);
       });
+      var n=openUnseen().length;
+      if(n){
+        var u=document.createElement('button');u.textContent=UNSEEN+' '+n;u.style.color=UNSEEN_COLOR;
+        if(cur===UNSEEN){u.className='on';u.style.background=UNSEEN_COLOR;u.style.borderColor=UNSEEN_COLOR;}
+        u.onclick=function(){cur=UNSEEN;draw();};
+        tabs.appendChild(u);
+      }else if(cur===UNSEEN){cur=${scriptJson(defaultTab(data))};return draw();}
       list.innerHTML='';
+      if(cur===UNSEEN){legend.style.display='none';return seenRows();}
       // A small faint legend of the marks at the bottom right, under 发送, while decision cards show.
       legend.style.display=cur!=='历史'&&data[cur].some(function(r){return r[2];})?'flex':'none';
       if(cur!=='历史'){
@@ -740,7 +755,7 @@ export function renderBoard(org, archive = '', now = new Date()) {
       f.appendChild(w);f.appendChild(ok);
       return f;
     }
-    draw();seen();bar();
+    draw();bar();
   })();
   </script>
 </div>

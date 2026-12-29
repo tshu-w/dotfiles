@@ -439,6 +439,10 @@ test('lists messages to the user that may have gone unseen, until the user says 
   const two = addUnseen(one, 'call_2', '另一条', at);
   assert.match(renderBoard(two, '', at), /var unseen=\[\["call_1","21:30","第一句话(很长){18}…"\],\["call_2","21:30","另一条"\]\]/);
   assert.match(renderBoard(two, '', new Date(2026, 11, 25)), /\["call_2","12-24 21:30","另一条"\]/);
+  const quoted = addUnseen(RELAY, 'call_4', ':codex-annotation{index="1"} 好。现在 Domo 那边', at);
+  assert.match(renderBoard(quoted, '', at), /var unseen=\[\["call_4","21:30","好。"\]\]/);
+  assert.match(renderBoard(quoted, '', at), /UNSEEN='没看到'/);
+  assert.doesNotMatch(renderBoard(quoted, '', at), /id="unseen"|可能没看到/);
   assert.doesNotMatch(listCards(two), /另一条/);
   assert.equal(parseOrg(markSeen(two, ['call_1', 'call_2'], at)).cards.filter(c => c.section === 'Unseen').length, 0);
   assert.equal(replyPrompt([{ card: '另一条', choice: '', text: '', seen: 'call_2' }]), '· 看到了：另一条');
