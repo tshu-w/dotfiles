@@ -585,7 +585,7 @@ export const TABS = [
 
 /**
  * A card as the picture shows it: a question, [what to decide, '', id, recommendation, not verified, '', false,
- * project, version]; any other card, [title, progress (and its day), '', '', '', result line, late, project, '', id], the
+ * project, version]; any other card, [title, (its day and) progress, '', '', '', result line, late, project, '', id], the
  * result line counting the minutes since the helper handed back. Bodies (internal notes) stay out.
  */
 // A section's name as the picture shows it: Others as 其他.
@@ -595,7 +595,7 @@ function rowOf(c, now) {
   const project = label(c.section), today = ymd(now);
   if (c.keyword === 'NEXT' && c.props.ID) return [c.props.ASK || c.title, '', c.props.ID, c.props.RECOMMEND ?? '', c.props.UNVERIFIED ?? '', '', false, project, versionOf(c)];
   const when = c.scheduled && (ahead(c, today) ? `${c.scheduled.slice(5, 10)} 再看` : `${c.scheduled.slice(5, 10)} 到日子了`);
-  const sub = [c.props.PROGRESS, c.keyword !== 'DONE' && when].filter(Boolean).join(' · ');
+  const sub = [c.keyword !== 'DONE' && when, c.props.PROGRESS].filter(Boolean).join(' · ');
   if (!c.props.RETURNED) return [c.title, sub, '', '', '', '', false, project, '', c.props.ID ?? ''];
   const m = Math.max(0, Math.floor((now - orgDate(c.props.RETURNED)) / 60000));
   return [c.title, sub, '', '', '', `${ago(m)}前交回`, m > RESULT_LATE, project, '', c.props.ID ?? ''];

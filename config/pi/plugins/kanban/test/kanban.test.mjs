@@ -268,6 +268,7 @@ test('renders the tabs from the states, days, and results, with each card\'s pro
   assert.deepEqual(data['等我'], [['跑 pd', '', '', '', '', '45 分钟前交回', true, 'pi-domo', '', 'C261224-7']]);
   assert.deepEqual(data['排队'], []);
   assert.deepEqual(data['到日子'], [['定期看', '12-31 再看', '', '', '', '', false, '其他', '', 'C261224-6']]);
+  assert.equal(dataOf(renderBoard(setCard(KANBAN, 'C261224-6', { progress: '看新插件稳不稳' }, NOW).org, '', NOW))['到日子'][0][1], '12-31 再看 · 看新插件稳不稳');
   assert.deepEqual(data['以后再说'].map(r => r[0]), ['以后']);
   assert.deepEqual(data['今天做完'], [['收尾', '好了', '', '', '', '', false, 'pi-domo', '', 'C261224-5']]);
   assert.deepEqual(data['已定'], [['BotFather', '不同意；先别', '', '', '', '', false, 'pi-domo']]);
