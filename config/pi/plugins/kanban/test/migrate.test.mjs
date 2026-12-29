@@ -56,6 +56,11 @@ CLOSED: [2026-12-29 Tue 09:00]
 :PROPERTIES:
 :CARD:       C261229-2
 :END:
+** 派了在等
+:PROPERTIES:
+:CARD:       C261229-7
+:AGENT:      q1
+:END:
 * Later
 ** 到日子再看
 :PROPERTIES:
@@ -136,7 +141,7 @@ test('maps the old sections to states, the old properties to the new, and each c
   assert.match(org, /^#\+title: Kanban\n#\+TODO: HOLD\(h!\) TODO\(t!\) WAIT\(w!\) NEXT\(n!\) \| DONE\(d!\) CXLD\(c!\)\n#\+STARTUP: logdrawer\n#\+ARCHIVE: archive\/%s_archive::\n#\+UPDATED: 2026-12-29 19:49\n#\+HANDLED_NOTES: n1 n2\n\n/);
   assert.deepEqual(parseOrg(org).cards.map(c => [c.section.replace(/^\[\[id:[^\]]+\]\[(.*)\]\]$/, '$1'), c.keyword, c.title]), [
     ['pi-domo', 'NEXT', '推不推'], ['pi-domo', 'DONE', 'Domo 今天做完'], ['Personal Site', 'HOLD', '先放着'],
-    ['Others', 'WAIT', '在跑'], ['Others', 'WAIT', '交回了'], ['Others', 'TODO', '排着'], ['Others', 'TODO', '到日子再看'], ['Unseen', '', '一句话'],
+    ['Others', 'WAIT', '在跑'], ['Others', 'WAIT', '派了在等'], ['Others', 'WAIT', '交回了'], ['Others', 'TODO', '排着'], ['Others', 'TODO', '到日子再看'], ['Unseen', '', '一句话'],
   ]);
   const c = byId(org);
   assert.deepEqual(c['C261229-9'].props, { ID: 'C261229-9', AGENT: 'abc', ASK: '推不推', RECOMMEND: '推', UNVERIFIED: '没跑' });
@@ -160,7 +165,7 @@ test('maps the old sections to states, the old properties to the new, and each c
   assert.deepEqual([old.keyword, old.title, old.closed, old.props.PROGRESS, old.props.BOARD_DAY, old.props.ARCHIVE_TODO, old.body], ['DONE', '旧卡', '2026-12-24 Thu', '删了', '2026-12-24（含 12-23）', 'DONE', 'eeed2922']);
   assert.doesNotMatch(org + archive, /:(CARD|STATUS|CREATED|DUE|FINISHED|DECISION|RESULT):/);
   assert.match(archive, /^#    -\*- mode: org -\*-\n\n\nArchived entries from file \/x\/kanban\.org\n\n\n\* DONE 旧卡\n/);
-  assert.deepEqual(counts, { relay: 11, archive: 5, old: 2 });
+  assert.deepEqual(counts, { relay: 12, archive: 5, old: 2 });
   assert.deepEqual(rows.find(r => r[0] === 'C261229-3'), ['C261229-3', 'Later', 'TODO 12-31', 'Others', 'kanban', '到日子再看']);
   assert.deepEqual(rows.find(r => r[0] === 'C261228-1').slice(2, 5), ['DONE', 'Others', 'archive']);
 });
@@ -196,7 +201,7 @@ test('applies in place: backs up, writes the kanban, carries the state over, the
     assert.match(run('--org', org, '--map', join(dir, 'map.json')).stderr, /map\.json names cards not in relay\.org: C9/);
     const rehearsal = run('--org', org, '--out', join(dir, 'out'));
     assert.equal(rehearsal.status, 0);
-    assert.match(rehearsal.stdout, /relay\.org 11 headings -> kanban\.org 8 \+ archive 3; old archive 2 -> 2\nprojects\.org: :ID: added to pi-domo\n$/);
+    assert.match(rehearsal.stdout, /relay\.org 12 headings -> kanban\.org 9 \+ archive 3; old archive 2 -> 2\nprojects\.org: :ID: added to pi-domo\n$/);
     assert.deepEqual(readdirSync(join(dir, 'out')).sort(), ['archive', 'kanban.org', 'projects.org']);
     assert.equal(readFileSync(join(org, 'projects.org'), 'utf8'), PROJECTS);
     const r = run('--org', org, '--apply', '--backup', backup, '--state-from', state, '--state-to', fresh, '--now', '2026-12-29T20:30');
@@ -209,7 +214,7 @@ test('applies in place: backs up, writes the kanban, carries the state over, the
     assert.equal(readFileSync(join(backup, 'state/s1.json'), 'utf8'), '{"mark":"m","done":["a#0"]}');
     assert.equal(readFileSync(join(fresh, 's1.json'), 'utf8'), '{"mark":"m","done":["a#0"]}');
     assert.match(readFileSync(join(org, 'projects.org'), 'utf8'), /pi-domo\n:PROPERTIES:\n:ID:/);
-    assert.equal(parseOrg(readFileSync(join(org, 'kanban.org'), 'utf8')).cards.length, 8);
+    assert.equal(parseOrg(readFileSync(join(org, 'kanban.org'), 'utf8')).cards.length, 9);
     assert.match(run('--org', org, '--out', join(dir, 'out')).stderr, /ENOENT/);
   } finally {
     rmSync(dir, { recursive: true, force: true });

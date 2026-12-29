@@ -260,7 +260,7 @@ test('renders the tabs from the states, days, and results, with each card\'s pro
   assert.deepEqual(data['在做'].map(r => r[0]), ['桥补 显示', 'BotFather']);
   assert.deepEqual(data['等我'], [['跑 pd', '', '', '', '', '45 分钟前交回', true, 'pi-domo']]);
   assert.deepEqual(data['排队'], []);
-  assert.deepEqual(data['到日子'], [['定期看', '12-31 再看', '', '', '', '', false, 'Others']]);
+  assert.deepEqual(data['到日子'], [['定期看', '12-31 再看', '', '', '', '', false, '其他']]);
   assert.deepEqual(data['以后再说'].map(r => r[0]), ['以后']);
   assert.deepEqual(data['今天做完'], [['收尾', '好了', '', '', '', '', false, 'pi-domo']]);
   assert.deepEqual(data['已定'], [['BotFather', '不同意；先别', '', '', '', '', false, 'pi-domo']]);
@@ -279,7 +279,8 @@ test('keeps card notes in the visual\'s saved state, a pick carrying the questio
   assert.match(script, /if\(r\[2\]\)\{n\.ref=r\[2\];n\.ver=r\[8\];n\.choice=prev&&prev\.choice\|\|'';\}/);
   assert.match(script, /setWidgetState\(\{modelContent:all\.length\?\{board_notes:all\}:null\}\)/);
   assert.equal(script.match(/sendFollowUpMessage\(/g).length, 1);
-  assert.match(script, /if\(r\[7\]\)\{var pj=document\.createElement\('span'\);pj\.className='proj';pj\.textContent=r\[7\];h\.appendChild\(pj\);\}/);
+  assert.ok(script.includes("g.textContent=r[7]+' · '+data[cur].filter"));
+  assert.ok(script.includes("if(!data[k].length&&k!=='等你'&&k!=='在做'&&k!==cur)return;"));
   assert.match(script, /d\.className='card fold'/);
   assert.doesNotMatch(script, /fetch\(|XMLHttpRequest|WebSocket|localStorage/);
   assert.equal(replyPrompt([{ card: '推不推 </script>', choice: '同意建议', text: '' }, { card: '标签', choice: '', text: '先放着\n再说' }]), '✓ 推不推 </script>\n· 标签：先放着 再说');

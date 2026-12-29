@@ -586,8 +586,11 @@ export const TABS = [
  * project, version]; any other card, [title, progress (and its day), '', '', '', result line, late, project], the
  * result line counting the minutes since the helper handed back. Bodies (internal notes) stay out.
  */
+// A section's name as the picture shows it: Others as 其他.
+const label = section => section === 'Others' ? '其他' : projectOf(section).name;
+
 function rowOf(c, now) {
-  const project = projectOf(c.section).name, today = ymd(now);
+  const project = label(c.section), today = ymd(now);
   if (c.keyword === 'NEXT' && c.props.ID) return [c.props.ASK || c.title, '', c.props.ID, c.props.RECOMMEND ?? '', c.props.UNVERIFIED ?? '', '', false, project, versionOf(c)];
   const when = c.scheduled && (ahead(c, today) ? `${c.scheduled.slice(5, 10)} 再看` : `${c.scheduled.slice(5, 10)} 到日子了`);
   const sub = [c.props.PROGRESS, c.keyword !== 'DONE' && when].filter(Boolean).join(' · ');
@@ -617,7 +620,7 @@ export function renderBoard(org, archive = '', now = new Date()) {
   }
   // 已定: the questions answered today, each with what was decided; the archive holds today's only from a migration.
   data['已定'] = [...open, ...parseOrg(archive, 0).cards].flatMap(c => logOf(c).filter(e => e.from === 'NEXT' && e.ts.slice(0, 10) === today && e.note.some(n => n.startsWith('定了：')))
-    .map(e => [c.title, e.note.find(n => n.startsWith('定了：')).slice(3), '', '', '', '', false, c.level === 2 ? projectOf(c.section).name : '']));
+    .map(e => [c.title, e.note.find(n => n.startsWith('定了：')).slice(3), '', '', '', '', false, c.level === 2 ? label(c.section) : '']));
   colors['已定'] = GRAY;
   // Messages to the user that may have gone unseen: [message id, when sent, first line].
   const unseen = cards.filter(c => c.section === 'Unseen' && c.props.MSG).map(c => [c.props.MSG, sentAt(c.props.SENT ?? '', now), gist(c.title)]);
@@ -663,7 +666,8 @@ export function renderBoard(org, archive = '', now = new Date()) {
   .bd .unv.none{margin-top:1px;font-size:11px;color:var(--muted-foreground,light-dark(#6b7280,#9ca3af))}
   .bd .head{display:flex;align-items:flex-start;gap:4px}
   .bd .head>:first-child{flex:1;min-width:0}
-  .bd .proj{flex:none;margin-left:6px;font-size:11px;font-weight:400;white-space:nowrap;color:var(--muted-foreground,light-dark(#6b7280,#9ca3af))}
+  .bd .grp{margin:10px 0 4px 2px;font-size:12px}
+  .bd .grp:first-child{margin-top:0}
   .bd .opts{display:flex;flex:none;margin:-6px -8px -4px 0}
   .bd .opts button{width:32px;height:30px;padding:0;display:flex;align-items:center;justify-content:center;border:none;border-radius:8px;background:none;color:var(--muted-foreground,light-dark(#9ca3af,#6b7280))}
   .bd .opts button.picked{color:var(--foreground,light-dark(#1f2937,#e5e7eb));background:var(--border,light-dark(#e5e7eb,#374151))}
@@ -759,7 +763,9 @@ export function renderBoard(org, archive = '', now = new Date()) {
     var tabs=document.getElementById('tabs'),list=document.getElementById('list'),cur=${scriptJson(defaultTab(data))};
     function draw(){
       tabs.innerHTML='';
+      // An empty tab stays out, but for 等你 and 在做 and the one open.
       Object.keys(data).forEach(function(k){
+        if(!data[k].length&&k!=='等你'&&k!=='在做'&&k!==cur)return;
         var b=document.createElement('button');
         b.textContent=k==='历史'?k:k+' '+data[k].length;
         b.style.color=colors[k];
@@ -779,7 +785,14 @@ export function renderBoard(org, archive = '', now = new Date()) {
       // A small faint legend of the marks at the bottom right, under 发送, while decision cards show.
       legend.style.display=cur!=='历史'&&data[cur].some(function(r){return r[2];})?'flex':'none';
       if(cur!=='历史'){
-        data[cur].forEach(function(r){list.appendChild(card(r,cur));});return;
+        // The cards come by project, as in the file; each project's run starts with its name and count.
+        data[cur].forEach(function(r,i){
+          if(r[7]&&(i===0||data[cur][i-1][7]!==r[7])){
+            var g=document.createElement('div');g.className='grp mut';
+            g.textContent=r[7]+' · '+data[cur].filter(function(x){return x[7]===r[7];}).length;list.appendChild(g);
+          }
+          list.appendChild(card(r,cur));
+        });return;
       }
       // One collapsed line per day, then one per item that opens to its status; days past the first 7 wait behind 更多.
       var dets=data[cur].map(function(d,i){
@@ -817,9 +830,7 @@ export function renderBoard(org, archive = '', now = new Date()) {
       var d=document.createElement('div');d.className='card fold';d.style.borderLeftColor=colors[k];
       var t=document.createElement('div');t.className='tt';t.style.fontWeight='600';t.textContent=r[0];
       var opts=[];
-      // The card's project, small at the end of the title line.
       var h=document.createElement('div');h.className='head';h.appendChild(t);d.appendChild(h);
-      if(r[7]){var pj=document.createElement('span');pj.className='proj';pj.textContent=r[7];h.appendChild(pj);}
       if(r[2]){
         // The answers sit as three light marks at the right of the title, named on hover or long press; the content
         // leads below: what is not verified (a faint 无, else in the warning tone), then the recommendation.

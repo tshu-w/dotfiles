@@ -5,7 +5,8 @@
 // --apply works in place, under the old board.mjs's lock: it copies projects.org and the old extension's state into
 // <backup>, writes kanban.org, its archive, and projects.org, copies the state into <state-to>, and last moves
 // relay.org and its archive into <backup>, after which the old board.mjs stops with an error.
-// map.json gives a card, by its old id, another `project`, `state`, or `scheduled` (YYYY-MM-DD) than the rules below.
+// map.json gives a card, by its old id, another `project`, `state`, or `scheduled` (YYYY-MM-DD) than the rules in
+// card() below; it is meant for what the user said outright, such as a card set aside.
 import { copyFile, cp, mkdir, readFile, readdir, realpath, rename } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -50,8 +51,10 @@ function questionLog(c) {
  */
 function card(lines, c, from, map = {}) {
   const p = c.props, asked = from === 'Ask';
-  let keyword = asked ? c.keyword : { Doing: 'WAIT', Queued: 'TODO', Done: 'DONE' }[from]
-    ?? (p.RESULT ? 'WAIT' : p.DUE ? 'TODO' : 'HOLD');
+  // A question keeps its state (NEXT while pending); a card with a helper is WAIT until done; Later with a date is TODO
+  // on that day, without one HOLD.
+  let keyword = asked ? c.keyword : from === 'Done' ? 'DONE' : p.AGENT || p.RESULT ? 'WAIT'
+    : { Doing: 'WAIT', Queued: 'TODO' }[from] ?? (p.DUE ? 'TODO' : 'HOLD');
   let scheduled = from === 'Later' && p.DUE ? orgStamp(orgDate(p.DUE), false) : '';
   if (map.state) keyword = map.state;
   if (map.scheduled) scheduled = orgStamp(orgDate(map.scheduled), false);
