@@ -1,0 +1,3 @@
+{
+  "kinds": { "pi.subagents.tools": { "value": { "enabled": false } } }
+}
