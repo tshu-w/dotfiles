@@ -158,6 +158,8 @@ test('changes a card: progress, state with a LOGBOOK line and its new place, day
   assert.throws(() => setCard(KANBAN, 'C261224-3', { title: 'DONE x' }, NOW), /`--title` cannot start with/);
   assert.throws(() => setCard(KANBAN, 'C261224-3', { title: '处理 :PROPERTIES:' }, NOW), /^Error: `--title` cannot end in `:word:`, which Org reads as tags\.$/);
   assert.throws(() => addCard(KANBAN, '', 'TODO', { title: '杂事 :a:b:' }, NOW), /cannot end in `:word:`/);
+  assert.throws(() => setCard(KANBAN, 'C261224-3', { title: ':work:' }, NOW), /cannot end in `:word:`/);
+  assert.match(setCard(KANBAN, 'C261224-3', { title: '比例 1:2' }, NOW).org, /^\*\* TODO 比例 1:2$/m);
   // A heading with no title, or tags only, keeps its state and tags.
   for (const [line, want] of [['** TODO\n', '** TODO 新标题\n'], ['** TODO :work:\n', '** TODO 新标题 :work:\n']]) {
     const bare = KANBAN.replace('** TODO 只有事\n', line);
@@ -408,6 +410,7 @@ test('CLI adds, changes, asks, answers, lists, and renders, archiving on its own
     assert.throws(() => run('card', 'set', other, '--to', 'WAIT'), e => e.stderr === '`card set` takes no `--to`. It takes `--title`, `--progress`, `--note`, `--state`, `--scheduled`, `--agent`, and `--project`.\n');
     assert.throws(() => run('card', 'done', other, '--state', 'WAIT'), e => /^`card done` takes no `--state`\. It takes `--progress`\.\n$/.test(e.stderr));
     assert.throws(() => run('list', '--title', 'x'), e => /^`list` takes no `--title`\.\n$/.test(e.stderr));
+    assert.throws(() => run('ask', '--on=', '--ask', '继续吗？', '--recommend', '继续', '--unverified', '无'), e => e.stderr === '`--on` takes a card id.\n');
     assert.throws(() => run('ask', '--on', other, '--title', '新', '--ask', '继续吗？', '--recommend', '继续', '--unverified', '无'), e => e.stderr === '`ask --on` takes no `--title`. It takes `--on`, `--ask`, `--recommend`, and `--unverified`.\n');
     assert.equal(parseOrg(readFileSync(file, 'utf8')).cards.find(c => c.props.ID === other).keyword, 'TODO');
     // card set renames with --title and moves with --state.

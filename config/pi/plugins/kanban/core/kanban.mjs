@@ -285,7 +285,7 @@ const titleCheck = title => {
   // Org would read a leading keyword as the card's state.
   if (KEYWORDS.includes(title.trim().split(/\s/)[0])) throw new Error(`\`--title\` cannot start with ${KEYWORDS.slice(0, -1).map(k => `\`${k}\``).join(', ')}, or \`${KEYWORDS.at(-1)}\`.`);
   // Nor end in what it would read as tags.
-  if (/\s:(?:[^\s:]+:)+$/.test(title.trim())) throw new Error('`--title` cannot end in `:word:`, which Org reads as tags.');
+  if (/(?:^|\s):(?:[^\s:]+:)+$/.test(title.trim())) throw new Error('`--title` cannot end in `:word:`, which Org reads as tags.');
 };
 const QUEUES = ['WAIT', 'TODO', 'HOLD'];
 const cardsOf = org => parseOrg(org).cards.filter(c => c.section !== 'Unseen');
@@ -1074,6 +1074,7 @@ async function main() {
   // An option of another command is refused rather than passed over; `ask --on` keeps the card's own title, project,
   // note, and helper.
   if (name === 'ask' && values.on !== undefined) OPTIONS.ask = ['on', 'ask', 'recommend', 'unverified'];
+  if (name === 'ask' && values.on?.trim() === '') throw new Error('`--on` takes a card id.');
   const takes = OPTIONS[name] ?? [], wrong = tokens.find(t => t.kind === 'option' && !['file', 'projects', ...takes].includes(t.name));
   if (wrong) {
     const list = takes.map(o => `\`--${o}\``), all = list.length > 2 ? `${list.slice(0, -1).join(', ')}, and ${list.at(-1)}` : list.join(' and ');
