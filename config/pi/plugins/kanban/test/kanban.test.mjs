@@ -161,7 +161,7 @@ test('changes a card: progress, state with a LOGBOOK line and its new place, day
   assert.throws(() => setCard(KANBAN, 'C261224-3', { title: ':work:' }, NOW), /cannot end in `:word:`/);
   assert.match(setCard(KANBAN, 'C261224-3', { title: '比例 1:2' }, NOW).org, /^\*\* TODO 比例 1:2$/m);
   // A heading with no title, or tags only, keeps its state and tags.
-  for (const [line, want] of [['** TODO\n', '** TODO 新标题\n'], ['** TODO :work:\n', '** TODO 新标题 :work:\n'], ['** TODO [#A] 旧标题 :work:\n', '** TODO [#A] 新标题 :work:\n']]) {
+  for (const [line, want] of [['** TODO\n', '** TODO 新标题\n'], ['** TODO :work:\n', '** TODO 新标题 :work:\n'], ['** TODO [#A] 旧标题 :work:\n', '** TODO [#A] 新标题 :work:\n'], ['** TODO [#A] :work:\n', '** TODO [#A] 新标题 :work:\n']]) {
     const bare = KANBAN.replace('** TODO 只有事\n', line);
     assert.ok(setCard(bare, 'C261224-3', { title: '新标题' }, NOW).org.includes(want), line);
   }

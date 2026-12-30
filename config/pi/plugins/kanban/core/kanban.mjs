@@ -322,8 +322,8 @@ export function setCard(org, id, { title, progress, note, scheduled, state, agen
   }
   const lines = org.split('\n'), own = lines.splice(card.start, card.end - card.start), ts = orgStamp(now);
   // A new title keeps the state, a priority set in Emacs ([#A]), and the tags; a question's ASK stays as it is.
-  const priority = /^\[#[A-Z0-9]+\]\s*/.exec(card.title)?.[0] ?? '';
-  if (title !== undefined) own[0] = `${'*'.repeat(card.level)} ${card.keyword ? card.keyword + ' ' : ''}${priority}${one(title)}${card.tags.length ? ` :${card.tags.join(':')}:` : ''}`;
+  const priority = /^\[#[A-Z0-9]+\]/.exec(card.title)?.[0];
+  if (title !== undefined) own[0] = `${'*'.repeat(card.level)} ${card.keyword ? card.keyword + ' ' : ''}${priority ? priority + ' ' : ''}${one(title)}${card.tags.length ? ` :${card.tags.join(':')}:` : ''}`;
   delProp(own, 'RETURNED');
   if (progress !== undefined) setProp(own, 'PROGRESS', progress);
   if (agent !== undefined) setProp(own, 'AGENT', agent);
