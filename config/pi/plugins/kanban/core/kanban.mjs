@@ -284,6 +284,8 @@ const titleCheck = title => {
   if (!title?.trim()) throw new Error('`--title` is required for `card add`.');
   // Org would read a leading keyword as the card's state.
   if (KEYWORDS.includes(title.trim().split(/\s/)[0])) throw new Error(`\`--title\` cannot start with ${KEYWORDS.slice(0, -1).map(k => `\`${k}\``).join(', ')}, or \`${KEYWORDS.at(-1)}\`.`);
+  // Nor end in what it would read as tags.
+  if (/\s:(?:[^\s:]+:)+$/.test(title.trim())) throw new Error('`--title` cannot end in `:word:`, which Org reads as tags.');
 };
 const QUEUES = ['WAIT', 'TODO', 'HOLD'];
 const cardsOf = org => parseOrg(org).cards.filter(c => c.section !== 'Unseen');
@@ -320,7 +322,7 @@ export function setCard(org, id, { title, progress, note, scheduled, state, agen
   }
   const lines = org.split('\n'), own = lines.splice(card.start, card.end - card.start), ts = orgStamp(now);
   // A new title keeps the state and the tags; a question's ASK stays as it is.
-  if (title !== undefined) own[0] = own[0].replace(/^(\*+\s+(?:(?:HOLD|TODO|WAIT|NEXT|DONE|CXLD)\s+)?).*?((?:\s+:(?:[^\s:]+:)+)?\s*)$/, (_, head, tags) => head + one(title) + tags);
+  if (title !== undefined) own[0] = `${'*'.repeat(card.level)} ${card.keyword ? card.keyword + ' ' : ''}${one(title)}${card.tags.length ? ` :${card.tags.join(':')}:` : ''}`;
   delProp(own, 'RETURNED');
   if (progress !== undefined) setProp(own, 'PROGRESS', progress);
   if (agent !== undefined) setProp(own, 'AGENT', agent);
@@ -1069,11 +1071,13 @@ async function main() {
       + '  | (used by the kanban extension) agent sent|result|ack <agent id> [<name>] [--queued] | agent missing <agent id>[:<name>]… | unseen add --msg <message id> --text …\n'
       + 'Use `ask` only for what the user can answer now and work cannot go on without; what waits on another result stays `WAIT` or `TODO`.');
   }
-  // An option of another command is refused rather than passed over.
+  // An option of another command is refused rather than passed over; `ask --on` keeps the card's own title, project,
+  // note, and helper.
+  if (name === 'ask' && values.on !== undefined) OPTIONS.ask = ['on', 'ask', 'recommend', 'unverified'];
   const takes = OPTIONS[name] ?? [], wrong = tokens.find(t => t.kind === 'option' && !['file', 'projects', ...takes].includes(t.name));
   if (wrong) {
     const list = takes.map(o => `\`--${o}\``), all = list.length > 2 ? `${list.slice(0, -1).join(', ')}, and ${list.at(-1)}` : list.join(' and ');
-    throw new Error(`\`${name || 'kanban.mjs'}\` takes no \`--${wrong.name}\`.${all ? ` It takes ${all}.` : ''}`);
+    throw new Error(`\`${name === 'ask' && values.on !== undefined ? 'ask --on' : name || 'kanban.mjs'}\` takes no \`--${wrong.name}\`.${all ? ` It takes ${all}.` : ''}`);
   }
   // The real file, so that a link to it shares its lock and archive.
   values.file = await realpath(values.file);

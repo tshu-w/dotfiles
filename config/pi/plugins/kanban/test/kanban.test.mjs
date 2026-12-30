@@ -156,6 +156,13 @@ test('changes a card: progress, state with a LOGBOOK line and its new place, day
   const asked = setCard(KANBAN, 'C261224-1', { title: '贴 BotFather' }, NOW).org;
   assert.deepEqual([card(asked, 'C261224-1').keyword, card(asked, 'C261224-1').title, card(asked, 'C261224-1').props.ASK], ['NEXT', '贴 BotFather', '贴不贴 </script><b>']);
   assert.throws(() => setCard(KANBAN, 'C261224-3', { title: 'DONE x' }, NOW), /`--title` cannot start with/);
+  assert.throws(() => setCard(KANBAN, 'C261224-3', { title: '处理 :PROPERTIES:' }, NOW), /^Error: `--title` cannot end in `:word:`, which Org reads as tags\.$/);
+  assert.throws(() => addCard(KANBAN, '', 'TODO', { title: '杂事 :a:b:' }, NOW), /cannot end in `:word:`/);
+  // A heading with no title, or tags only, keeps its state and tags.
+  for (const [line, want] of [['** TODO\n', '** TODO 新标题\n'], ['** TODO :work:\n', '** TODO 新标题 :work:\n']]) {
+    const bare = KANBAN.replace('** TODO 只有事\n', line);
+    assert.ok(setCard(bare, 'C261224-3', { title: '新标题' }, NOW).org.includes(want), line);
+  }
   assert.deepEqual(order(moved).slice(1, 4), ['WAIT:桥补 显示', 'WAIT:只有事', 'HOLD:以后']);
   assert.equal(card(setCard(moved, 'C261224-3', { scheduled: 'none' }, NOW).org, 'C261224-3').scheduled, '');
   const done = setCard(KANBAN, 'C261224-2', { done: true }, NOW).org;
@@ -401,6 +408,7 @@ test('CLI adds, changes, asks, answers, lists, and renders, archiving on its own
     assert.throws(() => run('card', 'set', other, '--to', 'WAIT'), e => e.stderr === '`card set` takes no `--to`. It takes `--title`, `--progress`, `--note`, `--state`, `--scheduled`, `--agent`, and `--project`.\n');
     assert.throws(() => run('card', 'done', other, '--state', 'WAIT'), e => /^`card done` takes no `--state`\. It takes `--progress`\.\n$/.test(e.stderr));
     assert.throws(() => run('list', '--title', 'x'), e => /^`list` takes no `--title`\.\n$/.test(e.stderr));
+    assert.throws(() => run('ask', '--on', other, '--title', '新', '--ask', '继续吗？', '--recommend', '继续', '--unverified', '无'), e => e.stderr === '`ask --on` takes no `--title`. It takes `--on`, `--ask`, `--recommend`, and `--unverified`.\n');
     assert.equal(parseOrg(readFileSync(file, 'utf8')).cards.find(c => c.props.ID === other).keyword, 'TODO');
     // card set renames with --title and moves with --state.
     assert.equal(run('card', 'set', other, '--state', 'WAIT', '--title', '改名后'), `${other} changed\n`);
