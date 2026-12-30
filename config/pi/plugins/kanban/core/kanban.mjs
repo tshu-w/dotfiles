@@ -309,12 +309,18 @@ export function addCard(org, archive, state, { title, project, progress = '', no
  * Changes open card `id`: its progress, note (the body text before any deeper heading), scheduled day (`none` clears
  * it), state (WAIT, TODO, HOLD; `done` and `cancel` close it), helper, and project. Any change ends a result's wait.
  */
-export function setCard(org, id, { progress, note, scheduled, state, agent, project, done = false, cancel = false }, now = new Date(), projects = '') {
+export function setCard(org, id, { title, progress, note, scheduled, state, agent, project, done = false, cancel = false }, now = new Date(), projects = '') {
   const card = byId(org, id);
   if (!card || ['DONE', 'CXLD'].includes(card.keyword)) throw new Error(`No open card: ${id}. Use \`card list\` for the open cards.`);
   if (state !== undefined && !QUEUES.includes(state)) throw new Error('`--state` takes `WAIT`, `TODO`, or `HOLD`.');
   if (card.keyword === 'NEXT' && (state !== undefined || done || cancel)) throw new Error(`${id} has a pending question. Use \`answer\` or \`withdraw\` first.`);
+  if (title !== undefined) {
+    if (!title.trim()) throw new Error('`--title` cannot be empty.');
+    titleCheck(title);
+  }
   const lines = org.split('\n'), own = lines.splice(card.start, card.end - card.start), ts = orgStamp(now);
+  // A new title keeps the state and the tags; a question's ASK stays as it is.
+  if (title !== undefined) own[0] = own[0].replace(/^(\*+\s+(?:(?:HOLD|TODO|WAIT|NEXT|DONE|CXLD)\s+)?).*?((?:\s+:(?:[^\s:]+:)+)?\s*)$/, (_, head, tags) => head + one(title) + tags);
   delProp(own, 'RETURNED');
   if (progress !== undefined) setProp(own, 'PROGRESS', progress);
   if (agent !== undefined) setProp(own, 'AGENT', agent);
@@ -1031,8 +1037,8 @@ export async function lock(file, prefix = 'kanban') {
 }
 
 async function main() {
-  const { values, positionals: [command, ...args] } = parseArgs({
-    allowPositionals: true,
+  const { values, positionals: [command, ...args], tokens } = parseArgs({
+    allowPositionals: true, tokens: true,
     options: {
       file: { type: 'string', default: FILE }, projects: { type: 'string', default: PROJECTS }, out: { type: 'string' },
       title: { type: 'string' }, project: { type: 'string' }, progress: { type: 'string' }, note: { type: 'string' },
@@ -1042,6 +1048,10 @@ async function main() {
       queued: { type: 'boolean' }, msg: { type: 'string' }, preview: { type: 'boolean' },
     },
   });
+  // The options each command takes, besides --file and --projects.
+  const OPTIONS = { '': ['out', 'preview'], ask: ['on', 'title', 'project', 'ask', 'recommend', 'unverified', 'note', 'agent'], answer: ['option', 'text', 'ver', 'to'],
+    'card add': ['title', 'project', 'progress', 'note', 'agent', 'scheduled'], 'card set': ['title', 'progress', 'note', 'state', 'scheduled', 'agent', 'project'],
+    'card done': ['progress'], 'agent sent': ['queued'], 'unseen add': ['msg', 'text'] };
   // How many words each command takes after its name, as [least, most].
   const SHAPES = { '': [0, 0], ask: [0, 0], answer: [1, 1], withdraw: [1, 1], list: [0, 0], rollover: [0, 0], handled: [1, Infinity], seen: [1, Infinity],
     'card add': [1, 1], 'card set': [1, 1], 'card done': [1, 1], 'card cancel': [1, 1], 'card ack': [1, 1], 'card list': [0, 0],
@@ -1051,13 +1061,19 @@ async function main() {
   if (count < least || count > most) {
     throw new Error('usage: kanban.mjs [--out <file>] [--preview]\n'
       + '  | card add WAIT|TODO|HOLD --title … [--project …] [--progress …] [--note …] [--agent <agent id>] [--scheduled YYYY-MM-DD]\n'
-      + '  | card set <card id> [--progress …] [--note …] [--state WAIT|TODO|HOLD] [--scheduled YYYY-MM-DD|none] [--agent …] [--project …]\n'
+      + '  | card set <card id> [--title …] [--progress …] [--note …] [--state WAIT|TODO|HOLD] [--scheduled YYYY-MM-DD|none] [--agent …] [--project …]\n'
       + '  | card done <card id> [--progress …] | card cancel <card id> | card ack <card id> | card list\n'
       + '  | ask --on <card id> --ask … --recommend … --unverified … | ask --title … [--project …] --ask … --recommend … --unverified …\n'
       + '  | answer <card id> [--option 同意建议|不同意|再讲讲] [--text …] [--ver …] [--to WAIT|TODO|HOLD|DONE] | withdraw <card id> | list\n'
       + '  | seen <message id>… | handled <note id>… | rollover\n'
       + '  | (used by the kanban extension) agent sent|result|ack <agent id> [<name>] [--queued] | agent missing <agent id>[:<name>]… | unseen add --msg <message id> --text …\n'
       + 'Use `ask` only for what the user can answer now and work cannot go on without; what waits on another result stays `WAIT` or `TODO`.');
+  }
+  // An option of another command is refused rather than passed over.
+  const takes = OPTIONS[name] ?? [], wrong = tokens.find(t => t.kind === 'option' && !['file', 'projects', ...takes].includes(t.name));
+  if (wrong) {
+    const list = takes.map(o => `\`--${o}\``), all = list.length > 2 ? `${list.slice(0, -1).join(', ')}, and ${list.at(-1)}` : list.join(' and ');
+    throw new Error(`\`${name || 'kanban.mjs'}\` takes no \`--${wrong.name}\`.${all ? ` It takes ${all}.` : ''}`);
   }
   // The real file, so that a link to it shares its lock and archive.
   values.file = await realpath(values.file);
@@ -1139,8 +1155,8 @@ async function act(values, command, args) {
       await write({ org: ackCard(org, id) });
       return console.log(`${id} changed`);
     }
-    const { progress, note, state, scheduled, agent, project } = values;
-    await write(setCard(org, id, { progress, note, state, scheduled, agent, project, done: verb === 'done', cancel: verb === 'cancel' }, new Date(), project ? await projects() : ''));
+    const { title, progress, note, state, scheduled, agent, project } = values;
+    await write(setCard(org, id, { title, progress, note, state, scheduled, agent, project, done: verb === 'done', cancel: verb === 'cancel' }, new Date(), project ? await projects() : ''));
     return console.log(`${id} ${verb === 'done' ? 'is DONE' : verb === 'cancel' ? 'is CXLD' : 'changed'}`);
   }
   if (command === 'agent') {

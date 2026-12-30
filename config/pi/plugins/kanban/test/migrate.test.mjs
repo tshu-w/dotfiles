@@ -210,7 +210,7 @@ test('applies in place: backs up, writes the kanban, carries the state over, the
     writeFileSync(join(state, 's1.json'), '{"mark":"m","done":["a#0"]}');
     writeFileSync(join(dir, 'map.json'), '{"C9": {}}');
     assert.match(run('--org', org, '--map', join(dir, 'map.json')).stderr, /`map\.json` names cards not in `relay\.org`: C9/);
-    const rehearsal = run('--org', org, '--out', join(dir, 'out'));
+    const rehearsal = run('--org', org, '--out', join(dir, 'out'), '--now', '2026-12-29T20:30');
     assert.equal(rehearsal.status, 0);
     assert.match(rehearsal.stdout, /relay\.org 12 headings -> kanban\.org 9 \+ archive 3; old archive 2 -> 2\nprojects\.org: :ID: added to pi-domo\n$/);
     assert.deepEqual(readdirSync(join(dir, 'out')).sort(), ['archive', 'kanban.org', 'projects.org']);

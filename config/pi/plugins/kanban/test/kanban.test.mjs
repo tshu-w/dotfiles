@@ -150,6 +150,12 @@ test('changes a card: progress, state with a LOGBOOK line and its new place, day
   const c = card(moved, 'C261224-3');
   assert.deepEqual([c.keyword, c.props.PROGRESS, c.scheduled, c.body], ['WAIT', '开始了', '2027-01-02 Sat', '新说法\n*** 子标题不是卡'.split('\n')[0]]);
   assert.deepEqual(logOf(c)[0], { to: 'WAIT', from: 'TODO', ts: '2026-12-24 Thu 20:05', note: [] });
+  // A new title keeps the keyword and the tags; on a question it leaves the question as it is.
+  const renamed = setCard(KANBAN.replace('** TODO 只有事\n', '** TODO 只有事 :work:\n'), 'C261224-3', { title: '换个名字' }, NOW).org;
+  assert.match(renamed, /^\*\* TODO 换个名字 :work:$/m);
+  const asked = setCard(KANBAN, 'C261224-1', { title: '贴 BotFather' }, NOW).org;
+  assert.deepEqual([card(asked, 'C261224-1').keyword, card(asked, 'C261224-1').title, card(asked, 'C261224-1').props.ASK], ['NEXT', '贴 BotFather', '贴不贴 </script><b>']);
+  assert.throws(() => setCard(KANBAN, 'C261224-3', { title: 'DONE x' }, NOW), /`--title` cannot start with/);
   assert.deepEqual(order(moved).slice(1, 4), ['WAIT:桥补 显示', 'WAIT:只有事', 'HOLD:以后']);
   assert.equal(card(setCard(moved, 'C261224-3', { scheduled: 'none' }, NOW).org, 'C261224-3').scheduled, '');
   const done = setCard(KANBAN, 'C261224-2', { done: true }, NOW).org;
@@ -390,6 +396,15 @@ test('CLI adds, changes, asks, answers, lists, and renders, archiving on its own
     assert.equal(run('rollover').trim(), `0 archived to ${realpathSync(dir)}/archive/kanban.org_archive`);
     assert.throws(() => run('card', 'move', id), e => /usage/.test(e.stderr));
     assert.throws(() => run('answer'), e => /usage/.test(e.stderr));
+    // An option of another command is refused, and nothing is written.
+    const other = run('card', 'add', 'TODO', '--title', '改名前').trim();
+    assert.throws(() => run('card', 'set', other, '--to', 'WAIT'), e => e.stderr === '`card set` takes no `--to`. It takes `--title`, `--progress`, `--note`, `--state`, `--scheduled`, `--agent`, and `--project`.\n');
+    assert.throws(() => run('card', 'done', other, '--state', 'WAIT'), e => /^`card done` takes no `--state`\. It takes `--progress`\.\n$/.test(e.stderr));
+    assert.throws(() => run('list', '--title', 'x'), e => /^`list` takes no `--title`\.\n$/.test(e.stderr));
+    assert.equal(parseOrg(readFileSync(file, 'utf8')).cards.find(c => c.props.ID === other).keyword, 'TODO');
+    // card set renames with --title and moves with --state.
+    assert.equal(run('card', 'set', other, '--state', 'WAIT', '--title', '改名后'), `${other} changed\n`);
+    assert.deepEqual(['keyword', 'title'].map(k => parseOrg(readFileSync(file, 'utf8')).cards.find(c => c.props.ID === other)[k]), ['WAIT', '改名后']);
     assert.throws(() => run('--thread', 'x'), e => /thread/.test(e.stderr));
     writeFileSync(file, readFileSync(file, 'utf8').replace('* Others\n', '* Others\n** TODO 手加\n'));
     run('list');
