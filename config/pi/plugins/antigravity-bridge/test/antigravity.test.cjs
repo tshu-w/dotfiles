@@ -3794,7 +3794,7 @@ test("cancel deadline survives a parked MCP request and late prompt activity", a
   const { client } = await connectMcpClient(t, connection);
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const rejected = assert.rejects(connection.request("session/prompt", { sessionId: "parked", wait: true }, { timeoutMs: 0 }),
-    { name: "AbortError", message: "ACP cancellation timed out" });
+    { name: "AbortError", message: "Antigravity cancellation timed out" });
   await connection.request("echo", {});
   const call = client.callTool({ name: "echo", arguments: {} }, undefined, { timeout: 2_000_000 }).catch(() => {});
   await began.promise;

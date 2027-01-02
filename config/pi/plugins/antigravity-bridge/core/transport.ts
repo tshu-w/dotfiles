@@ -85,7 +85,7 @@ export async function createAcpConnection(cwd: string, callbacks: AcpCallbacks, 
   const closeHttp = () => { http.close(); http.closeAllConnections(); };
   if (signal?.aborted) { closeHttp(); signal.throwIfAborted(); }
   const address = http.address();
-  if (!address || typeof address === "string") { closeHttp(); throw new Error("ACP MCP listener failed"); }
+  if (!address || typeof address === "string") { closeHttp(); throw new Error("Failed to start local Antigravity tool server"); }
   host = `127.0.0.1:${address.port}`;
   const mcpServer = { type: "http" as const, name: serverName, url: `http://${host}/mcp`, headers: [{ name: "Authorization", value: token }] };
 
@@ -106,26 +106,26 @@ export async function createAcpConnection(cwd: string, callbacks: AcpCallbacks, 
     for (const s of active) void s.close().catch(() => {});
     active.clear(); closeHttp();
   }
-  const send = (message: any) => { if (closed) throw new Error("Antigravity connection closed. Send a new message to continue."); child.stdin.write(`${JSON.stringify(message)}\n`, (err) => { if (err) close(new Error("ACP write failed")); }); };
+  const send = (message: any) => { if (closed) throw new Error("Antigravity connection closed. Send a new message to continue."); child.stdin.write(`${JSON.stringify(message)}\n`, (err) => { if (err) close(new Error("Failed to write to Antigravity")); }); };
   function request(method: string, params: any, options: AcpRequestOptions = {}): Promise<any> {
     if (closed) return Promise.reject(new Error("Antigravity connection closed. Send a new message to continue."));
-    if (options.signal?.aborted) return Promise.reject(new Error("ACP request aborted"));
+    if (options.signal?.aborted) return Promise.reject(new Error("Antigravity request aborted"));
     return new Promise((res, rej) => {
       const id = ++nextId, entry: PendingRequest = { method, sessionId: params?.sessionId, resolve: res, reject: rej, timeoutMs: options.timeoutMs ?? (method === "session/prompt" ? 600_000 : 30_000), toolWaits: 0 };
       pending.set(id, entry);
-      const abort = () => close(new Error("ACP request aborted"));
+      const abort = () => close(new Error("Antigravity request aborted"));
       entry.removeAbort = bindAbort(options.signal, abort);
       if (options.signal?.aborted) return abort();
       watch(entry);
-      try { send({ jsonrpc: "2.0", id, method, params }); entry.sent = true; } catch { close(new Error("ACP write failed")); }
+      try { send({ jsonrpc: "2.0", id, method, params }); entry.sent = true; } catch { close(new Error("Failed to write to Antigravity")); }
     });
   }
 
   child.on("error", () => close(new Error("Unable to start agy ACP; check the agy executable")));
-  child.stdin.on("error", () => close(new Error("ACP input failed")));
-  child.stdout.on("error", () => close(new Error("ACP output failed")));
+  child.stdin.on("error", () => close(new Error("Antigravity input stream failed")));
+  child.stdout.on("error", () => close(new Error("Antigravity output stream failed")));
   child.on("exit", (code, sig) => { clearTimeout(killTimer); close(new Error(`agy ACP exited (${sig ?? code})`)); clearTimeout(killTimer); });
-  lines.on("close", () => { if (!closed) close(new Error("ACP output closed")); });
+  lines.on("close", () => { if (!closed) close(new Error("Antigravity output stream closed")); });
   lines.on("line", (line) => {
     if (closed) return;
     try {
@@ -168,7 +168,7 @@ export async function createAcpConnection(cwd: string, callbacks: AcpCallbacks, 
         const e = [...pending.values()].find((x) => x.method === "session/prompt" && x.sessionId === sessionId);
         if (!e) throw new Error("Antigravity has no active prompt to cancel");
         send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
-        e.cancelling = true; clearTimeout(e.timer); e.timer = setTimeout(() => close(new Error("ACP cancellation timed out")), 30_000);
+        e.cancelling = true; clearTimeout(e.timer); e.timer = setTimeout(() => close(new Error("Antigravity cancellation timed out")), 30_000);
       },
       setPromptWatchdog(sessionId: string, options: { timeoutMs?: number }) {
         for (const e of pending.values()) if (e.method === "session/prompt" && e.sessionId === sessionId) { e.timeoutMs = options.timeoutMs ?? 600_000; watch(e); }
