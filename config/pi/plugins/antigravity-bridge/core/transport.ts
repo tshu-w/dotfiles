@@ -55,7 +55,7 @@ export async function createAcpConnection(cwd: string, callbacks: AcpCallbacks, 
     if (e.cancelling) return;
     clearTimeout(e.timer);
     if (closed || ![...pending.values()].includes(e) || !e.timeoutMs || e.toolWaits) return;
-    e.timer = setTimeout(() => close(new Error(`ACP request timed out: ${e.method}`)), e.timeoutMs);
+    e.timer = setTimeout(() => close(new Error("Antigravity request timed out.")), e.timeoutMs);
   }
 
   const http = createServer(async (req, res) => {
@@ -98,7 +98,7 @@ export async function createAcpConnection(cwd: string, callbacks: AcpCallbacks, 
   const shutdown = Promise.race([stopped, new Promise<never>((_, rej) => { child.once("error", () => { if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) rej(new Error("Could not confirm agy ACP exited")); }); })]);
   void shutdown.catch(() => {});
 
-  function close(error = new Error("ACP connection closed")) {
+  function close(error = new Error("Antigravity connection closed. Send a new message to continue.")) {
     if (closed) return; closed = true;
     for (const e of pending.values()) { clearTimeout(e.timer); e.removeAbort?.(); e.reject(e.method === "session/prompt" && e.sent ? new DOMException(error.message, "AbortError") : error); }
     pending.clear(); lines.close(); child.stdin.destroy(); child.stdout.destroy();
@@ -106,9 +106,9 @@ export async function createAcpConnection(cwd: string, callbacks: AcpCallbacks, 
     for (const s of active) void s.close().catch(() => {});
     active.clear(); closeHttp();
   }
-  const send = (message: any) => { if (closed) throw new Error("ACP connection closed"); child.stdin.write(`${JSON.stringify(message)}\n`, (err) => { if (err) close(new Error("ACP write failed")); }); };
+  const send = (message: any) => { if (closed) throw new Error("Antigravity connection closed. Send a new message to continue."); child.stdin.write(`${JSON.stringify(message)}\n`, (err) => { if (err) close(new Error("ACP write failed")); }); };
   function request(method: string, params: any, options: AcpRequestOptions = {}): Promise<any> {
-    if (closed) return Promise.reject(new Error("ACP connection closed"));
+    if (closed) return Promise.reject(new Error("Antigravity connection closed. Send a new message to continue."));
     if (options.signal?.aborted) return Promise.reject(new Error("ACP request aborted"));
     return new Promise((res, rej) => {
       const id = ++nextId, entry: PendingRequest = { method, sessionId: params?.sessionId, resolve: res, reject: rej, timeoutMs: options.timeoutMs ?? (method === "session/prompt" ? 600_000 : 30_000), toolWaits: 0 };
@@ -152,7 +152,7 @@ export async function createAcpConnection(cwd: string, callbacks: AcpCallbacks, 
           const rc = m.error.code, code = Number.isSafeInteger(rc) || (typeof rc === "string" && /^-?\d{1,16}$/.test(rc)) ? rc : undefined;
           // Upstream text stays out of the message, which error classifiers read; only an invalid-params detail is kept apart.
           const detail = Number(code) === -32602 && typeof m.error.message === "string" ? m.error.message.replace(/[\s\x00-\x1f\x7f]+/g, " ").trim().slice(0, 200) : "";
-          entry.reject(Object.assign(new Error(isAuthenticationRequired({ code }) ? "Antigravity is not signed in. Run agy to sign in." : `ACP ${entry.method} failed${code === undefined ? "" : ` (${code})`}`), { code, ...(detail ? { detail } : {}) }));
+          entry.reject(Object.assign(new Error(isAuthenticationRequired({ code }) ? "Antigravity is not signed in. Run `agy` on the machine running Pi to sign in." : `Antigravity request failed${code === undefined ? "" : ` (${code})`}`), { code, ...(detail ? { detail } : {}) }));
         } else entry.resolve(m.result);
       }
     } catch { close(new Error("Invalid ACP message or update callback failed")); }

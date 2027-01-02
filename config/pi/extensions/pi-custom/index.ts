@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext, KeybindingsManager } from "@earendil-works/pi-coding-agent";
-import { CustomEditor, DefaultPackageManager, getAgentDir, InteractiveMode } from "@earendil-works/pi-coding-agent";
+import { CONFIG_DIR_NAME, CustomEditor, DefaultPackageManager, getAgentDir, InteractiveMode } from "@earendil-works/pi-coding-agent";
 import type { EditorTheme, TUI } from "@earendil-works/pi-tui";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { execFile, spawn } from "node:child_process";
@@ -84,6 +84,36 @@ export async function findDirtyGitPackages(gitRoot: string): Promise<string[]> {
     if (unsafe) dirty.push(`${o}/${r}`);
   }
   return dirty;
+}
+
+/**
+ * The HEAD of each git package clone and the version of each npm package, of the user's and the project's installs, to
+ * tell an update that changed something.
+ */
+async function installedPackages(roots: string[]): Promise<string> {
+  const seen: string[] = [], read = (file: string) => { try { return JSON.parse(readFileSync(file, "utf8")); } catch { return undefined; } };
+  const head = (dir: string) => new Promise<string>((res) => execFile("git", ["-C", dir, "rev-parse", "HEAD"], { encoding: "utf8", timeout: 30_000 }, (err, out) => res(err ? "" : out.trim())));
+  const clones = async (dir: string): Promise<void> => {
+    if (existsSync(join(dir, ".git"))) return void seen.push(`${dir}@${await head(dir)}`);
+    for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) if (entry.isDirectory()) await clones(join(dir, entry.name));
+  };
+  for (const root of roots) {
+    await clones(join(root, "git"));
+    for (const name of Object.keys(read(join(root, "npm", "package.json"))?.dependencies ?? {})) seen.push(`${root}:${name}@${read(join(root, "npm", "node_modules", name, "package.json"))?.version ?? ""}`);
+  }
+  return seen.sort().join("\n");
+}
+
+const UPDATE_FAILED = "Extension update failed. Run `pi update --extensions` to see why.";
+/** `pi update --extensions` unless a git package clone has local work; tells only of a change, a skip, or a failure. */
+export async function updateExtensions(agentDir: string, cwd: string, notify: (text: string, level: "info" | "warning") => void, update: () => Promise<number>) {
+  try {
+    const dirty = await findDirtyGitPackages(join(agentDir, "git"));
+    if (dirty.length) return notify(`Skipped extension updates (local changes in ${dirty.join(", ")})`, "warning");
+    const roots = [agentDir, join(cwd, CONFIG_DIR_NAME)], before = await installedPackages(roots);
+    if ((await update()) !== 0) return notify(UPDATE_FAILED, "warning");
+    if ((await installedPackages(roots)) !== before) notify("Extensions updated. Run /restart to load them.", "info");
+  } catch { notify(UPDATE_FAILED, "warning"); }
 }
 
 export class TopBorderEditor extends CustomEditor {
@@ -180,15 +210,8 @@ export default async function piCustom(pi: ExtensionAPI) {
     if (event.reason === "startup" && !packageUpdateStarted && !process.env.PI_OFFLINE) {
       packageUpdateStarted = true; const cacheDir = join(getAgentDir(), "cache", "pi-custom"); mkdirSync(cacheDir, { recursive: true });
       if (claimPackageUpdate(join(cacheDir, "package-update.json"), join(cacheDir, "package-update.lock"), Date.now())) {
-        const safeUi = (fn: () => void) => { try { fn(); } catch {} };
-        const finish = (text: string) => { safeUi(() => ctx.ui.setStatus("pi-custom-package-update", text)); setTimeout(() => safeUi(() => ctx.ui.setStatus("pi-custom-package-update", undefined)), 15_000).unref(); };
-        safeUi(() => ctx.ui.setStatus("pi-custom-package-update", "pkg update…"));
-        void (async () => {
-          const dirty = await findDirtyGitPackages(join(getAgentDir(), "git"));
-          if (dirty.length) { safeUi(() => ctx.ui.notify(`pkg update: skipped pi update --extensions (local changes: ${dirty.join(", ")})`, "warning")); return finish("pkg updated (extensions skipped)"); }
-          const code = await new Promise<number>((res) => { const c = spawn("pi", ["update", "--extensions"], { cwd: ctx.cwd, env: process.env, stdio: "ignore" }); c.on("error", () => res(-1)); c.on("close", (n) => res(n ?? -1)); });
-          finish(code !== 0 ? "pkg update failed" : "pkg updated");
-        })().catch(() => finish("pkg update failed"));
+        void updateExtensions(getAgentDir(), ctx.cwd, (text, level) => { try { ctx.ui.notify(text, level); } catch {} },
+          () => new Promise<number>((res) => { const c = spawn("pi", ["update", "--extensions"], { cwd: ctx.cwd, env: process.env, stdio: "ignore" }); c.on("error", () => res(-1)); c.on("close", (n) => res(n ?? -1)); }));
       }
     }
   });
@@ -200,7 +223,7 @@ export default async function piCustom(pi: ExtensionAPI) {
   pi.registerCommand("restart", {
     description: "Restart pi, optionally sending a message after restart",
     handler: async (rawArgs, ctx) => {
-      if (ctx.mode !== "tui") { ctx.ui.notify("/restart is only available in TUI mode", "error"); return; }
+      if (ctx.mode !== "tui") { ctx.ui.notify("/restart requires interactive mode.", "error"); return; }
       const cont = rawArgs.trim(), file = ctx.sessionManager.getSessionFile(), cmd = piOnPath(), execve = process.execve;
       const args = [...(cmd ? [cmd] : [process.execPath, process.argv[1]]), ...(file ? ["--session", file] : []), ...(cont ? [cont] : [])];
       process.once("exit", () => { try { execve?.(args[0], args, process.env as Record<string, string>); } catch {} });

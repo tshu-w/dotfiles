@@ -136,12 +136,41 @@ test("/stop says so when it cannot reach the Session to stop its turn", async ()
 	world.release();
 });
 
+test("/stop in a group that cannot reach the Session points to /logs in the private chat with the bot", async () => {
+	world = new World();
+	const broken = join(world.base, "pd-broken");
+	const pd = join(world.base, "pd-until-broken");
+	writeFileSync(pd, `#!/bin/sh\nif [ -e '${broken}' ]; then echo 'pd is broken' >&2; exit 1; fi\nexec pd "$@"\n`, { mode: 0o755 });
+	const daemon = await world.start({ pd });
+	const group = { id: -100, type: "supergroup", title: "Team" };
+	world.bot.send("hold on", { chat: group, from: 42 });
+	await until(() => daemon.links.get("-100")?.running, "the turn");
+	writeFileSync(broken, "");
+	const rpc = daemon.links.get("-100")!.rpc!;
+	rpc.child.kill("SIGKILL");
+	await rpc.closed;
+	world.bot.send("/stop", { chat: group, from: 42 });
+	await until(() => world!.bot.sent("🔴 停止失败。请重试，或在与 bot 的私聊里用 /logs 查看错误。").length, "the failure");
+	assert.equal(world.bot.sent("🔴 停止失败。请重试，或用 /logs 查看错误。").length, 0);
+	world.release();
+});
+
 test("a turn that fails after Pi's retries is told of", async () => {
 	world = new World();
 	await world.start();
 	world.bot.send("please fail");
 	await until(() => world!.bot.sent("🔴 处理失败。请重新发送，或用 /logs 查看错误。").length, "the failure notice");
 	assert.ok(world.log.some((line) => line.includes("telegram: run chat 42: provider down")));
+});
+
+test("in a group, a failure points to /logs in the private chat with the bot", async () => {
+	world = new World();
+	await world.start();
+	const group = { id: -100, type: "supergroup", title: "Team" };
+	world.bot.send("please fail", { chat: group, from: 42 });
+	await until(() => world!.bot.sent("🔴 处理失败。请重新发送，或在与 bot 的私聊里用 /logs 查看错误。").length, "the failure notice");
+	assert.equal(world.bot.sent("🔴 处理失败。请重新发送，或在与 bot 的私聊里用 /logs 查看错误。")[0]!.body.chat_id, "-100");
+	assert.equal(world.bot.sent("🔴 处理失败。请重新发送，或用 /logs 查看错误。").length, 0);
 });
 
 test("/new waits for the running turn, then later messages go to a new main Agent", async () => {

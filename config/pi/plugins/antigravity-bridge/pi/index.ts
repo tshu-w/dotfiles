@@ -67,7 +67,7 @@ export function registerAntigravity(pi: ExtensionAPI, options: { idleMs?: number
       let models;
       try { models = await discoverModels(router.context()?.cwd ?? process.cwd(), signal); }
       catch (error) {
-        if (!signal.aborted) router.context()?.ui.notify(`Could not refresh Antigravity models (${isAuthenticationRequired(error) ? "agy is not signed in" : (error as Error).message}).`, "warning");
+        if (!signal.aborted) router.context()?.ui.notify(isAuthenticationRequired(error) ? "Could not refresh Antigravity models (not signed in). Run `agy` to sign in." : `Could not refresh Antigravity models (${(error as Error).message}).`, "warning");
         throw error;
       }
       if (await publish({ persist: { models: models.map((m) => ({ ...m, api: PROVIDER_ID, provider: PROVIDER_ID, baseUrl: "https://cloudcode-pa.googleapis.com" })), checkedAt: Date.now() } })) g[MODELS_KEY] = models;

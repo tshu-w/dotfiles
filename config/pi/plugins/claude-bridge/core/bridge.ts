@@ -16,7 +16,7 @@ import { bindAbort, digest, finishStream, outputFor, projectSystemPrompt } from 
 export interface ClaudeSession { piSessionId: string; sessionId: string; cwd: string; size: number; tip: string; lastUuid?: string; answered?: boolean; delivered?: Record<string, string>; pending?: string[]; }
 export interface BridgeState extends Partial<ClaudeSession> { piSessionId: string; points?: ClaudeSession[]; }
 
-const USAGE_CREDITS_ERROR = "Claude Code billing: this provider only allows subscription usage. Some requests may already have been charged. Check claude.ai/settings/usage and ensure usage credits are disabled, then reload Pi before retrying.";
+const USAGE_CREDITS_ERROR = "Claude Code billing: this provider only allows subscription usage. Some requests may already have been charged. Check claude.ai/settings/usage and ensure usage credits are disabled, then restart Pi before retrying.";
 const RESUME_FAILURE = /No conversation found|No message found with message\.uuid|Resume rejected by --resume-drops-turn|Failed to resume session|--resume requires a valid session/;
 const REQUEST_RECORDS = new Set(["api-request", "api-request-shape", "api-request-blob"]);
 // CONFIRM_MS: how long streamed tool calls wait for Claude Code's record of them before the request fails.

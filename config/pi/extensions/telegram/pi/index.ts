@@ -3,7 +3,8 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { execFile } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { homedir } from "node:os";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { Type } from "typebox";
@@ -122,7 +123,8 @@ export default function telegram(pi: ExtensionAPI) {
 						if (await control("status", {}, { timeout: 2000 }).then(() => true, () => false)) return ctx.ui.notify("Telegram 服务已启动。", "info");
 						await delay(250);
 					}
-					ctx.ui.notify(`🔴 Telegram 服务没有启动。请确认已用 launchctl bootstrap 加载 ${LABEL}。`, "error");
+					const rel = relative(homedir(), p.log), log = rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel) ? `~${sep}${rel}` : p.log;
+					ctx.ui.notify(`🔴 Telegram 服务没有启动。查看 ${log}；首次使用请先按 README 加载服务。`, "error");
 				} else if (action === "stop" && id === undefined) {
 					rmSync(paths().enabled, { force: true });
 					await control("stop").catch((error) => {

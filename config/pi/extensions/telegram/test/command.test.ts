@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { paths } from "../pi/control.ts";
@@ -96,6 +97,23 @@ test("/telegram manages the daemon's token and allowed users, and says so when i
 	const second = await daemon();
 	assert.deepEqual(await started, [["info", "Telegram 服务已启动。"]]);
 	await second.shutdown(0);
+});
+
+test("/telegram start that finds no daemon points to its log, in ~ when under the home directory", { timeout: 90000 }, async () => {
+	const pi = load();
+	assert.ok(!p.log.startsWith(`${homedir()}/`));
+	assert.deepEqual(await pi.run("start"), [["error", `🔴 Telegram 服务没有启动。查看 ${p.log}；首次使用请先按 README 加载服务。`]]);
+	// Under the home directory, even one given with a trailing slash.
+	const saved = process.env.XDG_STATE_HOME, home = process.env.HOME;
+	delete process.env.XDG_STATE_HOME;
+	process.env.HOME = `${homedir()}/`;
+	try {
+		assert.deepEqual(await pi.run("start"), [["error", "🔴 Telegram 服务没有启动。查看 ~/.local/state/pi/telegram/daemon.log；首次使用请先按 README 加载服务。"]]);
+	} finally {
+		if (saved === undefined) delete process.env.XDG_STATE_HOME;
+		else process.env.XDG_STATE_HOME = saved;
+		process.env.HOME = home;
+	}
 });
 
 test("the telegram tool is active in a chat's Session only, which goes without message_user and questionnaire", async () => {

@@ -12,8 +12,8 @@ export type NativeUsageSnapshot = Omit<NativeGenerationUsage, "index"> & {
 };
 
 type Fields = Map<number, Array<{ wire: number; value: number | bigint | Buffer }>>;
-const NOT_VERIFIED = "Antigravity turn not verified";
-function notVerified(reason = "malformed native record"): never { throw new Error(`${NOT_VERIFIED}: ${reason}`); }
+const NOT_VERIFIED = "Antigravity could not verify this response. Send a new message to continue.";
+function notVerified(reason = "malformed native record"): never { throw Object.assign(new Error(NOT_VERIFIED), { reason }); }
 function rethrow(error: unknown, reason: string): never { if (error instanceof Error && error.message.startsWith(NOT_VERIFIED)) throw error; return notVerified(reason); }
 
 function readVarint(data: Buffer, state: { off: number }): number | bigint {

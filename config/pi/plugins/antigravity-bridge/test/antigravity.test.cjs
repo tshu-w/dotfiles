@@ -1008,7 +1008,8 @@ test("native tool rounds report each generation once to Pi cache-miss detection"
 
 test("missing or stale used observations cannot publish an occupancy pair or retry", async (t) => {
   for (const phase of ["missing", "stale", "same-generation", "same-generation-new-update"]) {
-    const h = harness(t, undefined, {}, { omitUsageUpdate: true,
+    const failures = [];
+    const h = harness(t, undefined, {}, { omitUsageUpdate: true, onContextFailure: (...args) => failures.push(args),
       ...(phase.startsWith("same-generation") ? { lastUsage: { index: 0, input: 1, output: 0, cacheRead: 0, cacheWrite: 0 } } : {}),
     });
     const messages = [user("usage")], first = await started(h, messages);
@@ -1024,7 +1025,8 @@ test("missing or stale used observations cannot publish an occupancy pair or ret
     first.connection.chunk("done"); first.connection.finish();
     const answer = await stream.result();
     assert.equal(answer.stopReason, "error", phase);
-    assert.equal(answer.errorMessage, `Antigravity turn not verified: ${phase === "missing" ? "no ACP usage update" : "stale ACP usage"}`, phase);
+    assert.equal(answer.errorMessage, "Antigravity could not verify this response. Send a new message to continue.", phase);
+    assert.deepEqual(failures, [[`Antigravity turn not verified: ${phase === "missing" ? "no ACP usage update" : "stale ACP usage"}`]], phase);
     assert.equal(answer.usage.antigravity, undefined);
     assert.equal(ai.isRetryableAssistantError(answer), false);
     assert.equal(ai.isContextOverflow(answer, model.contextWindow), false);
@@ -1037,7 +1039,8 @@ test("a trailing empty generation ends only a silent post-tool turn, after its c
   for (const phase of ["silent", "text", "no-tool", "steer", "truncated", "over_budget"]) {
     const lastIntegrity = phase === "truncated" ? { status: "truncated", generationIndex: 1, reason: "max_token_limit" }
       : phase === "over_budget" ? { status: "over_budget", generationIndex: 1, reason: "estimated_over_max" } : undefined;
-    const h = harness(t, undefined, {}, { omitUsageUpdate: true, lastIntegrity, usageReader: () => ({
+    const failures = [];
+    const h = harness(t, undefined, {}, { omitUsageUpdate: true, lastIntegrity, onContextFailure: (...args) => failures.push(args), usageReader: () => ({
       beginPrompt() {}, observeContext() {},
       readTool: () => ({ ...toolRow, generationIndex: 0, totalTokens: 1, generations: [toolRow], contextIntegrity: { status: "intact" } }),
       readCompletion: () => ({ ...toolRow, generationIndex: 0, totalTokens: 1, generations: [toolRow, emptyRow], contextIntegrity: lastIntegrity ?? { status: "intact" }, trailingEmpty: true }),
@@ -1065,7 +1068,8 @@ test("a trailing empty generation ends only a silent post-tool turn, after its c
       assert.equal(ai.isContextOverflow(answer, model.contextWindow), true, phase);
       assert.equal(first.connection.closed, true, phase);
     } else {
-      assert.equal(answer.errorMessage, "Antigravity turn not verified: trailing empty generation", phase);
+      assert.equal(answer.errorMessage, "Antigravity could not verify this response. Send a new message to continue.", phase);
+      assert.deepEqual(failures, [["Antigravity turn not verified: trailing empty generation"]], phase);
       assert.equal(ai.isRetryableAssistantError(answer), false, phase);
       assert.equal(first.connection.closed, true, phase);
     }
@@ -1085,12 +1089,14 @@ test("empty or invalid prompts fail before a native history import or prompt", a
 });
 
 test("unavailable native tool usage stops before delivering a Pi tool", async (t) => {
-  const h = harness(t, undefined, {}, { usageReader: () => ({ beginPrompt() {}, readTool() { throw new Error("Antigravity turn not verified: tool call not found in native trajectory"); } }) });
+  const failures = [];
+  const h = harness(t, undefined, {}, { onContextFailure: (...args) => failures.push(args), usageReader: () => ({ beginPrompt() {}, readTool() { throw Object.assign(new Error("Antigravity could not verify this response. Send a new message to continue."), { reason: "tool call not found in native trajectory" }); } }) });
   const { stream, connection } = await started(h, [user("tool")]);
-  await assert.rejects(connection.handlers.tool("echo", { value: "side effect" }), /Antigravity turn not verified/);
+  await assert.rejects(connection.handlers.tool("echo", { value: "side effect" }), /Antigravity could not verify this response/);
   const answer = await stream.result();
   assert.equal(answer.stopReason, "error");
-  assert.equal(answer.errorMessage, "Antigravity turn not verified: tool call not found in native trajectory");
+  assert.equal(answer.errorMessage, "Antigravity could not verify this response. Send a new message to continue.");
+  assert.deepEqual(failures, [["Antigravity turn not verified: tool call not found in native trajectory"]]);
   assert.equal(ai.isRetryableAssistantError(answer), false);
   assert.equal(ai.isContextOverflow(answer, model.contextWindow), false);
   assert.equal(answer.content.some(block => block.type === "toolCall"), false);
@@ -1237,7 +1243,8 @@ test("cancelled or superseded truncation cannot publish a late overflow", async 
 });
 
 test("overflow text without typed native truncation remains aborted", async (t) => {
-  const h = harness(t, undefined, {}, { usageReader: () => ({
+  const failures = [];
+  const h = harness(t, undefined, {}, { onContextFailure: (...args) => failures.push(args), usageReader: () => ({
     beginPrompt() {},
     observeContext() {},
     readTool() { throw new Error("Antigravity prompt is too long. Shorten the input or use another model."); },
@@ -1246,7 +1253,8 @@ test("overflow text without typed native truncation remains aborted", async (t) 
   await assert.rejects(connection.handlers.tool("echo", {}), /prompt is too long/);
   const answer = await stream.result();
   assert.equal(answer.stopReason, "error");
-  assert.equal(answer.errorMessage, "Antigravity turn not verified: unconfirmed native error");
+  assert.equal(answer.errorMessage, "Antigravity could not verify this response. Send a new message to continue.");
+  assert.deepEqual(failures, [["Antigravity prompt is too long. Shorten the input or use another model."], ["Antigravity turn not verified: unconfirmed native error"]]);
   assert.equal(ai.isRetryableAssistantError(answer), false);
   assert.equal(ai.isContextOverflow(answer, model.contextWindow), false);
 });
@@ -2619,7 +2627,7 @@ test("agy's reason for rejecting a prompt (-32602) reaches the error, without it
   ]) {
     const h = harness(t);
     const { stream, connection } = await started(h, [user("look")]);
-    connection.prompts[0].reject(Object.assign(new Error("ACP session/prompt failed (-32602)"), { code: -32602, ...(detail ? { detail } : {}) }));
+    connection.prompts[0].reject(Object.assign(new Error("Antigravity request failed (-32602)"), { code: -32602, ...(detail ? { detail } : {}) }));
     const failure = await stream.result();
     assert.equal(failure.errorMessage, expected);
     assert.equal(ai.isRetryableAssistantError(failure), false);
@@ -3546,11 +3554,31 @@ test("forwards updates, cancels permissions and denies all filesystem and termin
   const replies = updates.filter((event) => event.reply).map((event) => event.reply);
   assert.deepEqual(replies[0], { jsonrpc: "2.0", id: "agent-0", result: { outcome: { outcome: "cancelled" } } });
   for (const reply of replies.slice(1)) assert.equal(reply.error.code, -32601);
-  await assert.rejects(connection.request("error", {}), { code: -32000, message: "Antigravity is not signed in. Run agy to sign in." });
-  await assert.rejects(connection.request("error", { code: -32603 }), { code: -32603, message: "ACP error failed (-32603)" });
+  await assert.rejects(connection.request("error", {}), { code: -32000, message: "Antigravity is not signed in. Run `agy` on the machine running Pi to sign in." });
+  await assert.rejects(connection.request("error", { code: -32603 }), { code: -32603, message: "Antigravity request failed (-32603)" });
   await assert.rejects(connection.request("error", { code: -32602, message: ` Invalid params:\n\tprompt ${"x".repeat(300)}` }),
-    { code: -32602, message: "ACP error failed (-32602)", detail: `Invalid params: prompt ${"x".repeat(177)}` });
+    { code: -32602, message: "Antigravity request failed (-32602)", detail: `Invalid params: prompt ${"x".repeat(177)}` });
   assert.deepEqual(await connection.request("echo", { still: "alive" }), { still: "alive" });
+});
+
+test("a closed connection says so in words Pi still retries", async (t) => {
+  fixture(t);
+  const message = "Antigravity connection closed. Send a new message to continue.";
+  const connection = await openConnection(t);
+  const prompt = connection.request("session/prompt", { sessionId: "closing", wait: true }).then(() => assert.fail("the prompt resolved"), (error) => error);
+  await connection.request("echo", {});
+  await connection.close();
+  const closed = await prompt;
+  assert.equal(closed.message, message);
+  await assert.rejects(connection.request("echo", {}), { message });
+  // The prompt's own rejection, through the bridge, ends the turn with an error Pi retries.
+  const h = harness(t);
+  const { stream, connection: live } = await started(h, [user("hello")]);
+  live.prompts[0].reject(closed);
+  const answer = await stream.result();
+  assert.equal(answer.stopReason, "error");
+  assert.equal(answer.errorMessage, message);
+  assert.equal(ai.isRetryableAssistantError(answer), true);
 });
 
 test("only registered Pi MCP tools in the active prompt receive one-time permission", async (t) => {
@@ -3571,7 +3599,7 @@ test("process exit and malformed output reject all pending requests and clean up
     const connection = await openConnection(t);
     const pending = connection.request("hang", {});
     const failed = connection.request(method, {});
-    await Promise.all([assert.rejects(pending, /ACP/), assert.rejects(failed, /ACP/)]);
+    await Promise.all([assert.rejects(pending, /ACP|Antigravity/), assert.rejects(failed, /ACP|Antigravity/)]);
     await assert.rejects(connection.request("echo", {}), /closed/);
     await assert.rejects(fetch(connection.mcpServer.url));
   }
@@ -3604,7 +3632,7 @@ test("a live child process error does not acknowledge transport shutdown", async
 
 test("startup failure and absent executable reject without exposing stderr", async (t) => {
   fixture(t, "exit");
-  await assert.rejects(createAcpConnection(root, noopCallbacks), /ACP/);
+  await assert.rejects(createAcpConnection(root, noopCallbacks), /ACP|Antigravity/);
   process.env.AGY_ACP_BIN = join(root, "missing-executable");
   await assert.rejects(createAcpConnection(root, noopCallbacks), /Unable to start agy ACP/);
 });
@@ -3664,7 +3692,7 @@ test("prompt timeout is an idle watchdog that refreshes on matching session acti
   const connection = await openConnection(t);
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const rejected = assert.rejects(connection.request("session/prompt", { sessionId: "idle", wait: true }, { timeoutMs: 100 }),
-    { name: "AbortError", message: "ACP request timed out: session/prompt" });
+    { name: "AbortError", message: "Antigravity request timed out." });
   await connection.request("echo", {});
   t.mock.timers.tick(80);
   await connection.request("activity", { sessionId: "idle" });
@@ -3687,7 +3715,7 @@ test("tool execution suspends the watchdog and continuation updates its resumed 
   }, tools);
   const { client } = await connectMcpClient(t, connection);
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const rejected = assert.rejects(connection.request("session/prompt", { sessionId: "parked", wait: true }, { timeoutMs: 100 }), /timed out: session\/prompt/);
+  const rejected = assert.rejects(connection.request("session/prompt", { sessionId: "parked", wait: true }, { timeoutMs: 100 }), { message: "Antigravity request timed out." });
   await connection.request("echo", {});
   const toolResult = client.callTool({ name: "echo", arguments: { value: "hello" } }, undefined, { timeout: 2_000_000 });
   await toolStarted.promise;
@@ -3787,11 +3815,11 @@ test("zero disables the prompt watchdog but leaves ordinary RPC deadlines indepe
   fixture(t);
   const connection = await openConnection(t);
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const prompt = assert.rejects(connection.request("session/prompt", { sessionId: "disabled", wait: true }, { timeoutMs: 0 }), /timed out: hang/);
+  const prompt = assert.rejects(connection.request("session/prompt", { sessionId: "disabled", wait: true }, { timeoutMs: 0 }), { message: "Antigravity request timed out." });
   await connection.request("echo", {});
   t.mock.timers.tick(1_200_000);
   assert.deepEqual(await connection.request("echo", {}), {});
-  const rpc = assert.rejects(connection.request("hang", {}), /timed out: hang/);
+  const rpc = assert.rejects(connection.request("hang", {}), { message: "Antigravity request timed out." });
   t.mock.timers.tick(29_999);
   assert.deepEqual(await connection.request("echo", {}), {});
   t.mock.timers.tick(1);
@@ -3819,7 +3847,7 @@ test("startup has a bounded initialization deadline", async (t) => {
   const ready = deferred();
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const pending = createAcpConnection(root, { update: () => ready.resolve(), tool: async () => ({ content: [] }) });
-  const rejected = assert.rejects(pending, /timed out: initialize/);
+  const rejected = assert.rejects(pending, { message: "Antigravity request timed out." });
   await ready.promise;
   t.mock.timers.tick(30_000);
   await rejected;
@@ -3888,7 +3916,7 @@ test("refresh supports legacy availableModels and leaves cache untouched on auth
   for (const session of [{ error: true }, { sessionId: "empty" }, { models: { availableModels: [{ modelId: "claude-opus-5-5" }] } }]) {
     fixture(t, undefined, session);
     let published = false;
-    await assert.rejects(provider().refreshModels(context({ allowNetwork: true, publish: async () => { published = true; return true; } })), session.error ? /Antigravity is not signed in\. Run agy to sign in\./ : /did not advertise any models/);
+    await assert.rejects(provider().refreshModels(context({ allowNetwork: true, publish: async () => { published = true; return true; } })), session.error ? /Antigravity is not signed in\. Run `agy` on the machine running Pi to sign in\./ : /did not advertise any models/);
     assert.equal(published, false);
   }
 });
@@ -3928,10 +3956,10 @@ test("native refresh failures warn using structured authentication codes without
     const { provider: config } = registerAntigravitySession(t, registerAntigravity, {
       id: "catalog-error-test", cwd: process.cwd(), notices,
     });
-    const message = code === -32000 ? "Antigravity is not signed in. Run agy to sign in."
-      : expectedCode === undefined ? "ACP session/new failed" : `ACP session/new failed (${expectedCode})`;
+    const message = code === -32000 ? "Antigravity is not signed in. Run `agy` on the machine running Pi to sign in."
+      : expectedCode === undefined ? "Antigravity request failed" : `Antigravity request failed (${expectedCode})`;
     await assert.rejects(config.refreshModels(context({ allowNetwork: true })), { code: expectedCode, message });
-    assert.deepEqual(notices, [[`Could not refresh Antigravity models (${code === -32000 ? "agy is not signed in" : message}).`, "warning"]]);
+    assert.deepEqual(notices, [[code === -32000 ? "Could not refresh Antigravity models (not signed in). Run `agy` to sign in." : `Could not refresh Antigravity models (${message}).`, "warning"]]);
     assert.ok(!notices[0][0].includes("secret-upstream"));
   }
 });

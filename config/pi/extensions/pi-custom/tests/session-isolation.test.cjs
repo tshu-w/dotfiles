@@ -95,8 +95,7 @@ async function main() {
     shutdown() { throw new Error("non-TUI restart must not shut down pi"); },
   });
   assert.equal(restartNotice.level, "error");
-  assert.match(restartNotice.message, /restart/i);
-  assert.match(restartNotice.message, /TUI/);
+  assert.equal(restartNotice.message, "/restart requires interactive mode.");
   await emit(second, "session_start", { reason: "new" }, secondCtx);
 
   const firstResults = await emit(first, "before_provider_request", { payload: { model: "x" } }, firstCtx);

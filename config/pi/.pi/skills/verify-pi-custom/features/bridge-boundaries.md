@@ -52,5 +52,5 @@ Preconditions:
 
 ## Gotchas
 
-- `acp-boundary` requires a valid native SQLite `gen_metadata` row in `<GEMINI_HOME>/antigravity-cli/conversations/<sessionId>.db`; `fake-agy-acp.mjs` writes one automatically, so missing `usage_update` or DB mismatches fail with `"Antigravity turn not verified"`.
+- `acp-boundary` requires a valid native SQLite `gen_metadata` row in `<GEMINI_HOME>/antigravity-cli/conversations/<sessionId>.db`; `fake-agy-acp.mjs` writes one automatically, so missing `usage_update` or DB mismatches fail with `"Antigravity could not verify this response. Send a new message to continue."`; the reason goes to `native-errors.log`.
 - Do not drive real `claude` or `agy` against live accounts during verification; `claude-boundary` stops before CLI spawn and `acp-boundary` replaces only the external `AGY_ACP_BIN` binary.

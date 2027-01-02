@@ -1529,6 +1529,7 @@ test("credits_required refuses generation without waiting for an overage charge"
   call.emit({ type: "rate_limit_event", rate_limit_info: { status: "rejected", errorCode: "credits_required" } });
   const answer = await stream.result();
   assert.match(answer.errorMessage, /Claude Code billing/);
+  assert.match(answer.errorMessage, /ensure usage credits are disabled, then restart Pi before retrying\.$/);
   assert.equal(ai.isRetryableAssistantError(answer), false);
   await until(() => call.closed);
 });

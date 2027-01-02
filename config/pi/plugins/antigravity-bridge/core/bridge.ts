@@ -13,7 +13,9 @@ import { createNativeUsageReader, type NativeContextIntegrity, type NativeUsageS
 import { bindAbort, digest, finishStream, outputFor, projectSystemPrompt } from "./system-prompt.ts";
 
 export const PROVIDER_ID = "antigravity";
-const NOT_VERIFIED = "Antigravity turn not verified";
+const NOT_VERIFIED = "Antigravity could not verify this response. Send a new message to continue.";
+// Why, for the log only.
+const notVerified = (reason: string) => Object.assign(new Error(NOT_VERIFIED), { reason });
 const MCP_LIMIT_EXCEEDED = "Antigravity stopped waiting for this tool after 3 minutes and never saw its result. Check its effects before retrying.";
 // agy gives up on an MCP tool call 180 seconds after it made it; an abandonment this late is that limit.
 const MCP_LIMIT_MS = 175_000;
@@ -179,7 +181,8 @@ export function createAntigravityBridge(options: {
   }
   function reset(error = new Error("Antigravity session context changed"), rawError = error) {
     stopIdle(); starting.clear(); clearInterval(contextSampler); contextSampler = undefined;
-    if (error.message.startsWith(NOT_VERIFIED) || error.message === MCP_LIMIT_EXCEEDED) options.onContextFailure?.(error.message);
+    if (error.message.startsWith(NOT_VERIFIED)) options.onContextFailure?.(`Antigravity turn not verified: ${(error as { reason?: unknown }).reason ?? "unknown"}`);
+    else if (error.message === MCP_LIMIT_EXCEEDED) options.onContextFailure?.(error.message);
     const userAborted = !!request.signal?.aborted, cw = model?.contextWindow ?? 0, overflow = !userAborted && toolDelivered && isOverflow(error.message, cw);
     let surfaced = error;
     if (!userAborted && toolDelivered && !overflow && isRecoverable(error.message, cw)) { options.onContextFailure?.(error.message); surfaced = new Error(FAILED_AFTER_TOOL); }
@@ -213,7 +216,7 @@ export function createAntigravityBridge(options: {
   async function failContext(error: unknown) {
     const raw = error instanceof Error ? error : new Error(String(error));
     if (!(error instanceof ContextIntegrityError) || error.integrity.status === "unknown") {
-      return void reset(!toolDelivered && isRecoverable(raw.message, model?.contextWindow ?? 0) ? (options.onContextFailure?.(raw.message), new Error(`${NOT_VERIFIED}: unconfirmed native error`)) : raw, raw);
+      return void reset(!toolDelivered && isRecoverable(raw.message, model?.contextWindow ?? 0) ? (options.onContextFailure?.(raw.message), notVerified("unconfirmed native error")) : raw, raw);
     }
     const overBudget = error.integrity.status === "over_budget", last = history.at(-1), resumeFrom = toolDelivered && last?.role === "toolResult" ? last.toolCallId : undefined;
     clearInterval(contextSampler); contextSampler = undefined;
@@ -237,8 +240,8 @@ export function createAntigravityBridge(options: {
   function publishUsage(snapshot: NativeUsageSnapshot, source: "native_generation" | "acp_used", acp?: Record<string, unknown>) {
     const raw = snapshot.generations.reduce((s, r) => ({ input: s.input + r.input, output: s.output + r.output, cacheRead: s.cacheRead + r.cacheRead, cacheWrite: s.cacheWrite + r.cacheWrite }), { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
     const delta = { ...raw };
-    for (const f of ["input", "output", "cacheRead", "cacheWrite"] as const) { delta[f] -= reportedUsage[f]; if (!Number.isSafeInteger(delta[f]) || delta[f] < 0) throw new Error(`${NOT_VERIFIED}: native usage decreased`); }
-    if (source === "acp_used" && (promptUsage!.ordinal <= publishedOrdinal || (publishedGeneration !== undefined && snapshot.generationIndex <= publishedGeneration))) throw new Error(`${NOT_VERIFIED}: stale ACP usage`);
+    for (const f of ["input", "output", "cacheRead", "cacheWrite"] as const) { delta[f] -= reportedUsage[f]; if (!Number.isSafeInteger(delta[f]) || delta[f] < 0) throw notVerified("native usage decreased"); }
+    if (source === "acp_used" && (promptUsage!.ordinal <= publishedOrdinal || (publishedGeneration !== undefined && snapshot.generationIndex <= publishedGeneration))) throw notVerified("stale ACP usage");
     const cur = options.independent ? delta : snapshot.generationIndex === publishedGeneration ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } : snapshot;
     Object.assign(output!.usage, { input: cur.input, output: cur.output, cacheRead: cur.cacheRead, cacheWrite: cur.cacheWrite, totalTokens: cur.input + cur.output + cur.cacheRead + cur.cacheWrite, antigravity: { raw: delta, source, ...(acp ? { acp } : {}) } });
     reportedUsage = raw; publishedGeneration = snapshot.generationIndex; publishedOrdinal = promptUsage?.ordinal ?? 0;
@@ -488,12 +491,12 @@ export function createAntigravityBridge(options: {
     }
     if (response.stopReason === "max_tokens" && toolDelivered) return void reset(new Error("Antigravity stopped after tool delivery: max_tokens"));
     try {
-      if (promptUsage?.used === undefined) throw new Error(`${NOT_VERIFIED}: no ACP usage update`);
+      if (promptUsage?.used === undefined) throw notVerified("no ACP usage update");
       const snapshot = usageReader!.readCompletion(promptUsage.used), u = response.usage;
       const acp = u ? Object.fromEntries(["inputTokens", "outputTokens", "cachedReadTokens", "cachedWriteTokens", "thoughtTokens", "totalTokens"].map((k) => [k, Number.isSafeInteger(u[k]) && u[k] >= 0 ? u[k] : null])) : undefined;
       if (snapshot.trailingEmpty) {
         requireIntactContext(snapshot, "completion");
-        if (output.content.length || !toolDelivered || promptUsage.steerEpoch !== steerEpoch || snapshot.generationIndex !== publishedGeneration) throw new Error(`${NOT_VERIFIED}: trailing empty generation`);
+        if (output.content.length || !toolDelivered || promptUsage.steerEpoch !== steerEpoch || snapshot.generationIndex !== publishedGeneration) throw notVerified("trailing empty generation");
         publishUsage(snapshot, "native_generation", acp);
       } else { publishUsage(snapshot, "acp_used", acp); requireIntactContext(snapshot, "completion"); }
     } catch (error) { return void await failContext(error); }

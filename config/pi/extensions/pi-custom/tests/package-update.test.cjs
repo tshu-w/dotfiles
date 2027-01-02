@@ -48,3 +48,36 @@ test("/restart skips a directory named pi on PATH", () => {
   assert.equal(custom.piOnPath(`${shadow}:${bin}`), join(bin, "pi"));
   assert.equal(custom.piOnPath(shadow), undefined);
 });
+
+test("the extension update tells of what it changed, of a failure, and of nothing else", async () => {
+  const agentDir = mkdtempSync(join(tmpdir(), "pi-custom-agent-")), cwd = mkdtempSync(join(tmpdir(), "pi-custom-project-"));
+  const repo = join(agentDir, "git", "host", "owner", "repo"), nested = join(cwd, ".pi", "git", "host", "group", "sub", "repo");
+  for (const dir of [repo, nested]) execFileSync("git", ["init", "-q", dir]);
+  const commit = (dir) => execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]);
+  const install = (root, versions) => {
+    mkdirSync(join(root, "npm"), { recursive: true });
+    writeFileSync(join(root, "npm", "package.json"), JSON.stringify({ dependencies: Object.fromEntries(Object.keys(versions).map((name) => [name, "*"])) }));
+    for (const [name, version] of Object.entries(versions)) {
+      mkdirSync(join(root, "npm", "node_modules", name), { recursive: true });
+      writeFileSync(join(root, "npm", "node_modules", name, "package.json"), JSON.stringify({ name, version }));
+    }
+  };
+  install(agentDir, { a: "1.0.0", b: "1.0.0" });
+  install(join(cwd, ".pi"), { c: "1.0.0" });
+  const run = async (update) => { const notes = []; await custom.updateExtensions(agentDir, cwd, (text, level) => notes.push([level, text]), update); return notes; };
+  const updated = [["info", "Extensions updated. Run /restart to load them."]], failed = [["warning", "Extension update failed. Run `pi update --extensions` to see why."]];
+  assert.deepEqual(await run(async () => 0), []);
+  // The same versions, listed in another order.
+  assert.deepEqual(await run(async () => (install(agentDir, { b: "1.0.0", a: "1.0.0" }), 0)), []);
+  assert.deepEqual(await run(async () => (install(agentDir, { a: "1.0.0", b: "1.1.0" }), 0)), updated);
+  assert.deepEqual(await run(async () => (install(join(cwd, ".pi"), { c: "1.1.0" }), 0)), updated);
+  assert.deepEqual(await run(async () => (commit(nested), 0)), updated);
+  assert.deepEqual(await run(async () => 1), failed);
+  assert.deepEqual(await run(async () => { throw new Error("spawn failed"); }), failed);
+  // A user clone's new commit, the last change here: a clone with commits not on a remote counts as local work.
+  assert.deepEqual(await run(async () => (commit(repo), 0)), updated);
+  writeFileSync(join(repo, "notes.txt"), "local work");
+  let ran = false;
+  assert.deepEqual(await run(async () => { ran = true; return 0; }), [["warning", "Skipped extension updates (local changes in owner/repo)"]]);
+  assert.equal(ran, false);
+});

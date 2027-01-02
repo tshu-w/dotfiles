@@ -9,8 +9,7 @@ const source=stripTypeScriptTypes(fs.readFileSync(path.join(__dirname,'../core/u
   .replace(/import\s+\{([^}]+)\}\s+from\s+"([^"]+)";/g,'const {$1}=require("$2");').replace(/^export /gm,'');
 const ID='11111111-1111-4111-8111-111111111111';
 const profile='/fixture/antigravity-cli',file=profile+'/conversations/'+ID+'.db';
-const error=/^Antigravity turn not verified: /;
-const unknown=fn=>assert.throws(fn,e=>error.test(e.message));
+const unknown=fn=>assert.throws(fn,e=>e.message==='Antigravity could not verify this response. Send a new message to continue.'&&typeof e.reason==='string'&&e.reason.length>0);
 function gen(idx,input=2984,cacheRead=0,output=71,options={}){
   const usage=blob(field(2,input),field(3,output),...(options.omitRead?[]:[field(5,cacheRead)]),field(4,options.cacheWrite??0),...(options.extra??[]));
   const chat=blob(options.missingUsage?Buffer.alloc(0):field(4,usage),...(options.context===undefined?[]:[field(9,field(10,options.context))]));
@@ -311,7 +310,7 @@ test('agy 1.5.27 call_mcp_tool records bind by server, tool name and arguments',
     assert.equal(f.reader.readTool('fixture',{fixtureVersion:1},false).generationIndex,0);
     for(const [server,tool] of [[srv==='pi'?'other':'pi','fixture'],[srv,'other']]){
       const g=started({serverName:srv});seed(g);g.state.steps=tools(wrapped(server,tool));
-      assert.throws(()=>g.reader.readTool('fixture',{fixtureVersion:1},false),{message:'Antigravity turn not verified: tool call not found in native trajectory'});
+      assert.throws(()=>g.reader.readTool('fixture',{fixtureVersion:1},false),{message:'Antigravity could not verify this response. Send a new message to continue.',reason:'tool call not found in native trajectory'});
     }
   }
 });

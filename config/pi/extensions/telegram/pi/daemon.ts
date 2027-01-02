@@ -41,6 +41,14 @@ const TEXTS = {
 	pong: "🏓 Pong!",
 	noLogs: "暂无日志。",
 };
+/** The failures' texts in a group, where /logs gets no answer. */
+const GROUP_TEXTS = {
+	failed: "🔴 处理失败。请重新发送，或在与 bot 的私聊里用 /logs 查看错误。",
+	renewFailed: "🔴 开启新会话失败。请重试，或在与 bot 的私聊里用 /logs 查看错误。",
+	stopFailed: "🔴 停止失败。请重试，或在与 bot 的私聊里用 /logs 查看错误。",
+};
+/** A failure's text for the chat: a group's chat ID is negative. */
+const failureText = (chat: string, key: keyof typeof GROUP_TEXTS) => (chat.startsWith("-") ? GROUP_TEXTS : TEXTS)[key];
 /** The exit code for launchd to start the daemon again: a restart, or newer code. */
 export const RESTART = 75;
 
@@ -384,7 +392,7 @@ export class Daemon {
 			if (this.stopping.signal.aborted) return;
 			if (error.unanswered) return this.reconcile(chat);
 			this.log("deliver", error, chat);
-			await this.notify(chat, TEXTS.failed);
+			await this.notify(chat, failureText(chat, "failed"));
 		}
 		this.commit((state) => delete state.chats[chat]?.inflight);
 	}
@@ -435,7 +443,7 @@ export class Daemon {
 		if (failure) this.log("new", failure, chat);
 		// A /stop while the new main Agent was made has said what the chat hears.
 		if (link.stops !== stops) return;
-		await this.notify(chat, failure ? TEXTS.renewFailed : TEXTS.renewed);
+		await this.notify(chat, failure ? failureText(chat, "renewFailed") : TEXTS.renewed);
 	}
 
 	/** Resolves once the chat's Session runs no turn, with false when the daemon stops first. */
@@ -628,7 +636,7 @@ export class Daemon {
 	tell(chat: string, last: any, stopped?: boolean) {
 		if (last?.role === "assistant" && last.stopReason === "error") {
 			this.log("run", last.errorMessage || "Pi request failed", chat);
-			return this.notify(chat, TEXTS.failed);
+			return this.notify(chat, failureText(chat, "failed"));
 		}
 		if (last?.role === "assistant" && last.stopReason !== "toolUse" && (last.stopReason !== "aborted" || stopped)) return;
 		this.log("run", "interrupted", chat);
@@ -678,7 +686,7 @@ export class Daemon {
 			await link.rpc.request("abort").catch(done("abort"));
 		}
 		// Said only when the Session took the stop, or ran nothing to stop.
-		await this.notify(chat, stopped ? TEXTS.stopped : TEXTS.stopFailed);
+		await this.notify(chat, stopped ? TEXTS.stopped : failureText(chat, "stopFailed"));
 	}
 
 	/** A Bot API call of the `telegram` tool in the chat: Telegram's answer, and where `getFile` put the file. */
